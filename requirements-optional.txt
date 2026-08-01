@@ -1,0 +1,3 @@
+# Optional local semantic query embeddings. Install only when needed.
+sentence-transformers>=3.0.0
+numpy>=1.26.0

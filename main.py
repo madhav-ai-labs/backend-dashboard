@@ -1,0 +1,143 @@
+"""Madhav-ai Backend v5 — production-grade, local-testable FastAPI backend.
+
+Backend is intentionally separate from the database package. It reads only
+Backend/.env and talks to the PostgreSQL schema-v4 database.
+"""
+from __future__ import annotations
+
+import logging
+import sys
+import time
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+import uvicorn
+from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+
+_BACKEND_DIR = Path(__file__).resolve().parent
+_PROJECT_ROOT = _BACKEND_DIR.parent
+for candidate in (_PROJECT_ROOT, _BACKEND_DIR):
+    candidate_str = str(candidate)
+    if candidate_str not in sys.path:
+        sys.path.insert(0, candidate_str)
+
+from Backend.admin.router import router as admin_router
+from Backend.artifacts.router import router as artifacts_router
+from Backend.boolean.router import router as boolean_router
+from Backend.cases.router import router as cases_router
+from Backend.config import get_settings
+from Backend.db import close_pool, init_pool, to_jsonable
+from Backend.documents.router import router as documents_router
+from Backend.drafting.drafting_router import router as drafting_router
+from Backend.jobs.router import router as jobs_router
+from Backend.models import ChatRequest, SearchRequest
+from Backend.precedent.router import router as precedent_router
+from Backend.rag.router import router as rag_router
+from Backend.retrieval.router import route_query
+from Backend.search.search_router import router as search_router
+from Backend.sessions.router import router as sessions_router
+from Backend.traditional.router import router as traditional_router
+from Backend.workspaces.router import router as workspaces_router
+from Backend.cases.service import get_case_viewer
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+log = logging.getLogger("madhav.backend")
+settings = get_settings()
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    log.info("Starting %s %s", settings.app_name, settings.app_version)
+    try:
+        init_pool()
+        log.info("Database pool ready")
+    except Exception as exc:
+        # Keep app bootable for frontend development; /admin/health/full will show DB error.
+        log.error("Database pool initialization failed: %s", exc)
+    yield
+    close_pool()
+
+
+app = FastAPI(
+    title="Madhav-ai Legal Productivity Backend",
+    description="Schema-v4 compatible backend for legal search, research, workspace, RAG guardrails, documents, artifacts, precedent intelligence and local testing.",
+    version=settings.app_version,
+    lifespan=lifespan,
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=settings.cors_origins,
+    allow_credentials=settings.cors_allow_credentials,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# Core routers
+app.include_router(search_router)
+app.include_router(boolean_router)
+app.include_router(cases_router)
+app.include_router(workspaces_router)
+app.include_router(sessions_router)
+app.include_router(rag_router)
+app.include_router(precedent_router)
+app.include_router(artifacts_router)
+app.include_router(documents_router)
+app.include_router(drafting_router)
+app.include_router(admin_router)
+app.include_router(jobs_router)
+app.include_router(traditional_router)
+
+
+@app.get("/")
+def root():
+    return {
+        "service": settings.app_name,
+        "version": settings.app_version,
+        "status": "running",
+        "docs": "/docs",
+        "auth_disabled": settings.auth_disabled,
+    }
+
+
+@app.get("/health")
+def health():
+    return {
+        "status": "ok",
+        "service": settings.app_name,
+        "version": settings.app_version,
+        "environment": settings.environment,
+        "auth_disabled": settings.auth_disabled,
+    }
+
+
+@app.post("/chat")
+def chat(request: ChatRequest):
+    """Frontend compatibility endpoint.
+
+    Maps the chat UI into normal/research/study search without requiring auth.
+    """
+    start = time.time()
+    try:
+        result = route_query(request.mode, request.query, filters=request.filters, limit=20)
+        result["latency_ms"] = round((time.time() - start) * 1000, 2)
+        return result
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
+
+
+@app.get("/case/{case_uid_or_id}")
+def legacy_case(case_uid_or_id: str, query: str | None = None):
+    payload = get_case_viewer(case_uid_or_id, query=query)
+    if not payload:
+        raise HTTPException(status_code=404, detail="Case not found")
+    return payload
+
+
+def run() -> None:
+    uvicorn.run("Backend.main:app", host="0.0.0.0", port=8000, reload=False)
+
+
+if __name__ == "__main__":
+    run()
