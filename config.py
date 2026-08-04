@@ -80,6 +80,7 @@ class Settings(BaseSettings):
     llm_top_p: float = Field(default=0.9, alias="LLM_TOP_P")
     llm_repeat_penalty: float = Field(default=1.1, alias="LLM_REPEAT_PENALTY")
     llm_num_predict_default: int = Field(default=900, alias="LLM_NUM_PREDICT_DEFAULT")
+    llm_num_predict_case_analysis: int = Field(default=320, alias="LLM_NUM_PREDICT_CASE_ANALYSIS")
     llm_num_predict_drafting: int = Field(default=2200, alias="LLM_NUM_PREDICT_DRAFTING")
     llm_num_predict_brief: int = Field(default=1400, alias="LLM_NUM_PREDICT_BRIEF")
 

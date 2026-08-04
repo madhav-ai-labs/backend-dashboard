@@ -39,12 +39,26 @@ _CASE_CONTEXT_COLUMNS = """
 """
 
 
-def build_context_pack(query: str, *, filters=None, limit: int = 12, include_semantic: bool = True) -> dict[str, Any]:
+def build_context_pack(
+    query: str,
+    *,
+    filters=None,
+    limit: int = 12,
+    include_semantic: bool = True,
+    selected_case_uid: str | None = None,
+) -> dict[str, Any]:
     """Build a richer evidence context pack for LLM generation.
 
     The pack combines traditional search evidence with case metadata and optional
     semantic chunk retrieval so the LLM receives a more complete research context.
     """
+    # Case Intelligence is not a broad research query: it is an analysis of
+    # one case the user explicitly opened.  Resolve that case first and never
+    # fall back to passages from another case, even if the broad search finds
+    # superficially similar material.
+    if selected_case_uid:
+        return _build_selected_case_context(query, selected_case_uid, limit)
+
     try:
         payload = run_search(query, filters, mode="research", limit=limit, include_paragraphs=True)
     except Exception as exc:
@@ -186,6 +200,48 @@ def build_context_pack(query: str, *, filters=None, limit: int = 12, include_sem
         "evidence": evidence,
         "semantic_chunks": semantic_chunks,
         "search": payload,
+    }
+
+
+def _build_selected_case_context(query: str, case_uid: str, limit: int) -> dict[str, Any]:
+    case_context = _load_case_context(case_uid)
+    diagnostics: dict[str, Any] = {"selected_case_uid": case_uid, "case_bound": True}
+    if not case_context:
+        diagnostics["selected_case_error"] = "Selected case could not be resolved."
+        return {"query": query, "evidence": [], "semantic_chunks": [], "search": {"results": [], "diagnostics": diagnostics}}
+
+    try:
+        paragraphs = get_case_paragraphs(case_uid, limit=max(8, min(limit, 24)))
+    except Exception as exc:
+        diagnostics["selected_case_error"] = f"Could not load selected case paragraphs: {exc}"
+        paragraphs = []
+
+    evidence = [
+        {
+            "evidence_id": f"E{i}",
+            "case_uid": case_uid,
+            "case_title": case_context.get("case_title"),
+            "court_name": case_context.get("court_name"),
+            "judgment_year": case_context.get("judgment_year"),
+            "citation": case_context.get("primary_citation") or case_context.get("neutral_citation"),
+            "paragraph_id": p.get("paragraph_uid") or p.get("paragraph_id"),
+            "paragraph_number": p.get("paragraph_number"),
+            "page_number": p.get("page_number"),
+            "text": p.get("clean_text") or p.get("para_text"),
+            "score": None,
+            "match_type": "selected_case_paragraph",
+            "context": case_context,
+        }
+        for i, p in enumerate(paragraphs, start=1)
+        if p.get("clean_text") or p.get("para_text")
+    ]
+    if not evidence:
+        diagnostics["selected_case_error"] = "No readable paragraphs are available for the selected case."
+    return {
+        "query": query,
+        "evidence": evidence,
+        "semantic_chunks": [],
+        "search": {"results": [], "diagnostics": diagnostics},
     }
 
 

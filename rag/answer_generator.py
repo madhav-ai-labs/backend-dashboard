@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from typing import Any
+import re
 
 from Backend.config import get_settings
 from Backend.llm.adapter import generate_llm_answer
@@ -19,12 +20,21 @@ def generate_answer(query: str, evidence: list[dict[str, Any]], *, style: str = 
 
     if settings.enable_llm:
         try:
-            return generate_llm_answer(query, evidence, style=style)
+            answer = generate_llm_answer(query, evidence, style=style)
+            return _ensure_source_labels(answer, evidence) if style == "case_analysis" else answer
         except Exception as exc:
             # Keep the API responsive when the LLM backend is down or misconfigured.
             return _build_evidence_fallback(query, evidence, reason=str(exc))
 
     return _build_evidence_fallback(query, evidence)
+
+
+def _ensure_source_labels(answer: str, evidence: list[dict[str, Any]]) -> str:
+    """Keep a source trail visible even when a local model ignores citation instructions."""
+    if not answer or not evidence or re.search(r"\[(?:E|S)\d+\]", answer):
+        return answer
+    labels = ", ".join(f"[{item['evidence_id']}]" for item in evidence[:8] if item.get("evidence_id"))
+    return f"{answer.rstrip()}\n\nSource paragraphs: {labels}" if labels else answer
 
 
 def _build_evidence_fallback(query: str, evidence: list[dict[str, Any]], *, reason: str | None = None) -> str:

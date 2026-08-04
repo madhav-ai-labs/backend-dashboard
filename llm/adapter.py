@@ -84,6 +84,17 @@ STYLE_PRESETS: dict[str, StylePreset] = {
         "given in the evidence. Explain what happened, what was decided, and why.",
         "llm_num_predict_default",
     ),
+    "case_analysis": StylePreset(
+        "You are Madhav, preparing a case-intelligence note for an Indian advocate. "
+        "Use ONLY the supplied paragraphs from the selected case. Do not use legal knowledge, "
+        "other cases, or assumptions to fill gaps. Every factual or legal proposition must end "
+        "with one or more supplied evidence labels such as [E1]. If the requested point is not "
+        "stated or cannot fairly be inferred from the supplied paragraphs, say exactly: "
+        "'Not stated in the available case material.' Do not mention internal IDs. Be concise, "
+        "precise, professionally neutral, and source-near: do not add explanatory labels or "
+        "characterisations that the source does not use.",
+        "llm_num_predict_case_analysis",
+    ),
     "simplify": StylePreset(
         "You are Madhav, explaining Indian law to someone with no legal background. Use plain, "
         "simple language. If you must use a legal term, explain it immediately. Keep it short "
@@ -136,9 +147,29 @@ def _format_evidence_block(evidence: list[dict[str, Any]]) -> str:
         citation = item.get("citation") or "No citation available"
         paragraph = item.get("paragraph_number")
         para_label = f", para {paragraph}" if paragraph else ""
-        text = item.get("text") or item.get("para_text") or ""
+        text = _compact_evidence_text(item.get("text") or item.get("para_text") or "")
         lines.append(f"[{label}] {title} ({court}, {year}{para_label}; {citation}): {text}")
     return "\n".join(lines)
+
+
+def _compact_evidence_text(text: str, *, limit: int = 3_200) -> str:
+    """Fit OCR mega-paragraphs into a useful local-model context window.
+
+    Court PDFs are sometimes ingested as a single paragraph spanning many
+    pages.  The opening identifies the matter; the closing usually contains
+    the finding or operative order.  Keeping both is more useful than feeding
+    pages of appearances and avoids multi-minute local inference.
+    """
+    cleaned = " ".join(str(text).split())
+    if len(cleaned) <= limit:
+        return cleaned
+    marker = "\n[… middle of source paragraph omitted for length …]\n"
+    content_budget = max(2, limit - len(marker))
+    opening_length = min(700, max(1, content_budget // 3))
+    closing_length = content_budget - opening_length
+    opening = cleaned[:opening_length]
+    closing = cleaned[-closing_length:] if closing_length else ""
+    return f"{opening}{marker}{closing}"
 
 
 def _build_evidence_prompt(query: str, evidence: list[dict[str, Any]]) -> str:

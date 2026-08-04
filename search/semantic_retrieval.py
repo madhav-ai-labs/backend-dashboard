@@ -1,10 +1,12 @@
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from Backend.config import get_settings
 from Backend.db import fetch_all
-from embeddings.embedding_generator import EmbeddingGenerator
+
+if TYPE_CHECKING:
+    from embeddings.embedding_generator import EmbeddingGenerator
 
 
 def _semantic_enabled() -> bool:
@@ -13,6 +15,11 @@ def _semantic_enabled() -> bool:
 
 
 def _get_embedder() -> EmbeddingGenerator:
+    # sentence-transformers is optional.  Import it only when semantic search
+    # is explicitly enabled so ordinary search/RAG and their tests do not
+    # require a local embedding-model installation.
+    from embeddings.embedding_generator import EmbeddingGenerator
+
     if not hasattr(_get_embedder, "_generator"):
         _get_embedder._generator = EmbeddingGenerator(
             model_name="sentence-transformers/all-MiniLM-L6-v2",

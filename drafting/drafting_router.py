@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 import re
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field, field_validator
@@ -77,6 +77,7 @@ class DraftRequest(BaseModel):
     matter_uid: Optional[str] = None
     session_uid: Optional[str] = None
     use_evidence: bool = True
+    bail_kind: Literal["regular", "anticipatory"] = "regular"
 
     party_name: Optional[str] = None
     opposite_party: Optional[str] = None
@@ -192,6 +193,12 @@ def _bail_law_instruction(req: DraftRequest, template_key: str) -> str:
     """Keep the model away from obsolete or unrelated BNSS bail provisions."""
     if template_key != "bail_application":
         return ""
+    if req.bail_kind == "anticipatory":
+        return (
+            "\nBAIL-LAW SAFETY RULES:\n"
+            "- This is an anticipatory-bail application. Use section 482 BNSS 2023 (formerly section 438 CrPC) only.\n"
+            "- Do not describe it as a regular-bail application.\n"
+        )
     court = (req.court or "").lower()
     if "high court" in court or "session" in court:
         forum_rule = "For this High Court / Court of Session application, use section 483 BNSS 2023 only if it fits the supplied facts."
@@ -201,8 +208,40 @@ def _bail_law_instruction(req: DraftRequest, template_key: str) -> str:
         "\nBAIL-LAW SAFETY RULES:\n"
         f"- {forum_rule}\n"
         "- Never describe BNSS sections 436 or 437 as bail provisions.\n"
+        "- Never use section 482 BNSS for this regular-bail application.\n"
         "- Do not make a statutory assertion unless it is supported by supplied facts or a verified authority.\n"
     )
+
+
+def _sanitize_regular_bail_content(content: str, req: DraftRequest) -> tuple[str, list[str]]:
+    """Apply non-negotiable legal and citation safeguards after generation."""
+    if req.bail_kind != "regular":
+        return content, []
+
+    court = (req.court or "").lower()
+    provision = "section 483 BNSS 2023 (formerly section 439 CrPC)" if (
+        "high court" in court or "session" in court
+    ) else "section 480 BNSS 2023 (formerly section 437 CrPC)"
+    repairs: list[str] = []
+    cleaned = re.sub(
+        r"(?i)section\s+482\s+BNSS(?:\s*2023)?\s*\[?\s*erstwhile\s+section\s+437\s+CrPC\s*\]?",
+        provision,
+        content,
+    )
+    cleaned = re.sub(r"(?i)section\s+482\s+BNSS(?:\s*2023)?", provision, cleaned)
+    cleaned = re.sub(r"(?i)section\s+436\s+BNSS(?:\s*2023)?(?:\s*\[?\s*or\s+CrPC\s*\]?)?", provision, cleaned)
+    cleaned = re.sub(r"(?i)section\s+480\s+BNSS\s*\[?\s*erstwhile\s+section\s+420\s+CrPC\s*\]?", "section 480 BNSS 2023 (formerly section 437 CrPC)", cleaned)
+    if cleaned != content:
+        repairs.append("corrected bail-provision mapping")
+
+    # A made-up precedent is not an acceptable fallback. Remove model-created
+    # placeholder authorities and retain a clear instruction for counsel.
+    placeholder_lines = [line for line in cleaned.splitlines() if re.search(r"\[Case Name\]|\[\(Year\)\]", line, re.I)]
+    if placeholder_lines:
+        cleaned = "\n".join(line for line in cleaned.splitlines() if line not in placeholder_lines)
+        cleaned += "\n\n## AUTHORITIES\nNo verified authority was supplied for this draft. Counsel must insert only checked authorities before use."
+        repairs.append("removed unverified precedent placeholders")
+    return cleaned, repairs
 
 
 def _has_substantive_section(content: str, label: str) -> bool:
@@ -326,7 +365,7 @@ NON-NEGOTIABLE COMPLETION AND AUTHORITY RULES:
 2. Use a clear markdown `##` heading for each mandatory section.
 3. Do not invent, paraphrase, or name any case authority. Use only authorities supplied above in CASE CITATIONS or RETRIEVED SUPPORTING MATERIAL. If none are supplied, state that verified authorities are to be inserted by counsel.
 4. Do not invent statutes, section numbers, procedural facts, FIR details, dates, or evidentiary claims.
-5. This is a lawyer-reviewed draft, not a representation that the document is ready to file.
+5. Start the pleading with the cause title, then `MOST RESPECTFULLY SHOWETH:`. This is a lawyer-reviewed draft, not a representation that the document is ready to file.
 ================================================
 {FORMATTING_RULES}
 ================================================
@@ -392,33 +431,29 @@ def generate_draft(payload: DraftRequest):
             if generated and generated.strip():
                 content = generated.strip()
                 verification_note = "Draft generated through the live LLM drafting pipeline; legal review remains required."
+            else:
+                raise RuntimeError("Ollama returned an empty draft")
         except Exception as exc:
-            log.exception("Live drafting generation failed; using the structured fallback")
-            verification_note = f"Live LLM drafting failed ({exc}); a structured fallback draft was created."
-            content = ""
+            log.exception("Live drafting generation failed")
+            raise HTTPException(
+                status_code=503,
+                detail={
+                    "code": "draft_generation_failed",
+                    "message": "Ollama could not generate this draft. The existing document was not changed.",
+                    "reason": str(exc),
+                },
+            ) from exc
+    else:
+        raise HTTPException(status_code=503, detail={"code": "llm_disabled", "message": "Draft generation is disabled."})
 
     if not content:
-        lines = [
-            f"# {payload.title}",
-            "",
-            f"Draft type: {payload.draft_type} (resolved: {template_title})",
-            "",
-            "## Instructions",
-            payload.instructions,
-            "",
-            "## Draft",
-            "This is a structured first draft. Review all legal points and citations before filing or sharing.",
-        ]
-        if evidence:
-            lines.append("")
-            lines.append("## Source-backed points")
-            for e in evidence:
-                lines.append(f"- [{e['evidence_id']}] {e.get('case_title')} -- {e.get('text')}")
-        content = "\n".join(lines)
+        raise HTTPException(status_code=503, detail={"code": "empty_draft", "message": "Ollama returned no draft content."})
 
     completion_repairs: list[str] = []
     if template_key == "bail_application":
+        content, legal_repairs = _sanitize_regular_bail_content(content, payload)
         content, completion_repairs = _complete_bail_end_matter(content)
+        completion_repairs = [*legal_repairs, *completion_repairs]
         if completion_repairs:
             verification_note = (
                 "The local model ended before all mandatory bail-application end matter; "
