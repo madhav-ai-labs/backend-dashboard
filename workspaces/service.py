@@ -57,6 +57,89 @@ def get_workspace(matter_uid: str) -> dict[str, Any] | None:
     return to_jsonable(row) if row else None
 
 
+def update_workspace_fields(
+    matter_uid: str,
+    *,
+    title: str | None = None,
+    description: str | None = None,
+    court_name: str | None = None,
+    case_number: str | None = None,
+    client_name: str | None = None,
+    status: str | None = None,
+) -> dict[str, Any] | None:
+    """Update a matter's own columns. Only the fields supplied are touched."""
+    ctx = get_dev_context()
+    sets: list[str] = []
+    params: list[Any] = []
+    for column, value in (
+        ("title", title),
+        ("description", description),
+        ("court_name", court_name),
+        ("case_number", case_number),
+        ("client_name", client_name),
+        ("status", status),
+    ):
+        if value is not None:
+            sets.append(f"{column} = %s")
+            params.append(value)
+    if not sets:
+        return get_workspace(matter_uid)
+
+    params.extend([matter_uid, ctx["organization_id"]])
+    rows = execute(
+        f"""
+        UPDATE workspace_matters
+        SET {", ".join(sets)}, updated_at = NOW()
+        WHERE matter_uid = %s AND organization_id = %s
+        RETURNING id, matter_uid::text, title, description, court_name, case_number, client_name, status, metadata, created_at, updated_at
+        """,
+        params,
+        returning=True,
+    )
+    if not rows:
+        return None
+    audit_event(
+        "workspace.update",
+        "workspace_matter",
+        rows[0]["id"],
+        organization_id=int(ctx["organization_id"]),
+        user_id=int(ctx["user_id"]),
+        metadata={"matter_uid": matter_uid, "fields": [s.split(" =")[0] for s in sets]},
+    )
+    return to_jsonable(rows[0])
+
+
+def delete_workspace(matter_uid: str) -> bool:
+    """
+    Permanently remove a matter.
+
+    Documents, sessions and artifacts that referenced it are NOT deleted: their
+    foreign keys are ON DELETE SET NULL, so they survive detached from any
+    matter. Callers should say so before asking the user to confirm.
+    """
+    ctx = get_dev_context()
+    rows = execute(
+        """
+        DELETE FROM workspace_matters
+        WHERE matter_uid = %s AND organization_id = %s
+        RETURNING id, matter_uid::text, title
+        """,
+        [matter_uid, ctx["organization_id"]],
+        returning=True,
+    )
+    if not rows:
+        return False
+    audit_event(
+        "workspace.delete",
+        "workspace_matter",
+        rows[0]["id"],
+        organization_id=int(ctx["organization_id"]),
+        user_id=int(ctx["user_id"]),
+        metadata={"matter_uid": matter_uid, "title": rows[0].get("title")},
+    )
+    return True
+
+
 def update_workspace_metadata(matter_uid: str, patch: dict[str, Any]) -> dict[str, Any] | None:
     ctx = get_dev_context()
     rows = execute(
