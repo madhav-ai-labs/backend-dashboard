@@ -7,7 +7,7 @@ from typing import Any
 from fastapi import UploadFile
 
 from Backend.config import get_settings
-from Backend.db import execute, fetch_all, fetch_one, rows_to_jsonable, to_jsonable
+from Backend.db import as_jsonb, execute, fetch_all, fetch_one, rows_to_jsonable, to_jsonable
 from Backend.documents.chunker import chunk_text
 from Backend.documents.classifier import classify_document
 from Backend.documents.evidence_extractor import extract_issue_candidates, extract_timeline_candidates
@@ -70,7 +70,7 @@ async def save_upload(file: UploadFile, matter_uid: str | None = None) -> dict[s
         VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
         RETURNING id, document_uid::text, organization_id, matter_id, uploaded_by_user_id, document_type, title, file_name, mime_type, file_size_bytes, storage_path, storage_hash, extraction_status, metadata, created_at, updated_at
         """,
-        [ctx["organization_id"], matter_id, ctx["user_id"], doc_type, safe_name, safe_name, file.content_type, len(content), str(path), digest, text, status, {"parse_error": parse_error} if parse_error else {}],
+        [ctx["organization_id"], matter_id, ctx["user_id"], doc_type, safe_name, safe_name, file.content_type, len(content), str(path), digest, text, status, as_jsonb({"parse_error": parse_error} if parse_error else {})],
         returning=True,
     )
     doc = rows[0]
@@ -87,7 +87,7 @@ async def save_upload(file: UploadFile, matter_uid: str | None = None) -> dict[s
                 word_count = EXCLUDED.word_count,
                 metadata = EXCLUDED.metadata
             """,
-            [doc["id"], ctx["organization_id"], matter_id, c["chunk_index"], c["chunk_text"], c["chunk_type"], c["token_count"], c["word_count"], {}],
+            [doc["id"], ctx["organization_id"], matter_id, c["chunk_index"], c["chunk_text"], c["chunk_type"], c["token_count"], c["word_count"], as_jsonb({})],
         )
     result = to_jsonable(doc)
     result["chunks_created"] = len(chunks)

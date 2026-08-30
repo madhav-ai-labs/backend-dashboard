@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+from pathlib import Path
+
 from fastapi import APIRouter, File, HTTPException, Query, Request, UploadFile
+from fastapi.responses import FileResponse
 
 from Backend.config import get_settings
 from Backend.documents.service import get_document, get_document_chunks, list_documents, save_upload
@@ -37,6 +40,22 @@ def get(document_uid: str, include_text: bool = False):
     if not doc:
         raise HTTPException(status_code=404, detail="Document not found")
     return doc
+
+
+@router.get("/{document_uid}/file")
+def file(document_uid: str):
+    """Serve the stored original so an uploaded document can actually be read."""
+    doc = get_document(document_uid)
+    if not doc:
+        raise HTTPException(status_code=404, detail="Document not found")
+    path = doc.get("storage_path")
+    if not path or not Path(path).exists():
+        raise HTTPException(status_code=404, detail="Stored file is no longer available")
+    return FileResponse(
+        path,
+        media_type=doc.get("mime_type") or "application/octet-stream",
+        filename=doc.get("file_name") or Path(path).name,
+    )
 
 
 @router.get("/{document_uid}/chunks")
