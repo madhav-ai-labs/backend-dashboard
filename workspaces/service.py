@@ -118,6 +118,21 @@ def delete_workspace(matter_uid: str) -> bool:
     matter. Callers should say so before asking the user to confirm.
     """
     ctx = get_dev_context()
+    # Calendar events mirrored from this matter's tasks/notes go with it. Their
+    # FK is ON DELETE SET NULL like documents and drafts, but those are real work
+    # worth keeping detached — a mirrored reminder for a matter that no longer
+    # exists is just a phantom entry on the calendar.
+    execute(
+        """
+        DELETE FROM workspace_events
+        WHERE organization_id = %s
+          AND matter_id = (
+              SELECT id FROM workspace_matters
+              WHERE matter_uid = %s AND organization_id = %s
+          )
+        """,
+        [ctx["organization_id"], matter_uid, ctx["organization_id"]],
+    )
     rows = execute(
         """
         DELETE FROM workspace_matters
@@ -162,6 +177,10 @@ def get_workspace_sections(matter_uid: str) -> dict[str, Any]:
         return {}
     metadata = ws.get("metadata") or {}
     return {
+        # `tasks` and `filings` were missing here, so the frontend had to fetch
+        # the whole matter alongside this endpoint just to read them.
+        "tasks": metadata.get("tasks", []),
+        "filings": metadata.get("filings", []),
         "notes": metadata.get("notes", []),
         "timeline": metadata.get("timeline", []),
         "issues": metadata.get("issues", []),
@@ -296,3 +315,49 @@ def get_workspace_detail(matter_uid: str) -> dict[str, Any] | None:
         "team": rows_to_jsonable(team),
         "brief": to_jsonable(brief) if brief else None,
     }
+
+
+def list_practice_tasks(status: str = "open", limit: int = 100) -> list[dict[str, Any]]:
+    """
+    Every matter's tasks, flattened, newest matter first.
+
+    The Dashboard shows outstanding work across the practice, not per matter, and
+    tasks live inside each matter's metadata — so the flattening has to happen
+    here rather than in N round trips from the browser. Each row carries its
+    matter so the panel can say which case the task belongs to.
+    """
+    ctx = get_dev_context()
+    rows = fetch_all(
+        """
+        SELECT matter_uid::text, title AS matter_title,
+               COALESCE(metadata -> 'tasks', '[]'::jsonb) AS tasks
+        FROM workspace_matters
+        WHERE organization_id = %s
+        ORDER BY updated_at DESC NULLS LAST
+        """,
+        [ctx["organization_id"]],
+    )
+
+    out: list[dict[str, Any]] = []
+    for row in rows_to_jsonable(rows):
+        tasks = row.get("tasks")
+        if not isinstance(tasks, list):
+            continue
+        for task in tasks:
+            if not isinstance(task, dict):
+                continue
+            done = task.get("done") is True
+            if status == "open" and done:
+                continue
+            if status == "done" and not done:
+                continue
+            out.append(
+                {
+                    **task,
+                    "matter_uid": row.get("matter_uid"),
+                    "matter_title": row.get("matter_title"),
+                }
+            )
+            if len(out) >= limit:
+                return out
+    return out

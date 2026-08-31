@@ -4,7 +4,16 @@ from typing import Any, Optional
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
 
-from Backend.workspaces.service import add_section_item, create_workspace, delete_workspace, get_workspace, get_workspace_detail, get_workspace_sections, list_workspaces, update_workspace_fields, update_workspace_metadata
+from Backend.workspaces.service import add_section_item, create_workspace, delete_workspace, get_workspace, get_workspace_detail, get_workspace_sections, list_practice_tasks, list_workspaces, update_workspace_fields, update_workspace_metadata
+from Backend.workspaces.worklist import (
+    WorklistError,
+    delete_item,
+    delete_mirrored_event,
+    find_item,
+    replace_items,
+    upsert_item,
+    validate_item,
+)
 
 router = APIRouter(prefix="/workspaces", tags=["Workspaces"])
 
@@ -36,6 +45,12 @@ class SectionItem(BaseModel):
     item: dict[str, Any]
 
 
+class SectionItems(BaseModel):
+    """Whole-array replace — for bulk operations like reorder or clear-completed."""
+
+    items: list[Any] = Field(default_factory=list)
+
+
 @router.post("")
 def create(payload: WorkspaceCreate):
     return create_workspace(payload.title, payload.description, payload.court_name, payload.case_number, payload.client_name, payload.metadata)
@@ -44,6 +59,18 @@ def create(payload: WorkspaceCreate):
 @router.get("")
 def list_(status: str | None = None, limit: int = Query(50, ge=1, le=100), offset: int = Query(0, ge=0)):
     return {"results": list_workspaces(status, limit, offset)}
+
+
+@router.get("/tasks")
+def practice_tasks(
+    status: str = Query("open", pattern="^(open|done|all)$"),
+    limit: int = Query(100, ge=1, le=500),
+):
+    """
+    Outstanding tasks across every matter — what the Dashboard's Tasks panel
+    shows. Declared BEFORE `/{matter_uid}` so "tasks" is not matched as a uid.
+    """
+    return {"results": list_practice_tasks(status, limit)}
 
 
 @router.get("/{matter_uid}")
@@ -126,3 +153,58 @@ def add_item(matter_uid: str, section: str, payload: SectionItem):
     if not ws:
         raise HTTPException(status_code=404, detail="Workspace not found")
     return ws
+
+
+@router.put("/{matter_uid}/sections/{section}")
+def replace_section(matter_uid: str, section: str, payload: SectionItems):
+    """
+    Replace a whole section array.
+
+    For bulk edits only (reordering, clearing completed tasks). Single-item
+    changes should use the item routes below, which merge server-side and so
+    cannot lose a concurrent edit.
+    """
+    try:
+        items = replace_items(matter_uid, section, payload.items)
+    except WorklistError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    if items is None:
+        raise HTTPException(status_code=404, detail="Workspace not found")
+    return {"items": items}
+
+
+@router.put("/{matter_uid}/sections/{section}/items/{item_id}")
+def upsert_section_item(matter_uid: str, section: str, item_id: str, payload: SectionItem):
+    """
+    Insert or update one item.
+
+    The merge happens inside a single locked statement, so two clients editing
+    different items of the same list keep both changes — the whole-array PATCH
+    this replaces would silently drop one.
+    """
+    try:
+        item = validate_item(section, payload.item)
+    except WorklistError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    items = upsert_item(matter_uid, section, item_id, item)
+    if items is None:
+        raise HTTPException(status_code=404, detail="Workspace not found")
+    return {"items": items}
+
+
+@router.delete("/{matter_uid}/sections/{section}/items/{item_id}")
+def delete_section_item(matter_uid: str, section: str, item_id: str):
+    """
+    Remove one item, and the calendar event it mirrored.
+
+    Deleting the event here rather than trusting the client means a failed
+    browser request cannot leave a reminder for a task that no longer exists.
+    """
+    existing = find_item(matter_uid, section, item_id)
+    items = delete_item(matter_uid, section, item_id)
+    if items is None:
+        raise HTTPException(status_code=404, detail="Workspace not found")
+    if existing:
+        delete_mirrored_event(existing.get("eventUid"))
+    return {"items": items}
