@@ -95,6 +95,8 @@ temp/
 tmp/
 storage/uploads/
 storage/temp/
+# Generated drafting exports — runtime output, never source.
+storage/exports/
 artifacts/generated/
 artifacts/exports/
 
