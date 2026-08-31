@@ -157,3 +157,9 @@ config.local.py
 # Miscellaneous
 # ==========================================
 coverage.xml
+
+# Other Files 
+MASTER_TODO_LIST.md
+future_todo_list.md
+PRODUCTION_BACKEND_v5.md
+SETUP_GUIDE_DOCKER_BACKEND_FRONTEND.md

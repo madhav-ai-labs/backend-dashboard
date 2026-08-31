@@ -185,3 +185,114 @@ def add_section_item(matter_uid: str, section: str, item: dict[str, Any]) -> dic
     current.append(item)
     metadata[section] = current
     return update_workspace_metadata(matter_uid, metadata)
+
+
+def get_workspace_detail(matter_uid: str) -> dict[str, Any] | None:
+    """
+    Everything the Matter Cabin needs, in one round trip.
+
+    Deliberately returns RAW domain data — arrays, counts, timestamps — and not
+    the shape the Cabin renders. Chips, badges, labels and colours are the
+    frontend's vocabulary; pushing them into the backend is exactly how the
+    design language got split and flattened before. `lib/api-mappers` assembles
+    the view model from this.
+    """
+    ws = get_workspace(matter_uid)
+    if not ws:
+        return None
+
+    ctx = get_dev_context()
+    org = ctx["organization_id"]
+    metadata = ws.get("metadata") or {}
+    matter_id = ws["id"]
+
+    # Next upcoming and most recent past event, for the status cards.
+    upcoming = fetch_all(
+        """
+        SELECT event_uid::text, title, event_type, status, starts_at, ends_at, all_day, location
+        FROM workspace_events
+        WHERE organization_id = %s AND matter_id = %s AND starts_at >= NOW()
+        ORDER BY starts_at ASC
+        LIMIT 5
+        """,
+        [org, matter_id],
+    )
+    past = fetch_all(
+        """
+        SELECT event_uid::text, title, event_type, status, starts_at
+        FROM workspace_events
+        WHERE organization_id = %s AND matter_id = %s AND starts_at < NOW()
+        ORDER BY starts_at DESC
+        LIMIT 5
+        """,
+        [org, matter_id],
+    )
+
+    artifacts = fetch_all(
+        """
+        SELECT artifact_uid::text, title, artifact_type, status, updated_at
+        FROM workspace_artifacts
+        WHERE organization_id = %s AND matter_id = %s
+        ORDER BY updated_at DESC NULLS LAST
+        LIMIT 20
+        """,
+        [org, matter_id],
+    )
+
+    documents = fetch_one(
+        """
+        SELECT COUNT(*) AS total,
+               COUNT(*) FILTER (WHERE document_type IN ('court_order', 'judgment')) AS orders
+        FROM workspace_documents
+        WHERE organization_id = %s AND matter_id = %s AND is_deleted = false
+        """,
+        [org, matter_id],
+    ) or {"total": 0, "orders": 0}
+
+    team = fetch_all(
+        """
+        SELECT u.user_uid::text, u.full_name, u.email, om.role
+        FROM organization_members om
+        JOIN app_users u ON u.id = om.user_id
+        WHERE om.organization_id = %s AND om.status = 'active'
+        ORDER BY u.full_name NULLS LAST, u.email
+        LIMIT 50
+        """,
+        [org],
+    )
+
+    # The AI brief lives in the existing enrichment table. It stays empty until
+    # the LLM phase; the panel renders its own empty state meanwhile.
+    brief = None
+    try:
+        brief = fetch_one(
+            """
+            SELECT content, status, model_name, updated_at
+            FROM llm_case_enrichments
+            WHERE case_uid = %s AND enrichment_type = 'matter_brief'
+            ORDER BY updated_at DESC NULLS LAST
+            LIMIT 1
+            """,
+            [matter_uid],
+        )
+    except Exception:
+        brief = None
+
+    return {
+        "matter": to_jsonable(ws),
+        "sections": get_workspace_sections(matter_uid),
+        # Free-form metadata arrays the Cabin panels read directly.
+        "tasks": metadata.get("tasks", []),
+        "filings": metadata.get("filings", []),
+        "key_facts": metadata.get("key_facts", []),
+        "tags": metadata.get("tags", []),
+        "shared_with": metadata.get("shared_with", []),
+        "events": {
+            "upcoming": rows_to_jsonable(upcoming),
+            "past": rows_to_jsonable(past),
+        },
+        "artifacts": rows_to_jsonable(artifacts),
+        "documents": to_jsonable(documents),
+        "team": rows_to_jsonable(team),
+        "brief": to_jsonable(brief) if brief else None,
+    }

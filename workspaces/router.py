@@ -4,7 +4,7 @@ from typing import Any, Optional
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
 
-from Backend.workspaces.service import add_section_item, create_workspace, delete_workspace, get_workspace, get_workspace_sections, list_workspaces, update_workspace_fields, update_workspace_metadata
+from Backend.workspaces.service import add_section_item, create_workspace, delete_workspace, get_workspace, get_workspace_detail, get_workspace_sections, list_workspaces, update_workspace_fields, update_workspace_metadata
 
 router = APIRouter(prefix="/workspaces", tags=["Workspaces"])
 
@@ -98,6 +98,15 @@ def delete(matter_uid: str):
     if not delete_workspace(matter_uid):
         raise HTTPException(status_code=404, detail="Workspace not found")
     return {"deleted": True, "matter_uid": matter_uid}
+
+
+@router.get("/{matter_uid}/detail")
+def detail(matter_uid: str):
+    """Everything the Matter Cabin renders, in one round trip (raw domain data)."""
+    payload = get_workspace_detail(matter_uid)
+    if not payload:
+        raise HTTPException(status_code=404, detail="Workspace not found")
+    return payload
 
 
 @router.get("/{matter_uid}/sections")

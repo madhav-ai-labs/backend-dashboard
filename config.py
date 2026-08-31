@@ -1,18 +1,4 @@
-"""Application configuration for Madhav-ai Backend v5.
-
-Backend owns its own `.env`. The database package/folder is intentionally separate.
-
-CHANGES vs original:
-- Added LLM generation tuning knobs (temperature/top_p/num_predict/repeat_penalty)
-  that were previously not set at all, meaning Ollama was running on its own
-  defaults (often unbounded output length + higher temperature than you want
-  for factual legal answers).
-- Added a separate connect timeout so a dead/unreachable Ollama fails fast
-  instead of hanging for the full LLM_TIMEOUT_SECONDS.
-- Added optional fallback-provider settings (OpenAI-compatible: Groq, Together,
-  Fireworks, etc.) so the adapter can fail over instead of hard-erroring when
-  the primary provider is unavailable. All of these are optional / default to
-  "off" so nothing changes unless you configure them.
+"""
 """
 from __future__ import annotations
 
