@@ -30,7 +30,9 @@ from Backend.config import get_settings
 from Backend.db import close_pool, init_pool, to_jsonable
 from Backend.documents.router import router as documents_router
 from Backend.drafting.drafting_router import router as drafting_router
+from Backend.events.router import router as events_router
 from Backend.jobs.router import router as jobs_router
+from Backend.organizations.router import router as organizations_router
 from Backend.models import ChatRequest, SearchRequest
 from Backend.precedent.router import router as precedent_router
 from Backend.rag.router import router as rag_router
@@ -83,6 +85,8 @@ app.include_router(sessions_router)
 app.include_router(rag_router)
 app.include_router(precedent_router)
 app.include_router(artifacts_router)
+app.include_router(events_router)
+app.include_router(organizations_router)
 app.include_router(documents_router)
 app.include_router(drafting_router)
 app.include_router(admin_router)

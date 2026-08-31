@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field, field_validator
 from Backend.artifacts.service import create_artifact, get_artifact
 from Backend.config import get_settings
 from Backend.llm.adapter import generate_llm_completion
+from Backend.drafting.analyzer import analyze_draft
 from Backend.drafting.template_matcher import resolve_template
 from Backend.drafting.templates_registry import (
     BNS_NOTE,
@@ -66,8 +67,8 @@ code or its separate router prefix (/api/draft/...) is reused.
 # Request / response models
 # ---------------------------------------------------------------------------
 
-_VALID_TONES = {"formal", "aggressive", "concise", "consumer_friendly"}
-_VALID_LANGUAGES = {"english", "hindi", "marathi", "tamil", "telugu", "bengali"}
+_VALID_TONES = {"formal", "persuasive", "aggressive", "concise", "consumer_friendly"}
+_VALID_LANGUAGES = {"english", "hindi", "kannada", "marathi", "tamil", "telugu", "bengali"}
 
 
 class DraftRequest(BaseModel):
@@ -402,6 +403,14 @@ OUTPUT THE FULLY REFINED DOCUMENT (COMPLETE AND COURT-READY -- NO PREAMBLE):"""
 # Endpoints
 # ---------------------------------------------------------------------------
 
+class AnalyzeRequest(BaseModel):
+    """Analyse a draft. Supply the text, an artifact to read it from, or both."""
+
+    draft: Optional[str] = None
+    artifact_uid: Optional[str] = None
+    draft_type: Optional[str] = None
+
+
 @router.post("/generate")
 def generate_draft(payload: DraftRequest):
     template_match = resolve_template(payload.draft_type)
@@ -550,6 +559,26 @@ def export_pdf(payload: ExportPdfRequest):
     if result["status"] == "fallback":
         return result
     raise HTTPException(status_code=500, detail=result.get("message", "PDF generation failed."))
+
+
+@router.post("/analyze")
+def analyze(payload: AnalyzeRequest):
+    """
+    Review the current draft and return the Drafting Studio's insight cards.
+
+    Rules-based and model-free, so the panel works before any LLM is installed.
+    Resolves the template from `artifact_uid` when the draft came from one.
+    """
+    draft = payload.draft
+    draft_type = payload.draft_type
+    if payload.artifact_uid:
+        artifact = get_artifact(payload.artifact_uid)
+        if not artifact:
+            raise HTTPException(status_code=404, detail=f"Artifact '{payload.artifact_uid}' not found.")
+        draft = draft or artifact.get("content") or ""
+        draft_type = draft_type or (artifact.get("content_json") or {}).get("template_key") or artifact.get("artifact_type")
+
+    return {"insights": analyze_draft(draft or "", draft_type)}
 
 
 @router.get("/templates")

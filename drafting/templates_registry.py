@@ -266,6 +266,13 @@ TONE_INSTRUCTIONS: dict[str, str] = {
         "Avoid contractions, colloquialisms, and personal opinions. "
         "Use 'this Hon'ble Court' and 'the learned counsel for the respondent' throughout."
     ),
+    "persuasive": (
+        "Argue to convince rather than to assert. Lead each submission with the proposition, "
+        "then the authority, then the application to these facts. "
+        "Acknowledge the opposing contention before answering it, so the answer lands. "
+        "Prefer 'it is respectfully submitted that' over bare assertion, and let the "
+        "reasoning carry the weight rather than adjectives. Court-level professionalism throughout."
+    ),
     "aggressive": (
         "Adopt the uncompromising posture of an advocate pressing a strong case. "
         "Emphasise breaches, violations, and consequences in clear terms. "
@@ -291,6 +298,7 @@ TONE_INSTRUCTIONS: dict[str, str] = {
 LANGUAGE_PROMPTS: dict[str, str] = {
     "english": "",
     "hindi": "\n\nLANGUAGE INSTRUCTION: Translate the entire document into formal legal Hindi (Devanagari script). Use standard legal Hindi terminology (न्यायालय, याचिकाकर्ता, प्रतिवादी, आवेदन, etc.). Maintain all case citations in English.",
+    "kannada": "\n\nLANGUAGE INSTRUCTION: Translate the entire document into formal Kannada (Kannada script). Use Karnataka High Court standard Kannada legal terminology. Maintain all case citations in English.",
     "marathi": "\n\nLANGUAGE INSTRUCTION: Translate the entire document into formal Marathi (Devanagari script). Use Maharashtra court-standard Marathi legal terminology. Maintain all case citations in English.",
     "tamil": "\n\nLANGUAGE INSTRUCTION: Translate the entire document into formal Tamil (Tamil script). Use Madras High Court standard Tamil legal terminology. Maintain all case citations in English.",
     "telugu": "\n\nLANGUAGE INSTRUCTION: Translate the entire document into formal Telugu (Telugu script). Use Andhra Pradesh / Telangana High Court standard legal terminology. Maintain all case citations in English.",
@@ -298,6 +306,10 @@ LANGUAGE_PROMPTS: dict[str, str] = {
 }
 
 JURISDICTION_RULES: dict[str, str] = {
+    "pan_india": (
+        "No state-specific practice rule applies. Follow the general procedure under the "
+        "governing central legislation and the practice of the court named in the draft."
+    ),
     "maharashtra": "Follow Bombay High Court Original Side / Appellate Side Rules as applicable. Refer to Bombay Civil Manual. Stamp duty under Maharashtra Stamp Act 2017.",
     "delhi": "Follow Delhi High Court (Original Side) Rules 2018. Refer to Delhi Courts Practice Directions. Include District Court Establishment details where relevant.",
     "karnataka": "Follow Karnataka High Court Rules. Cite under Karnataka Civil Rules of Practice 1967 where applicable.",

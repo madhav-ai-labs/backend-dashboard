@@ -1,10 +1,14 @@
 from __future__ import annotations
 
+from typing import Any
+
 from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import FileResponse
 from pathlib import Path
+from pydantic import BaseModel
 
 from Backend.cases.service import get_case_authority, get_case_citations, get_case_paragraphs, get_case_relationships, get_case_viewer
+from Backend.cases.annotations_service import delete_annotation, list_annotations, save_annotation
 from Backend.services.resolved_case_service import get_case_by_uid, list_cases
 
 router = APIRouter(prefix="/cases", tags=["Cases"])
@@ -62,3 +66,35 @@ def pdf(case_uid: str):
     if case.get("pdf_url"):
         return {"pdf_url": case.get("pdf_url"), "message": "PDF is available as external URL."}
     raise HTTPException(status_code=404, detail="PDF not available for this case")
+
+
+# ── Annotations ────────────────────────────────────────────────────────────
+#
+# Highlight/underline marks made in the Case Viewer. The body is the frontend's
+# `StoredAnnotation` union verbatim — a `pdf` mark carries normalised page rects,
+# a `text` mark carries character offsets — so one pair of endpoints serves both
+# engines and marks survive a reload.
+
+
+class AnnotationPayload(BaseModel):
+    annotation: dict[str, Any]
+
+
+@router.get("/{case_uid}/annotations")
+def annotations(case_uid: str):
+    return {"annotations": list_annotations(case_uid)}
+
+
+@router.post("/{case_uid}/annotations")
+def add_annotation(case_uid: str, payload: AnnotationPayload):
+    try:
+        return save_annotation(case_uid, payload.annotation)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.delete("/{case_uid}/annotations/{annotation_id}")
+def remove_annotation(case_uid: str, annotation_id: str):
+    if not delete_annotation(case_uid, annotation_id):
+        raise HTTPException(status_code=404, detail="Annotation not found")
+    return {"deleted": True, "annotation_id": annotation_id}
