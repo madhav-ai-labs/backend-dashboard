@@ -317,47 +317,64 @@ def get_workspace_detail(matter_uid: str) -> dict[str, Any] | None:
     }
 
 
-def list_practice_tasks(status: str = "open", limit: int = 100) -> list[dict[str, Any]]:
+def list_practice_items(
+    section: str,
+    *,
+    status: str = "all",
+    limit: int = 100,
+) -> list[dict[str, Any]]:
     """
-    Every matter's tasks, flattened, newest matter first.
+    One metadata array flattened across every matter, newest matter first.
 
-    The Dashboard shows outstanding work across the practice, not per matter, and
-    tasks live inside each matter's metadata — so the flattening has to happen
-    here rather than in N round trips from the browser. Each row carries its
-    matter so the panel can say which case the task belongs to.
+    Tasks and notes live inside each matter's `metadata`, but the practice-level
+    screens (`/workspace/tasks`, `/workspace/notes`) and the Dashboard show them
+    across the whole practice. Flattening here keeps that to one query; doing it
+    in the browser costs one request per matter and grows with the caseload.
+
+    Each item carries its owning matter, which is not decoration -- the screens
+    write edits back through the per-item endpoints, and those are addressed by
+    `matter_uid`.
+
+    `status` applies only to sections whose items have a `done` flag (tasks).
     """
     ctx = get_dev_context()
     rows = fetch_all(
         """
         SELECT matter_uid::text, title AS matter_title,
-               COALESCE(metadata -> 'tasks', '[]'::jsonb) AS tasks
+               COALESCE(metadata -> %s, '[]'::jsonb) AS items
         FROM workspace_matters
         WHERE organization_id = %s
         ORDER BY updated_at DESC NULLS LAST
         """,
-        [ctx["organization_id"]],
+        [section, ctx["organization_id"]],
     )
 
     out: list[dict[str, Any]] = []
     for row in rows_to_jsonable(rows):
-        tasks = row.get("tasks")
-        if not isinstance(tasks, list):
+        items = row.get("items")
+        if not isinstance(items, list):
             continue
-        for task in tasks:
-            if not isinstance(task, dict):
+        for item in items:
+            if not isinstance(item, dict):
                 continue
-            done = task.get("done") is True
+            done = item.get("done") is True
             if status == "open" and done:
                 continue
             if status == "done" and not done:
                 continue
             out.append(
                 {
-                    **task,
+                    **item,
                     "matter_uid": row.get("matter_uid"),
                     "matter_title": row.get("matter_title"),
                 }
             )
             if len(out) >= limit:
                 return out
+    return out
+
+
+def list_practice_tasks(status: str = "open", limit: int = 100) -> list[dict[str, Any]]:
+    """Outstanding tasks across every matter. See `list_practice_items`."""
+    return list_practice_items("tasks", status=status, limit=limit)
     return out

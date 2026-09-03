@@ -4,7 +4,7 @@ from typing import Any, Optional
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
 
-from Backend.workspaces.service import add_section_item, create_workspace, delete_workspace, get_workspace, get_workspace_detail, get_workspace_sections, list_practice_tasks, list_workspaces, update_workspace_fields, update_workspace_metadata
+from Backend.workspaces.service import add_section_item, create_workspace, delete_workspace, get_workspace, get_workspace_detail, get_workspace_sections, list_practice_items, list_practice_tasks, list_workspaces, update_workspace_fields, update_workspace_metadata
 from Backend.workspaces.worklist import (
     WorklistError,
     delete_item,
@@ -71,6 +71,21 @@ def practice_tasks(
     shows. Declared BEFORE `/{matter_uid}` so "tasks" is not matched as a uid.
     """
     return {"results": list_practice_tasks(status, limit)}
+
+
+@router.get("/notes")
+def practice_notes(limit: int = Query(200, ge=1, le=500)):
+    """
+    Every matter's notes, flattened — the practice-wide Notes screen.
+
+    The mirror of `/tasks`. Without it the screen had to fan out one request per
+    matter and merge in the browser, which is fine at one matter and linear in
+    the caseload after that. Also declared BEFORE `/{matter_uid}`, or "notes" is
+    matched as a matter uid.
+
+    No `status` filter: unlike a task, a note is never done.
+    """
+    return {"results": list_practice_items("notes", limit=limit)}
 
 
 @router.get("/{matter_uid}")
