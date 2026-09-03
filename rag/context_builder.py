@@ -204,6 +204,18 @@ def build_context_pack(
 
 
 def _build_selected_case_context(query: str, case_uid: str, limit: int) -> dict[str, Any]:
+    """Superseded -- do not wire this back up.
+
+    This loads the FIRST N paragraphs of a judgment by paragraph_number, which
+    is the caption, the appearances and the procedural preamble. It was the
+    evidence every Case Intelligence preset received, which is why all nine
+    produced the same shallow answer regardless of what they asked for.
+
+    Case-scoped retrieval now lives in `Backend/research/retrieval.py`, which
+    ranks the case's semantic chunks against the preset's own vocabulary. This
+    function is kept only because `selected_case_uid` remains part of
+    build_context_pack's signature for callers outside the research path.
+    """
     case_context = _load_case_context(case_uid)
     diagnostics: dict[str, Any] = {"selected_case_uid": case_uid, "case_bound": True}
     if not case_context:

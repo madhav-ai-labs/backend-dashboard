@@ -36,6 +36,7 @@ from Backend.organizations.router import router as organizations_router
 from Backend.models import ChatRequest, SearchRequest
 from Backend.precedent.router import router as precedent_router
 from Backend.rag.router import router as rag_router
+from Backend.research.router import router as research_router
 from Backend.retrieval.router import route_query
 from Backend.search.search_router import router as search_router
 from Backend.sessions.router import router as sessions_router
@@ -83,6 +84,7 @@ app.include_router(cases_router)
 app.include_router(workspaces_router)
 app.include_router(sessions_router)
 app.include_router(rag_router)
+app.include_router(research_router)
 app.include_router(precedent_router)
 app.include_router(artifacts_router)
 app.include_router(events_router)

@@ -14,6 +14,7 @@ from Backend.rag.answer_generator import generate_answer
 from Backend.rag.context_builder import build_context_pack
 from Backend.rag.hallucination_guard import guard_answer
 from Backend.rag.verification_report import build_verification_report
+from Backend.research.service import run_research
 from Backend.llm.adapter import stream_llm_answer
 from Backend.utils.sanitize import mask_case_uid_in_text, remove_case_uid_recursive
 
@@ -54,42 +55,50 @@ class RagRequest(BaseModel):
     facet: str | None = None
 
 
-_FACET_INSTRUCTIONS = {
-    "key-points": "Use at most four bullets and 110 words total. State material facts, procedural step, and final disposition using source-near language.",
-    "judgements": "Use at most three bullets and 100 words total. State only the court's holding, order, and reasons expressly recorded. Do not invent a ratio.",
-    "quick-brief": "Use at most 110 words total. Provide Issue, What happened, Order, and Practical effect as short labelled lines.",
-    "legal-test": "Use at most 90 words. Identify any legal test, statutory standard, or principle expressly applied. If none is stated, say so.",
-    "arguments": "Use at most four bullets and 110 words total. Separate submissions made for the petitioner and respondents only if recorded.",
-    "weakness": "Use at most three bullets and 90 words total. Identify only limitations visible in this record; do not speculate.",
-    "strategy": "Use at most three bullets and 100 words total. State only next procedural steps supported by the order or record; do not give unsupported advice.",
-    "fact-vs-law": "Use at most 110 words. Separate recorded facts/procedural facts from legal issues or reasoning. Mark an absent category as not stated.",
-    "citations": "Use at most six bullets and 100 words total. List only authorities, statutes, or case numbers actually cited in the supplied paragraphs.",
-}
-
-
-def _case_analysis_query(query: str, facet: str | None, evidence: list[dict]) -> str:
-    """Give the model a lawyer-facing task without exposing a database UID."""
-    first = evidence[0] if evidence else {}
-    case_name = first.get("case_title") or "Selected case"
-    case_number = first.get("citation") or "case number not available"
-    instruction = _FACET_INSTRUCTIONS.get(facet or "", query)
-    return (
-        f"Selected case: {case_name} ({case_number}).\n"
-        f"Requested analysis: {instruction}\n"
-        "Use only the supplied case paragraphs. Cite every conclusion with [E#]."
-    )
+# The nine facet instructions that lived here now live in
+# `Backend/research/presets.py`, where they sit beside each preset's retrieval
+# vocabulary. Keeping the objective and the retrieval strategy in one place is
+# what stopped all nine facets from retrieving identical evidence.
 
 
 @router.post("/answer")
 def answer(payload: RagRequest):
+    """Corpus-wide RAG, and a compatibility alias for Research Mode.
+
+    A request carrying `case_uid` is a Research Mode request in everything but
+    name -- one identified judgment, one preset. Those are delegated to
+    `POST /research`, so there is exactly one case-scoped retrieval
+    implementation rather than two that drift apart. `facet` maps to `preset`.
+
+    Requests without a `case_uid` are broad corpus questions and keep the
+    original behaviour unchanged.
+    """
     case_uid = getattr(payload, "case_uid", None)
+
+    if case_uid:
+        result = run_research(
+            payload.query,
+            case_uid=case_uid,
+            preset_id=getattr(payload, "facet", None),
+            limit=payload.limit,
+        )
+        # Re-shaped to this endpoint's response contract, which existing callers
+        # already read.
+        return {
+            "query": result["query"],
+            "answer": result["answer"],
+            "evidence": result["evidence"],
+            "semantic_chunks": [],
+            "verification": result["verification"],
+            "search_diagnostics": result.get("diagnostics"),
+        }
+
     try:
         evidence_payload = build_context_pack(
             payload.query,
             filters=payload.filters,
             limit=payload.limit,
             include_semantic=True,
-            selected_case_uid=case_uid,
         )
     except Exception as exc:
         evidence_payload = {
@@ -100,25 +109,18 @@ def answer(payload: RagRequest):
         }
 
     evidence = evidence_payload["evidence"]
-    analysis_query = _case_analysis_query(payload.query, getattr(payload, "facet", None), evidence) if case_uid else payload.query
-    analysis_style = "case_analysis" if case_uid else payload.style
-    draft = generate_answer(analysis_query, evidence, style=analysis_style)
-    guarded = guard_answer(draft, evidence, expected_case_uid=case_uid)
-    report = build_verification_report(guarded["answer"], evidence, expected_case_uid=case_uid)
+    draft = generate_answer(payload.query, evidence, style=payload.style)
+    guarded = guard_answer(draft, evidence)
+    report = build_verification_report(guarded["answer"], evidence)
 
     # Sanitize outputs for frontend: mask any visible case UIDs in the query and remove `case_uid` keys from
     # evidence/semantic chunks/verification structures so internal UIDs are not exposed to users.
-    safe_query = mask_case_uid_in_text(payload.query or "")
-    safe_evidence = remove_case_uid_recursive(evidence)
-    safe_semantic = remove_case_uid_recursive(evidence_payload.get("semantic_chunks", []))
-    safe_report = remove_case_uid_recursive(report)
-
     return {
-        "query": safe_query,
+        "query": mask_case_uid_in_text(payload.query or ""),
         "answer": mask_case_uid_in_text(guarded["answer"]),
-        "evidence": safe_evidence,
-        "semantic_chunks": safe_semantic,
-        "verification": safe_report,
+        "evidence": remove_case_uid_recursive(evidence),
+        "semantic_chunks": remove_case_uid_recursive(evidence_payload.get("semantic_chunks", [])),
+        "verification": remove_case_uid_recursive(report),
         "search_diagnostics": evidence_payload["search"].get("diagnostics"),
     }
 
