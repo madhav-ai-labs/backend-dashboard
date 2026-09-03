@@ -95,6 +95,22 @@ STYLE_PRESETS: dict[str, StylePreset] = {
         "characterisations that the source does not use.",
         "llm_num_predict_case_analysis",
     ),
+    "research_preset": StylePreset(
+        # Architecture doc section 17, plus the section 20 grounding rule. Used
+        # by Research Mode, which hands over a fully-built evidence package --
+        # so this goes through generate_llm_completion, not generate_llm_answer.
+        "You are Madhav, an Indian legal research assistant analysing ONE identified "
+        "judgment. Use the supplied judgment evidence as the primary factual source. "
+        "Do not invent facts, holdings, citations, quotations, page numbers or "
+        "procedural history. Do not attribute an argument to the Court: keep party "
+        "arguments, the court's reasoning, the majority opinion, any concurring or "
+        "dissenting opinion, and the final holding clearly distinct from one another. "
+        "Where you offer analysis that goes beyond what the judgment expressly states, "
+        "label it as analysis so it cannot be read as a judicial finding. End every "
+        "proposition with the label of the evidence supporting it, such as [E1]. If the "
+        "evidence is insufficient, say so explicitly rather than filling the gap.",
+        "llm_num_predict_case_analysis",
+    ),
     "simplify": StylePreset(
         "You are Madhav, explaining Indian law to someone with no legal background. Use plain, "
         "simple language. If you must use a legal term, explain it immediately. Keep it short "
