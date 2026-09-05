@@ -4,7 +4,8 @@ from typing import Any, Optional
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
 
-from Backend.workspaces.service import add_section_item, create_workspace, delete_workspace, get_workspace, get_workspace_detail, get_workspace_sections, list_practice_items, list_practice_tasks, list_workspaces, update_workspace_fields, update_workspace_metadata
+from Backend.workspaces.service import add_section_item, create_workspace, delete_workspace, get_workspace, get_workspace_detail, count_workspaces, get_workspace_sections, list_practice_items, list_practice_tasks, list_workspaces, update_workspace_fields, update_workspace_metadata
+from Backend.workspaces import practice
 from Backend.workspaces.worklist import (
     WorklistError,
     delete_item,
@@ -57,7 +58,21 @@ def create(payload: WorkspaceCreate):
 
 
 @router.get("")
-def list_(status: str | None = None, limit: int = Query(50, ge=1, le=100), offset: int = Query(0, ge=0)):
+def list_(
+    status: str | None = None,
+    limit: int = Query(50, ge=1, le=100),
+    offset: int = Query(0, ge=0),
+    count_only: bool = Query(False, description="Return only {'count': n}, with no rows and no limit"),
+):
+    """
+    Matters for this organization.
+
+    `count_only` exists because a nav badge needs a number, not rows: the list is
+    capped at 100, so counting the rows gave a floor rather than a count, and it
+    transferred every matter's whole `metadata` blob to produce one integer.
+    """
+    if count_only:
+        return {"count": count_workspaces(status)}
     return {"results": list_workspaces(status, limit, offset)}
 
 
@@ -86,6 +101,64 @@ def practice_notes(limit: int = Query(200, ge=1, le=500)):
     No `status` filter: unlike a task, a note is never done.
     """
     return {"results": list_practice_items("notes", limit=limit)}
+
+
+# ── The practice's own worklist ────────────────────────────────────────────
+#
+# Distinct from `/tasks` and `/notes` above, and the distinction is the point.
+# Those roll UP across matters: every case's tasks, tagged with the case they
+# belong to. These are items that belong to no case at all -- "renew the bar
+# council registration" -- and live in their own table.
+#
+# Declared before `/{matter_uid}`, or "practice" is matched as a matter uid.
+
+
+@router.get("/practice/{section}")
+def practice_worklist(
+    section: str,
+    status: str = Query("all", pattern="^(open|done|all)$"),
+    count_only: bool = Query(False, description="Return only {'count': n}"),
+):
+    """One section of the practice's own worklist. `section` is tasks | notes."""
+    try:
+        if count_only:
+            return {"count": practice.count_items(section, status=status)}
+        return {"items": practice.list_items(section)}
+    except WorklistError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.put("/practice/{section}/items/{item_id}")
+def upsert_practice_item(section: str, item_id: str, payload: SectionItem):
+    """
+    Insert or update one practice item.
+
+    Validated by the same `validate_item` the matter items use, so the two stores
+    cannot drift into different shapes.
+    """
+    try:
+        item = practice.validate_item(section, payload.item)
+        return {"items": practice.upsert_item(section, item_id, item)}
+    except WorklistError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.delete("/practice/{section}/items/{item_id}")
+def delete_practice_item(section: str, item_id: str):
+    """
+    Remove one practice item, and the calendar event it mirrored.
+
+    Deleting the event here rather than trusting the client means a failed
+    browser request cannot leave a reminder for a task that no longer exists.
+    """
+    try:
+        existing = practice.find_item(section, item_id)
+        items = practice.delete_item(section, item_id)
+    except WorklistError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    if existing:
+        delete_mirrored_event(existing.get("eventUid"))
+    return {"items": items}
 
 
 @router.get("/{matter_uid}")

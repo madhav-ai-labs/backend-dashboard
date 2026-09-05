@@ -44,6 +44,24 @@ def list_workspaces(status: str | None = None, limit: int = 50, offset: int = 0)
     return rows_to_jsonable(rows)
 
 
+def count_workspaces(status: str | None = None) -> int:
+    """
+    How many matters this organization has -- exactly.
+
+    The same WHERE as `list_workspaces` with no LIMIT and no row transfer. The
+    caller used to count the returned rows, which capped at 100 and shipped every
+    matter's whole `metadata` blob to produce one integer.
+    """
+    ctx = get_dev_context()
+    params: list[Any] = [ctx["organization_id"]]
+    where = "organization_id = %s"
+    if status:
+        where += " AND status = %s"
+        params.append(status)
+    row = fetch_one(f"SELECT COUNT(*) AS count FROM workspace_matters WHERE {where}", params)
+    return int(row["count"]) if row else 0
+
+
 def get_workspace(matter_uid: str) -> dict[str, Any] | None:
     ctx = get_dev_context()
     row = fetch_one(
