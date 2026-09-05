@@ -25,13 +25,34 @@ def create_session(title: str, session_type: str = "research", matter_uid: str |
     return to_jsonable(rows[0])
 
 
-def list_sessions(matter_uid: str | None = None, limit: int = 50, offset: int = 0) -> list[dict[str, Any]]:
+def _session_filters(matter_uid: str | None) -> tuple[str, list[Any]]:
+    """The WHERE shared by the list and the count, so the two cannot disagree."""
     ctx = get_dev_context()
     params: list[Any] = [ctx["organization_id"]]
     where = "s.organization_id = %s"
     if matter_uid:
         where += " AND m.matter_uid = %s"
         params.append(matter_uid)
+    return where, params
+
+
+def count_sessions(matter_uid: str | None = None) -> int:
+    """An exact count for a nav badge -- no rows, no limit."""
+    where, params = _session_filters(matter_uid)
+    row = fetch_one(
+        f"""
+        SELECT COUNT(*) AS count
+        FROM workspace_sessions s
+        LEFT JOIN workspace_matters m ON m.id = s.matter_id
+        WHERE {where}
+        """,
+        params,
+    )
+    return int(row["count"]) if row else 0
+
+
+def list_sessions(matter_uid: str | None = None, limit: int = 50, offset: int = 0) -> list[dict[str, Any]]:
+    where, params = _session_filters(matter_uid)
     params.extend([limit, offset])
     rows = fetch_all(
         f"""

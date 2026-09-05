@@ -4,7 +4,7 @@ from typing import Any, Optional
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Query
 from pydantic import BaseModel, Field
 
-from Backend.sessions.service import add_message, branch_session, create_session, get_messages, get_session, list_sessions
+from Backend.sessions.service import add_message, branch_session, count_sessions, create_session, get_messages, get_session, list_sessions
 from Backend.sessions.memory_bridge import send_message_to_memory, memory_available
 
 router = APIRouter(prefix="/sessions", tags=["Sessions"])
@@ -30,7 +30,14 @@ def create(payload: SessionCreate):
 
 
 @router.get("")
-def list_(matter_uid: str | None = None, limit: int = Query(50, ge=1, le=100), offset: int = Query(0, ge=0)):
+def list_(
+    matter_uid: str | None = None,
+    limit: int = Query(50, ge=1, le=100),
+    offset: int = Query(0, ge=0),
+    count_only: bool = Query(False, description="Return only the count, with no rows and no limit"),
+):
+    if count_only:
+        return {"count": count_sessions(matter_uid)}
     return {"results": list_sessions(matter_uid, limit, offset)}
 
 
