@@ -42,7 +42,8 @@ def create_artifact(title: str, content: str, artifact_type: str = "draft", matt
     return to_jsonable(rows[0])
 
 
-def list_artifacts(matter_uid: str | None = None, session_uid: str | None = None, limit: int = 50, offset: int = 0) -> list[dict[str, Any]]:
+def _artifact_filters(matter_uid: str | None, session_uid: str | None) -> tuple[str, list[Any]]:
+    """The WHERE shared by the list and the count, so the two cannot disagree."""
     ctx = get_dev_context()
     params: list[Any] = [ctx["organization_id"]]
     where = "a.organization_id = %s"
@@ -52,6 +53,27 @@ def list_artifacts(matter_uid: str | None = None, session_uid: str | None = None
     if session_uid:
         where += " AND s.session_uid = %s"
         params.append(session_uid)
+    return where, params
+
+
+def count_artifacts(matter_uid: str | None = None, session_uid: str | None = None) -> int:
+    """An exact count for a nav badge -- no rows, no limit."""
+    where, params = _artifact_filters(matter_uid, session_uid)
+    row = fetch_one(
+        f"""
+        SELECT COUNT(*) AS count
+        FROM workspace_artifacts a
+        LEFT JOIN workspace_matters m ON m.id = a.matter_id
+        LEFT JOIN workspace_sessions s ON s.id = a.session_id
+        WHERE {where}
+        """,
+        params,
+    )
+    return int(row["count"]) if row else 0
+
+
+def list_artifacts(matter_uid: str | None = None, session_uid: str | None = None, limit: int = 50, offset: int = 0) -> list[dict[str, Any]]:
+    where, params = _artifact_filters(matter_uid, session_uid)
     params.extend([limit, offset])
     rows = fetch_all(
         f"""

@@ -18,10 +18,20 @@ READ_CHUNK_SIZE = 1024 * 1024  # 1 MB
 
 
 def _resolve_matter(matter_uid: str | None, org_id: int) -> int | None:
+    """
+    The matter row id for a uid, or None when no matter was asked for.
+
+    A uid that does not resolve raises rather than returning None. Silently
+    falling back to None meant an upload aimed at a matter — a stale active
+    matter, a deleted one, a typo — was stored practice-wide and answered 200,
+    so the caller had no way to know the file had not gone where it said.
+    """
     if not matter_uid:
         return None
     row = fetch_one("SELECT id FROM workspace_matters WHERE matter_uid = %s AND organization_id = %s", [matter_uid, org_id])
-    return row["id"] if row else None
+    if not row:
+        raise LookupError(f"Matter {matter_uid} does not exist in this organization")
+    return row["id"]
 
 
 async def _read_upload_limited(file: UploadFile, max_bytes: int) -> bytes:
@@ -42,6 +52,9 @@ async def _read_upload_limited(file: UploadFile, max_bytes: int) -> bytes:
 async def save_upload(file: UploadFile, matter_uid: str | None = None) -> dict[str, Any]:
     s = get_settings()
     ctx = get_dev_context()
+    # Resolved first: a bad matter_uid must fail before anything is written to
+    # disk, or a rejected upload still leaves a file behind.
+    matter_id = _resolve_matter(matter_uid, int(ctx["organization_id"]))
     max_bytes = s.max_upload_mb * 1024 * 1024
     content = await _read_upload_limited(file, max_bytes)
 
@@ -63,7 +76,6 @@ async def save_upload(file: UploadFile, matter_uid: str | None = None) -> dict[s
         parse_error = None
 
     doc_type = classify_document(safe_name, text)
-    matter_id = _resolve_matter(matter_uid, int(ctx["organization_id"]))
     rows = execute(
         """
         INSERT INTO workspace_documents(organization_id, matter_id, uploaded_by_user_id, document_type, title, file_name, mime_type, file_size_bytes, storage_path, storage_hash, extracted_text, extraction_status, metadata)
@@ -99,13 +111,44 @@ async def save_upload(file: UploadFile, matter_uid: str | None = None) -> dict[s
     return result
 
 
-def list_documents(matter_uid: str | None = None, limit: int = 50, offset: int = 0) -> list[dict[str, Any]]:
+def _document_filters(matter_uid: str | None) -> tuple[str, list[Any]]:
+    """The WHERE shared by the list and the count, so the two cannot disagree."""
     ctx = get_dev_context()
     params: list[Any] = [ctx["organization_id"]]
     where = "d.organization_id = %s AND d.is_deleted = false"
     if matter_uid:
         where += " AND m.matter_uid = %s"
         params.append(matter_uid)
+    return where, params
+
+
+def count_documents(matter_uid: str | None = None) -> dict[str, Any]:
+    """
+    An exact document count, plus the same count broken down by `document_type`.
+
+    The breakdown is here because "Court Orders" is a SUBSET of documents that the
+    frontend picks out by matching `document_type`, and a bare integer cannot
+    express that. Returning the raw type counts lets the frontend keep applying
+    its own rule -- moving the "what counts as a court order" vocabulary into the
+    backend is exactly how the design language got split before.
+    """
+    where, params = _document_filters(matter_uid)
+    rows = fetch_all(
+        f"""
+        SELECT COALESCE(d.document_type, 'unknown') AS document_type, COUNT(*) AS count
+        FROM workspace_documents d
+        LEFT JOIN workspace_matters m ON m.id = d.matter_id
+        WHERE {where}
+        GROUP BY 1
+        """,
+        params,
+    )
+    by_type = {str(r["document_type"]): int(r["count"]) for r in rows}
+    return {"count": sum(by_type.values()), "by_type": by_type}
+
+
+def list_documents(matter_uid: str | None = None, limit: int = 50, offset: int = 0) -> list[dict[str, Any]]:
+    where, params = _document_filters(matter_uid)
     params.extend([limit, offset])
     rows = fetch_all(
         f"""

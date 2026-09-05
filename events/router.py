@@ -5,7 +5,7 @@ from typing import Any, Optional
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
 
-from Backend.events.service import create_event, delete_event, get_event, list_events, update_event
+from Backend.events.service import count_events, create_event, delete_event, get_event, list_events, update_event
 
 router = APIRouter(prefix="/events", tags=["Calendar Events"])
 
@@ -49,7 +49,10 @@ def list_(
     end: str | None = Query(None, description="ISO datetime; inclusive upper bound on starts_at"),
     limit: int = Query(500, ge=1, le=1000),
     offset: int = Query(0, ge=0),
+    count_only: bool = Query(False, description="Return only the count, with no rows and no limit"),
 ):
+    if count_only:
+        return {"count": count_events(matter_uid, start, end)}
     return {"results": list_events(matter_uid, start, end, limit, offset)}
 
 

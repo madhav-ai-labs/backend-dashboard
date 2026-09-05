@@ -39,6 +39,47 @@ def _matter_id(matter_uid: str | None, org_id: int) -> int | None:
     return row["id"] if row else None
 
 
+def _event_filters(
+    matter_uid: str | None, start: str | None, end: str | None
+) -> tuple[str, list[Any]]:
+    """The WHERE shared by the list and the count, so the two cannot disagree."""
+    ctx = get_dev_context()
+    params: list[Any] = [ctx["organization_id"]]
+    where = "e.organization_id = %s"
+    if matter_uid:
+        where += " AND m.matter_uid = %s"
+        params.append(matter_uid)
+    if start:
+        where += " AND e.starts_at >= %s"
+        params.append(start)
+    if end:
+        where += " AND e.starts_at <= %s"
+        params.append(end)
+    return where, params
+
+
+def count_events(
+    matter_uid: str | None = None, start: str | None = None, end: str | None = None
+) -> int:
+    """
+    An exact count for the Calendar nav badge -- no rows, no limit.
+
+    With only `start` set this is "how many events from now on", which is what a
+    badge on a calendar should say.
+    """
+    where, params = _event_filters(matter_uid, start, end)
+    row = fetch_one(
+        f"""
+        SELECT COUNT(*) AS count
+        FROM workspace_events e
+        LEFT JOIN workspace_matters m ON m.id = e.matter_id
+        WHERE {where}
+        """,
+        params,
+    )
+    return int(row["count"]) if row else 0
+
+
 def list_events(
     matter_uid: str | None = None,
     start: str | None = None,
@@ -52,18 +93,7 @@ def list_events(
     The window is inclusive on both ends and compares against `starts_at`, which
     is what a month/week/day grid actually asks for.
     """
-    ctx = get_dev_context()
-    params: list[Any] = [ctx["organization_id"]]
-    where = "e.organization_id = %s"
-    if matter_uid:
-        where += " AND m.matter_uid = %s"
-        params.append(matter_uid)
-    if start:
-        where += " AND e.starts_at >= %s"
-        params.append(start)
-    if end:
-        where += " AND e.starts_at <= %s"
-        params.append(end)
+    where, params = _event_filters(matter_uid, start, end)
     params.extend([limit, offset])
 
     rows = fetch_all(

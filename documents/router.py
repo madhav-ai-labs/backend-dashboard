@@ -6,7 +6,7 @@ from fastapi import APIRouter, File, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse
 
 from Backend.config import get_settings
-from Backend.documents.service import get_document, get_document_chunks, list_documents, save_upload
+from Backend.documents.service import count_documents, get_document, get_document_chunks, list_documents, save_upload
 
 router = APIRouter(prefix="/documents", tags=["Documents"])
 
@@ -23,6 +23,11 @@ async def upload(request: Request, file: UploadFile = File(...), matter_uid: str
             raise HTTPException(status_code=400, detail="Invalid Content-Length header")
     try:
         return await save_upload(file, matter_uid)
+    except LookupError as exc:
+        # A matter_uid that does not resolve used to fall through to matter_id
+        # NULL and a 200 — so a stale or deleted uid filed the document
+        # practice-wide while the caller believed it went to that matter.
+        raise HTTPException(status_code=404, detail=str(exc))
     except ValueError as exc:
         raise HTTPException(status_code=413, detail=str(exc))
     except Exception as exc:
@@ -30,7 +35,18 @@ async def upload(request: Request, file: UploadFile = File(...), matter_uid: str
 
 
 @router.get("")
-def list_(matter_uid: str | None = None, limit: int = Query(50, ge=1, le=100), offset: int = Query(0, ge=0)):
+def list_(
+    matter_uid: str | None = None,
+    limit: int = Query(50, ge=1, le=100),
+    offset: int = Query(0, ge=0),
+    count_only: bool = Query(False, description="Return only the count, with no rows and no limit"),
+):
+    """
+    Documents, or — with `count_only` — an exact count plus a `by_type`
+    breakdown, since "Court Orders" is a subset the caller picks out by type.
+    """
+    if count_only:
+        return count_documents(matter_uid)
     return {"results": list_documents(matter_uid, limit, offset)}
 
 

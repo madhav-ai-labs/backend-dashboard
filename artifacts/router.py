@@ -6,7 +6,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 from Backend.artifacts.exporters import export_docx, export_markdown
-from Backend.artifacts.service import create_artifact, get_artifact, list_artifacts, update_artifact
+from Backend.artifacts.service import count_artifacts, create_artifact, get_artifact, list_artifacts, update_artifact
 
 router = APIRouter(prefix="/artifacts", tags=["Artifacts"])
 
@@ -34,7 +34,15 @@ def create(payload: ArtifactCreate):
 
 
 @router.get("")
-def list_(matter_uid: str | None = None, session_uid: str | None = None, limit: int = Query(50, ge=1, le=100), offset: int = Query(0, ge=0)):
+def list_(
+    matter_uid: str | None = None,
+    session_uid: str | None = None,
+    limit: int = Query(50, ge=1, le=100),
+    offset: int = Query(0, ge=0),
+    count_only: bool = Query(False, description="Return only the count, with no rows and no limit"),
+):
+    if count_only:
+        return {"count": count_artifacts(matter_uid, session_uid)}
     return {"results": list_artifacts(matter_uid, session_uid, limit, offset)}
 
 
