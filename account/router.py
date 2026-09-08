@@ -1,0 +1,216 @@
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from fastapi import APIRouter, File, HTTPException, UploadFile
+from fastapi.responses import FileResponse
+from pydantic import BaseModel
+
+from Backend.account import service
+from Backend.auth import credentials, sessions
+from Backend.auth.context import get_current_context
+from Backend.auth.credentials import CredentialError
+
+router = APIRouter(prefix="/account", tags=["Account"])
+
+
+class ProfilePatch(BaseModel):
+    """Partial update -- every field optional, omitted fields untouched."""
+
+    full_name: Optional[str] = None
+    email: Optional[str] = None
+    phone: Optional[str] = None
+    designation: Optional[str] = None
+    bar_id: Optional[str] = None
+    firm: Optional[str] = None
+    bio: Optional[str] = None
+    # A value the frontend picks from its own palette; stored, never chosen here.
+    monogram_color: Optional[str] = None
+
+
+class PreferencesBody(BaseModel):
+    # Opaque on purpose: AppPreferences is a UI shape, and validating it here
+    # would mean a backend release for every new toggle.
+    preferences: Dict[str, Any]
+
+
+class PasswordChange(BaseModel):
+    current_password: Optional[str] = None
+    new_password: str
+
+
+class CodeBody(BaseModel):
+    code: str
+
+
+class PasswordBody(BaseModel):
+    password: str
+
+
+# -- Profile ----------------------------------------------------------------
+
+@router.get("/profile")
+def profile():
+    try:
+        return service.get_profile()
+    except service.AccountError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+
+@router.patch("/profile")
+def patch_profile(payload: ProfilePatch):
+    # `exclude_unset` matters: it distinguishes "clear the bio" (explicit null)
+    # from "leave the bio alone" (field absent).
+    try:
+        return service.update_profile(payload.model_dump(exclude_unset=True))
+    except service.AccountError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+# -- Avatar -----------------------------------------------------------------
+
+@router.post("/avatar")
+async def upload_avatar(file: UploadFile = File(...)):
+    try:
+        return await service.save_avatar(file)
+    except service.AccountError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.delete("/avatar")
+def remove_avatar():
+    return service.delete_avatar()
+
+
+@router.get("/avatar/{user_uid}")
+def avatar(user_uid: str):
+    """Serve the stored photo. Scoped to the caller's organization, so a uid
+    from elsewhere resolves to nothing."""
+    try:
+        found = service.avatar_file(user_uid)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    return FileResponse(found["path"], media_type=found["mime"], filename=Path(found["path"]).name)
+
+
+# -- Preferences ------------------------------------------------------------
+
+@router.get("/preferences")
+def preferences():
+    return service.get_preferences()
+
+
+@router.put("/preferences")
+def put_preferences(payload: PreferencesBody):
+    return service.save_preferences(payload.preferences)
+
+
+# -- Security ---------------------------------------------------------------
+
+@router.get("/security")
+def security():
+    """What the Security screen renders. Carries no secret."""
+    ctx = get_current_context()
+    return credentials.security_summary(int(ctx["user_id"]))
+
+
+@router.post("/password")
+def change_password(payload: PasswordChange):
+    ctx = get_current_context()
+    user_id = int(ctx["user_id"])
+    existing = credentials.get_credentials(user_id)
+
+    # Only demanded when one is actually set, so the dev user (and any account
+    # created before passwords existed) can set a first password.
+    if existing and existing.get("password_hash"):
+        if not credentials.verify_password(payload.current_password or "", existing["password_hash"]):
+            raise HTTPException(status_code=400, detail="That current password is not right.")
+    try:
+        credentials.set_password(user_id, payload.new_password)
+    except CredentialError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    # Changing a password ends every other session; the one making the change
+    # keeps working, which is what a user expects.
+    revoked = sessions.revoke_all(user_id, except_session_uid=ctx.get("session_uid"))
+    return {"updated": True, "other_sessions_ended": revoked}
+
+
+@router.post("/2fa/enrol")
+def enrol_2fa():
+    ctx = get_current_context()
+    return credentials.begin_enrolment(int(ctx["user_id"]), str(ctx.get("user_email") or ""))
+
+
+@router.post("/2fa/verify")
+def verify_2fa(payload: CodeBody):
+    ctx = get_current_context()
+    try:
+        codes = credentials.confirm_enrolment(int(ctx["user_id"]), payload.code)
+    except CredentialError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    # Shown exactly once. They are stored only as hashes.
+    return {"enabled": True, "backup_codes": codes}
+
+
+@router.post("/2fa/disable")
+def disable_2fa(payload: PasswordBody):
+    ctx = get_current_context()
+    user_id = int(ctx["user_id"])
+    existing = credentials.get_credentials(user_id)
+    # Turning protection off is exactly when a password should be required.
+    if existing and existing.get("password_hash"):
+        if not credentials.verify_password(payload.password or "", existing["password_hash"]):
+            raise HTTPException(status_code=400, detail="That password is not right.")
+    credentials.disable_totp(user_id)
+    return {"enabled": False}
+
+
+@router.post("/2fa/backup-codes")
+def new_backup_codes():
+    ctx = get_current_context()
+    user_id = int(ctx["user_id"])
+    existing = credentials.get_credentials(user_id)
+    if not existing or not existing.get("totp_enabled"):
+        raise HTTPException(status_code=400, detail="Two-factor authentication is not enabled.")
+    return {"backup_codes": credentials.regenerate_backup_codes(user_id)}
+
+
+# -- Sessions ---------------------------------------------------------------
+
+@router.get("/sessions")
+def list_sessions():
+    ctx = get_current_context()
+    rows: List[Dict[str, Any]] = sessions.list_sessions(int(ctx["user_id"]))
+    current = ctx.get("session_uid")
+    for row in rows:
+        row["current"] = row.get("session_uid") == current
+    return {"results": rows}
+
+
+@router.delete("/sessions/{session_uid}")
+def revoke_session(session_uid: str):
+    ctx = get_current_context()
+    if not sessions.revoke_session(session_uid, int(ctx["user_id"])):
+        raise HTTPException(status_code=404, detail="Session not found")
+    return {"revoked": True, "session_uid": session_uid}
+
+
+@router.delete("/sessions")
+def revoke_other_sessions():
+    ctx = get_current_context()
+    revoked = sessions.revoke_all(int(ctx["user_id"]), except_session_uid=ctx.get("session_uid"))
+    return {"revoked": revoked}
+
+
+# -- Export and closure -----------------------------------------------------
+
+@router.get("/export")
+def export():
+    return service.export_account()
+
+
+@router.delete("")
+def close():
+    return service.close_account()

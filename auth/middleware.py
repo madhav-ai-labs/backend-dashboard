@@ -1,0 +1,133 @@
+"""Resolve the session cookie once per request, and guard the API.
+
+Raw ASGI rather than ``@app.middleware("http")``. The decorator form wraps
+Starlette's BaseHTTPMiddleware, which runs the downstream app in a task it
+spawns; a plain ASGI class calls it in the same task, so the ContextVar set
+here is unambiguously the one the endpoint reads. It also lets a 401 be written
+directly instead of being manufactured through ``call_next``.
+
+Enforcement lives here rather than on sixteen routers: one exempt list, one
+place to audit. While ``AUTH_DISABLED`` is true nothing is ever rejected -- the
+cookie is still resolved if present, so signing in works before the flag is
+flipped, but an anonymous request falls through to the dev identity exactly as
+it always has.
+"""
+from __future__ import annotations
+
+import json
+from http.cookies import SimpleCookie
+from typing import Iterable
+
+from starlette.concurrency import run_in_threadpool
+
+from Backend.auth import context as auth_context
+from Backend.auth.sessions import SESSION_COOKIE, resolve_session
+from Backend.config import get_settings
+
+# Reachable without a session even when authentication is on: the endpoints you
+# need in order to get a session, and the ones a load balancer or /docs calls.
+EXEMPT_PREFIXES: tuple[str, ...] = (
+    "/auth/",
+    "/health",
+    "/docs",
+    "/redoc",
+    "/openapi.json",
+    "/admin/health",
+    "/favicon.ico",
+)
+EXEMPT_EXACT: tuple[str, ...] = ("/", "/auth")
+
+
+def _is_exempt(path: str) -> bool:
+    return path in EXEMPT_EXACT or path.startswith(EXEMPT_PREFIXES)
+
+
+def _cookie_value(headers: Iterable[tuple[bytes, bytes]], name: str) -> str:
+    for key, value in headers:
+        if key.lower() != b"cookie":
+            continue
+        jar = SimpleCookie()
+        try:
+            jar.load(value.decode("latin-1"))
+        except Exception:
+            continue
+        if name in jar:
+            return jar[name].value
+    return ""
+
+
+def _client_ip(scope) -> str | None:
+    for key, value in scope.get("headers", []):
+        if key.lower() == b"x-forwarded-for":
+            return value.decode("latin-1").split(",")[0].strip()
+    client = scope.get("client")
+    return client[0] if client else None
+
+
+def _user_agent(scope) -> str | None:
+    for key, value in scope.get("headers", []):
+        if key.lower() == b"user-agent":
+            return value.decode("latin-1")[:400]
+    return None
+
+
+async def _reject(send) -> None:
+    # Shaped like FastAPI's own error body so the frontend's apiFetch unwraps
+    # `detail.message` the same way it does for every other failure.
+    body = json.dumps(
+        {"detail": {"code": "not_authenticated", "message": "Sign in to continue."}}
+    ).encode("utf-8")
+    await send(
+        {
+            "type": "http.response.start",
+            "status": 401,
+            "headers": [
+                (b"content-type", b"application/json"),
+                (b"content-length", str(len(body)).encode("latin-1")),
+            ],
+        }
+    )
+    await send({"type": "http.response.body", "body": body})
+
+
+class AuthMiddleware:
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        # Preflight carries no cookies and must never be answered with a 401,
+        # or the browser reports a CORS failure instead of the real problem.
+        if scope.get("method") == "OPTIONS":
+            await self.app(scope, receive, send)
+            return
+
+        token = _cookie_value(scope.get("headers", []), SESSION_COOKIE)
+        ctx = None
+        if token:
+            # psycopg2 is synchronous; resolving on the event loop would stall
+            # every other request in flight.
+            ctx = await run_in_threadpool(resolve_session, token)
+
+        if ctx is None and not get_settings().auth_disabled and not _is_exempt(scope["path"]):
+            await _reject(send)
+            return
+
+        if ctx is None:
+            await self.app(scope, receive, send)
+            return
+
+        reset = auth_context.set_context(ctx)
+        try:
+            await self.app(scope, receive, send)
+        finally:
+            auth_context.reset_context(reset)
+
+
+def request_meta(scope_or_request) -> dict:
+    """User-agent and IP for a new session row, from a FastAPI Request."""
+    scope = getattr(scope_or_request, "scope", scope_or_request)
+    return {"user_agent": _user_agent(scope), "ip_address": _client_ip(scope)}

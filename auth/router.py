@@ -1,0 +1,255 @@
+"""Register, sign in, sign out, and report who is signed in.
+
+These are the only routes reachable without a session when authentication is
+on -- see EXEMPT_PREFIXES in `auth.middleware`.
+
+The session token is delivered as an httpOnly cookie rather than in the
+response body. A token the page can read is a token an XSS can steal, and
+nothing in the frontend needs to see it.
+"""
+from __future__ import annotations
+
+import re
+
+from typing import Any, Dict, Optional
+
+from fastapi import APIRouter, HTTPException, Request, Response
+from pydantic import BaseModel, Field, field_validator
+
+from Backend.auth import challenge, credentials, sessions
+from Backend.auth.context import current_context_or_none
+from Backend.auth.credentials import CredentialError
+from Backend.auth.middleware import request_meta
+from Backend.config import get_settings
+from Backend.db import as_jsonb, execute, fetch_one
+from Backend.services.audit import audit_event
+
+router = APIRouter(prefix="/auth", tags=["Authentication"])
+
+# Deliberately identical for "no such account" and "wrong password". Telling
+# the two apart turns the login form into a way to enumerate who has an account.
+BAD_CREDENTIALS = "That email and password combination is not right."
+
+
+# Shape only. Pydantic's EmailStr would pull in email-validator for a check
+# that still cannot tell a real mailbox from a typo -- only sending to it can,
+# and nothing here sends mail yet. The UNIQUE index on app_users.email is what
+# actually keeps the column honest.
+def _looks_like_email(value: str) -> str:
+    cleaned = (value or "").strip()
+    if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", cleaned):
+        raise ValueError("Enter a valid email address.")
+    return cleaned
+
+
+
+class RegisterRequest(BaseModel):
+    email: str
+    password: str
+    full_name: str = Field(min_length=1)
+
+    _check_email = field_validator("email")(_looks_like_email)
+
+
+class LoginRequest(BaseModel):
+    email: str
+    password: str
+
+    _check_email = field_validator("email")(_looks_like_email)
+
+
+class SecondFactorRequest(BaseModel):
+    challenge: str
+    code: str
+    # A backup code is accepted in the same field the authenticator code uses,
+    # because from the user's side it is the same question.
+    is_backup_code: bool = False
+
+
+
+def _set_session_cookie(response: Response, token: str) -> None:
+    s = get_settings()
+    response.set_cookie(
+        sessions.SESSION_COOKIE,
+        token,
+        httponly=True,
+        secure=s.session_cookie_secure,
+        samesite=s.session_cookie_samesite,
+        max_age=s.session_ttl_days * 24 * 3600,
+        path="/",
+    )
+
+
+def _find_user(email: str) -> Optional[Dict[str, Any]]:
+    return fetch_one(
+        """
+        SELECT u.id, u.user_uid::text AS user_uid, u.email, u.full_name, u.status,
+               m.organization_id
+        FROM app_users u
+        LEFT JOIN organization_members m ON m.user_id = u.id AND m.status = 'active'
+        WHERE lower(u.email) = lower(%s)
+        ORDER BY m.id
+        LIMIT 1
+        """,
+        [email],
+    )
+
+
+def _issue_session(request: Request, response: Response, user: Dict[str, Any]) -> Dict[str, Any]:
+    meta = request_meta(request)
+    token, _row = sessions.create_session(
+        int(user["id"]),
+        int(user["organization_id"]),
+        user_agent=meta["user_agent"],
+        ip_address=meta["ip_address"],
+        ttl_days=get_settings().session_ttl_days,
+    )
+    _set_session_cookie(response, token)
+    credentials.record_success(int(user["id"]))
+    audit_event(
+        "auth.login",
+        "app_user",
+        user["id"],
+        organization_id=int(user["organization_id"]),
+        user_id=int(user["id"]),
+    )
+    return {
+        "authenticated": True,
+        "user_uid": user["user_uid"],
+        "email": user["email"],
+        "full_name": user.get("full_name"),
+    }
+
+
+@router.post("/register")
+def register(payload: RegisterRequest, request: Request, response: Response):
+    s = get_settings()
+    if not s.allow_registration:
+        raise HTTPException(status_code=403, detail="Registration is closed on this deployment.")
+
+    existing = _find_user(payload.email)
+    if existing:
+        raise HTTPException(status_code=409, detail="An account with that email already exists.")
+    try:
+        credentials.validate_password(payload.password)
+    except CredentialError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    # New accounts join the same organization the rest of the app is scoped to.
+    # Multi-tenant signup is a separate feature; inventing an org per user here
+    # would silently hide every existing matter from the person who just
+    # signed up.
+    org = fetch_one("SELECT id FROM organizations WHERE slug = %s", [s.dev_org_slug])
+    if not org:
+        raise HTTPException(status_code=500, detail="No organization is configured to join.")
+
+    rows = execute(
+        """
+        INSERT INTO app_users(email, full_name, auth_provider, auth_provider_uid, status, metadata)
+        VALUES (%s, %s, 'password', %s, 'active', %s)
+        RETURNING id, user_uid::text AS user_uid, email, full_name
+        """,
+        [payload.email, payload.full_name, payload.email, as_jsonb({"source": "self_registration"})],
+        returning=True,
+    )
+    user = rows[0]
+    execute(
+        """
+        INSERT INTO organization_members(organization_id, user_id, role, permissions, status)
+        VALUES (%s, %s, 'member', %s, 'active')
+        ON CONFLICT (organization_id, user_id) DO UPDATE SET status = 'active'
+        """,
+        [org["id"], user["id"], as_jsonb({})],
+    )
+    credentials.set_password(int(user["id"]), payload.password)
+
+    user["organization_id"] = org["id"]
+    return _issue_session(request, response, user)
+
+
+@router.post("/login")
+def login(payload: LoginRequest, request: Request, response: Response):
+    user = _find_user(payload.email)
+    if not user or user.get("status") == "deleted" or not user.get("organization_id"):
+        raise HTTPException(status_code=401, detail=BAD_CREDENTIALS)
+
+    row = credentials.get_credentials(int(user["id"]))
+    if credentials.is_locked(row):
+        raise HTTPException(
+            status_code=429,
+            detail="Too many attempts. Try again in a few minutes.",
+        )
+    if not row or not credentials.verify_password(payload.password, row.get("password_hash")):
+        credentials.record_failure(int(user["id"]))
+        raise HTTPException(status_code=401, detail=BAD_CREDENTIALS)
+
+    if row.get("totp_enabled"):
+        # A correct password is not yet a session.
+        return {
+            "authenticated": False,
+            "two_factor_required": True,
+            "challenge": challenge.issue(int(user["id"]), int(user["organization_id"])),
+        }
+
+    return _issue_session(request, response, user)
+
+
+@router.post("/login/2fa")
+def login_second_factor(payload: SecondFactorRequest, request: Request, response: Response):
+    claim = challenge.verify(payload.challenge)
+    if not claim:
+        raise HTTPException(status_code=400, detail="That sign-in attempt expired. Please start again.")
+
+    user_id = claim["user_id"]
+    row = credentials.get_credentials(user_id)
+    if credentials.is_locked(row):
+        raise HTTPException(status_code=429, detail="Too many attempts. Try again in a few minutes.")
+
+    ok = (
+        credentials.consume_backup_code(user_id, payload.code)
+        if payload.is_backup_code
+        else credentials.verify_totp((row or {}).get("totp_secret"), payload.code)
+    )
+    if not ok:
+        credentials.record_failure(user_id)
+        raise HTTPException(status_code=401, detail="That code is not right.")
+
+    user = fetch_one(
+        "SELECT id, user_uid::text AS user_uid, email, full_name FROM app_users WHERE id = %s",
+        [user_id],
+    )
+    if not user:
+        raise HTTPException(status_code=401, detail=BAD_CREDENTIALS)
+    user["organization_id"] = claim["organization_id"]
+    return _issue_session(request, response, user)
+
+
+@router.post("/logout")
+def logout(response: Response):
+    ctx = current_context_or_none()
+    if ctx and ctx.get("session_uid"):
+        sessions.revoke_session(str(ctx["session_uid"]), int(ctx["user_id"]))
+    # Cleared regardless, so a stale or already-revoked cookie still goes away.
+    response.delete_cookie(sessions.SESSION_COOKIE, path="/")
+    return {"signed_out": True}
+
+
+@router.get("/session")
+def session():
+    """Who is signed in, if anyone.
+
+    Exempt from the auth guard on purpose: this is how the frontend asks
+    whether it needs to show the sign-in screen, so it must be answerable
+    without a session. `auth_disabled` tells the client that sign-in is not
+    being enforced on this deployment.
+    """
+    ctx = current_context_or_none()
+    if not ctx:
+        return {"authenticated": False, "auth_disabled": get_settings().auth_disabled}
+    return {
+        "authenticated": True,
+        "auth_disabled": get_settings().auth_disabled,
+        "user_uid": ctx.get("user_uid"),
+        "email": ctx.get("user_email"),
+        "session_uid": ctx.get("session_uid"),
+    }
