@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import Any
 
 from Backend.db import as_jsonb, execute, fetch_all, rows_to_jsonable
-from Backend.services.dev_context import get_dev_context
+from Backend.auth.context import get_current_context
 
 
 def _client_id(payload: dict[str, Any]) -> str | None:
@@ -26,7 +26,7 @@ def _client_id(payload: dict[str, Any]) -> str | None:
 
 def list_annotations(case_uid: str) -> list[dict[str, Any]]:
     """Every mark on a case, both engines, oldest first."""
-    ctx = get_dev_context()
+    ctx = get_current_context()
     rows = fetch_all(
         """
         SELECT payload
@@ -46,7 +46,7 @@ def save_annotation(case_uid: str, payload: dict[str, Any]) -> dict[str, Any]:
     Persist one mark. Re-saving the same client id updates it in place, so a
     retry or a double-submit cannot produce a duplicate highlight.
     """
-    ctx = get_dev_context()
+    ctx = get_current_context()
     engine = payload.get("engine")
     if engine not in ("pdf", "text"):
         raise ValueError("engine must be 'pdf' or 'text'")
@@ -67,7 +67,7 @@ def save_annotation(case_uid: str, payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def delete_annotation(case_uid: str, annotation_id: str) -> bool:
-    ctx = get_dev_context()
+    ctx = get_current_context()
     rows = execute(
         """
         DELETE FROM case_annotations

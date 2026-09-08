@@ -3,8 +3,9 @@ from __future__ import annotations
 from typing import Any
 
 from Backend.db import as_jsonb, execute, fetch_all, fetch_one, rows_to_jsonable, to_jsonable
+from Backend.notifications import producers
 from Backend.services.audit import audit_event
-from Backend.services.dev_context import get_dev_context
+from Backend.auth.context import get_current_context
 
 # Every read returns the matter's uid and title alongside the event so the
 # calendar can label an event with its matter without a second round trip.
@@ -43,7 +44,7 @@ def _event_filters(
     matter_uid: str | None, start: str | None, end: str | None
 ) -> tuple[str, list[Any]]:
     """The WHERE shared by the list and the count, so the two cannot disagree."""
-    ctx = get_dev_context()
+    ctx = get_current_context()
     params: list[Any] = [ctx["organization_id"]]
     where = "e.organization_id = %s"
     if matter_uid:
@@ -111,7 +112,7 @@ def list_events(
 
 
 def get_event(event_uid: str) -> dict[str, Any] | None:
-    ctx = get_dev_context()
+    ctx = get_current_context()
     row = fetch_one(
         f"""
         SELECT {_SELECT}
@@ -138,7 +139,7 @@ def create_event(
     notes: str | None = None,
     metadata: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    ctx = get_dev_context()
+    ctx = get_current_context()
     rows = execute(
         """
         INSERT INTO workspace_events(
@@ -174,12 +175,14 @@ def create_event(
         metadata={"event_uid": created["event_uid"], "title": title},
     )
     # Re-read so the caller gets the matter join too.
-    return get_event(created["event_uid"]) or to_jsonable(created)
+    full = get_event(created["event_uid"]) or to_jsonable(created)
+    producers.event_created(full)
+    return full
 
 
 def update_event(event_uid: str, patch: dict[str, Any]) -> dict[str, Any] | None:
     """Update only the fields supplied. `matter_uid` is resolved to `matter_id`."""
-    ctx = get_dev_context()
+    ctx = get_current_context()
     columns = {
         "title": patch.get("title"),
         "event_type": patch.get("event_type"),
@@ -227,7 +230,7 @@ def update_event(event_uid: str, patch: dict[str, Any]) -> dict[str, Any] | None
 
 
 def delete_event(event_uid: str) -> bool:
-    ctx = get_dev_context()
+    ctx = get_current_context()
     rows = execute(
         """
         DELETE FROM workspace_events

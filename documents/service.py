@@ -12,7 +12,8 @@ from Backend.documents.chunker import chunk_text
 from Backend.documents.classifier import classify_document
 from Backend.documents.evidence_extractor import extract_issue_candidates, extract_timeline_candidates
 from Backend.documents.parser import extract_text
-from Backend.services.dev_context import get_dev_context
+from Backend.notifications import producers
+from Backend.auth.context import get_current_context
 
 READ_CHUNK_SIZE = 1024 * 1024  # 1 MB
 
@@ -51,7 +52,7 @@ async def _read_upload_limited(file: UploadFile, max_bytes: int) -> bytes:
 
 async def save_upload(file: UploadFile, matter_uid: str | None = None) -> dict[str, Any]:
     s = get_settings()
-    ctx = get_dev_context()
+    ctx = get_current_context()
     # Resolved first: a bad matter_uid must fail before anything is written to
     # disk, or a rejected upload still leaves a file behind.
     matter_id = _resolve_matter(matter_uid, int(ctx["organization_id"]))
@@ -108,12 +109,13 @@ async def save_upload(file: UploadFile, matter_uid: str | None = None) -> dict[s
         "issue_candidates": extract_issue_candidates(text),
         "text_length": len(text),
     }
+    producers.document_uploaded(result)
     return result
 
 
 def _document_filters(matter_uid: str | None) -> tuple[str, list[Any]]:
     """The WHERE shared by the list and the count, so the two cannot disagree."""
-    ctx = get_dev_context()
+    ctx = get_current_context()
     params: list[Any] = [ctx["organization_id"]]
     where = "d.organization_id = %s AND d.is_deleted = false"
     if matter_uid:
@@ -166,7 +168,7 @@ def list_documents(matter_uid: str | None = None, limit: int = 50, offset: int =
 
 
 def get_document(document_uid: str, include_text: bool = False) -> dict[str, Any] | None:
-    ctx = get_dev_context()
+    ctx = get_current_context()
     cols = "d.extracted_text," if include_text else ""
     row = fetch_one(
         f"""
@@ -183,7 +185,7 @@ def get_document(document_uid: str, include_text: bool = False) -> dict[str, Any
 
 
 def get_document_chunks(document_uid: str, limit: int = 100) -> list[dict[str, Any]]:
-    ctx = get_dev_context()
+    ctx = get_current_context()
     doc = fetch_one("SELECT id FROM workspace_documents WHERE document_uid = %s AND organization_id = %s", [document_uid, ctx["organization_id"]])
     if not doc:
         return []

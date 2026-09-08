@@ -3,7 +3,7 @@ from __future__ import annotations
 from fastapi import APIRouter, Query
 
 from Backend.db import fetch_all, rows_to_jsonable
-from Backend.services.dev_context import get_dev_context
+from Backend.auth.context import get_current_context
 
 router = APIRouter(prefix="/organizations", tags=["Organization"])
 
@@ -17,7 +17,7 @@ def members(limit: int = Query(100, ge=1, le=500)):
     avatars — all of which previously read from a hardcoded `TEAM` array in the
     frontend. Only `active` memberships are returned.
     """
-    ctx = get_dev_context()
+    ctx = get_current_context()
     rows = fetch_all(
         """
         SELECT u.user_uid::text, u.full_name, u.email, om.role, om.status
