@@ -29,7 +29,7 @@ from __future__ import annotations
 from typing import Any
 
 from Backend.db import as_jsonb, execute, fetch_all, fetch_one
-from Backend.services.dev_context import get_dev_context
+from Backend.auth.context import get_current_context
 from Backend.workspaces.worklist import (  # noqa: F401  (re-exported for the router)
     WorklistError,
     delete_mirrored_event,
@@ -85,7 +85,7 @@ def _payload(row: dict[str, Any]) -> dict[str, Any]:
 def list_items(section: str) -> list[dict[str, Any]]:
     """Every practice item in one section, in the order its screen renders."""
     _check_section(section)
-    ctx = get_dev_context()
+    ctx = get_current_context()
     rows = fetch_all(
         f"""
         SELECT section, item_id, done, pinned, event_uid::text AS event_uid, payload
@@ -101,7 +101,7 @@ def list_items(section: str) -> list[dict[str, Any]]:
 def find_item(section: str, item_id: str) -> dict[str, Any] | None:
     """One item by id -- used to read its `eventUid` before deleting it."""
     _check_section(section)
-    ctx = get_dev_context()
+    ctx = get_current_context()
     row = fetch_one(
         """
         SELECT section, item_id, done, pinned, event_uid::text AS event_uid, payload
@@ -121,7 +121,7 @@ def upsert_item(section: str, item_id: str, item: dict[str, Any]) -> list[dict[s
     handles both stores identically.
     """
     _check_section(section)
-    ctx = get_dev_context()
+    ctx = get_current_context()
     stored = {**item, "id": item_id}
     execute(
         """
@@ -152,7 +152,7 @@ def upsert_item(section: str, item_id: str, item: dict[str, Any]) -> list[dict[s
 def delete_item(section: str, item_id: str) -> list[dict[str, Any]]:
     """Remove one item and return the resulting list."""
     _check_section(section)
-    ctx = get_dev_context()
+    ctx = get_current_context()
     execute(
         """
         DELETE FROM workspace_practice_items
@@ -171,7 +171,7 @@ def count_items(section: str, *, status: str = "all") -> int:
     a note is never done.
     """
     _check_section(section)
-    ctx = get_dev_context()
+    ctx = get_current_context()
     sql = """
         SELECT COUNT(*) AS count
         FROM workspace_practice_items

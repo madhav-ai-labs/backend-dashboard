@@ -3,12 +3,12 @@ from __future__ import annotations
 from typing import Any
 
 from Backend.db import execute, fetch_all, fetch_one, rows_to_jsonable, to_jsonable, as_jsonb
-from Backend.services.dev_context import get_dev_context
+from Backend.auth.context import get_current_context
 from Backend.sessions.memory_bridge import send_message_to_memory
 
 
 def create_session(title: str, session_type: str = "research", matter_uid: str | None = None, metadata: dict[str, Any] | None = None) -> dict[str, Any]:
-    ctx = get_dev_context()
+    ctx = get_current_context()
     matter_id = None
     if matter_uid:
         m = fetch_one("SELECT id FROM workspace_matters WHERE matter_uid = %s AND organization_id = %s", [matter_uid, ctx["organization_id"]])
@@ -27,7 +27,7 @@ def create_session(title: str, session_type: str = "research", matter_uid: str |
 
 def _session_filters(matter_uid: str | None) -> tuple[str, list[Any]]:
     """The WHERE shared by the list and the count, so the two cannot disagree."""
-    ctx = get_dev_context()
+    ctx = get_current_context()
     params: list[Any] = [ctx["organization_id"]]
     where = "s.organization_id = %s"
     if matter_uid:
@@ -70,7 +70,7 @@ def list_sessions(matter_uid: str | None = None, limit: int = 50, offset: int = 
 
 
 def get_session(session_uid: str) -> dict[str, Any] | None:
-    ctx = get_dev_context()
+    ctx = get_current_context()
     row = fetch_one(
         """
         SELECT s.id, s.session_uid::text, s.organization_id, s.matter_id, s.user_id, s.title, s.session_type, s.status, s.metadata, s.created_at, s.updated_at,
@@ -85,7 +85,7 @@ def get_session(session_uid: str) -> dict[str, Any] | None:
 
 
 def add_message(session_uid: str, role: str, content: str, evidence: list[dict[str, Any]] | None = None, metadata: dict[str, Any] | None = None, *, send_to_memory_now: bool = False) -> dict[str, Any] | None:
-    ctx = get_dev_context()
+    ctx = get_current_context()
     session = get_session(session_uid)
     if not session:
         return None

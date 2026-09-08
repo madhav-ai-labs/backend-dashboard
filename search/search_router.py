@@ -8,7 +8,7 @@ from fastapi import APIRouter, HTTPException, Query
 from Backend.models import SearchRequest, SearchFilters
 from Backend.search.research_search_service import search as run_search
 from Backend.search.search_learning import record_search_event
-from Backend.services.dev_context import get_dev_context
+from Backend.auth.context import get_current_context
 
 router = APIRouter(prefix="/search", tags=["Search"])
 
@@ -17,7 +17,7 @@ router = APIRouter(prefix="/search", tags=["Search"])
 def search_endpoint(request: SearchRequest):
     start = time.time()
     try:
-        ctx = get_dev_context()
+        ctx = get_current_context()
         payload = run_search(
             request.query,
             request.filters,

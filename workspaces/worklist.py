@@ -19,7 +19,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from Backend.db import as_jsonb, execute, fetch_one
-from Backend.services.dev_context import get_dev_context
+from Backend.auth.context import get_current_context
 
 # Sections whose items are validated. Anything else keeps the older free-form
 # behaviour, so existing callers (`saved_cases`, `timeline`, …) are unaffected.
@@ -90,7 +90,7 @@ def validate_item(section: str, item: Any) -> dict[str, Any]:
 
 def get_items(matter_uid: str, section: str) -> list[dict[str, Any]] | None:
     """The current array, or None when the matter does not exist."""
-    ctx = get_dev_context()
+    ctx = get_current_context()
     row = fetch_one(
         """
         SELECT COALESCE(metadata -> %s, '[]'::jsonb) AS items
@@ -123,7 +123,7 @@ def upsert_item(
     An existing item is edited in place so ordering is preserved; a new one is
     prepended, matching the UI, which puts the newest task/note first.
     """
-    ctx = get_dev_context()
+    ctx = get_current_context()
     payload = as_jsonb({**item, "id": item_id})
     rows = execute(
         """
@@ -175,7 +175,7 @@ def upsert_item(
 
 def delete_item(matter_uid: str, section: str, item_id: str) -> list[dict[str, Any]] | None:
     """Remove one item, atomically. Returns the resulting array."""
-    ctx = get_dev_context()
+    ctx = get_current_context()
     rows = execute(
         """
         WITH cur AS (
@@ -227,7 +227,7 @@ def replace_items(
     where the client really does mean "this is the new list". Single-item edits
     should use `upsert_item` / `delete_item`, which do not race.
     """
-    ctx = get_dev_context()
+    ctx = get_current_context()
     validated = [validate_item(section, item) for item in items]
     rows = execute(
         """
@@ -256,7 +256,7 @@ def delete_mirrored_event(event_uid: str | None) -> None:
     """
     if not event_uid:
         return
-    ctx = get_dev_context()
+    ctx = get_current_context()
     execute(
         "DELETE FROM workspace_events WHERE event_uid = %s AND organization_id = %s",
         [event_uid, ctx["organization_id"]],

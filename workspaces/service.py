@@ -3,12 +3,13 @@ from __future__ import annotations
 from typing import Any
 
 from Backend.db import execute, fetch_all, fetch_one, rows_to_jsonable, to_jsonable, as_jsonb
+from Backend.notifications import producers
 from Backend.services.audit import audit_event
-from Backend.services.dev_context import get_dev_context
+from Backend.auth.context import get_current_context
 
 
 def create_workspace(title: str, description: str | None = None, court_name: str | None = None, case_number: str | None = None, client_name: str | None = None, metadata: dict[str, Any] | None = None) -> dict[str, Any]:
-    ctx = get_dev_context()
+    ctx = get_current_context()
     rows = execute(
         """
         INSERT INTO workspace_matters(organization_id, created_by_user_id, title, description, court_name, case_number, client_name, metadata)
@@ -20,11 +21,13 @@ def create_workspace(title: str, description: str | None = None, court_name: str
     )
     matter = rows[0]
     audit_event("workspace.create", "workspace_matter", matter["id"], organization_id=int(ctx["organization_id"]), user_id=int(ctx["user_id"]), metadata={"matter_uid": matter["matter_uid"]})
-    return to_jsonable(matter)
+    created = to_jsonable(matter)
+    producers.matter_created(created)
+    return created
 
 
 def list_workspaces(status: str | None = None, limit: int = 50, offset: int = 0) -> list[dict[str, Any]]:
-    ctx = get_dev_context()
+    ctx = get_current_context()
     params: list[Any] = [ctx["organization_id"]]
     where = "organization_id = %s"
     if status:
@@ -52,7 +55,7 @@ def count_workspaces(status: str | None = None) -> int:
     caller used to count the returned rows, which capped at 100 and shipped every
     matter's whole `metadata` blob to produce one integer.
     """
-    ctx = get_dev_context()
+    ctx = get_current_context()
     params: list[Any] = [ctx["organization_id"]]
     where = "organization_id = %s"
     if status:
@@ -63,7 +66,7 @@ def count_workspaces(status: str | None = None) -> int:
 
 
 def get_workspace(matter_uid: str) -> dict[str, Any] | None:
-    ctx = get_dev_context()
+    ctx = get_current_context()
     row = fetch_one(
         """
         SELECT id, matter_uid::text, organization_id, created_by_user_id, title, description, court_name, case_number, client_name, status, metadata, created_at, updated_at
@@ -86,7 +89,7 @@ def update_workspace_fields(
     status: str | None = None,
 ) -> dict[str, Any] | None:
     """Update a matter's own columns. Only the fields supplied are touched."""
-    ctx = get_dev_context()
+    ctx = get_current_context()
     sets: list[str] = []
     params: list[Any] = []
     for column, value in (
@@ -135,7 +138,7 @@ def delete_workspace(matter_uid: str) -> bool:
     foreign keys are ON DELETE SET NULL, so they survive detached from any
     matter. Callers should say so before asking the user to confirm.
     """
-    ctx = get_dev_context()
+    ctx = get_current_context()
     # Calendar events mirrored from this matter's tasks/notes go with it. Their
     # FK is ON DELETE SET NULL like documents and drafts, but those are real work
     # worth keeping detached — a mirrored reminder for a matter that no longer
@@ -174,7 +177,7 @@ def delete_workspace(matter_uid: str) -> bool:
 
 
 def update_workspace_metadata(matter_uid: str, patch: dict[str, Any]) -> dict[str, Any] | None:
-    ctx = get_dev_context()
+    ctx = get_current_context()
     rows = execute(
         """
         UPDATE workspace_matters
@@ -238,7 +241,7 @@ def get_workspace_detail(matter_uid: str) -> dict[str, Any] | None:
     if not ws:
         return None
 
-    ctx = get_dev_context()
+    ctx = get_current_context()
     org = ctx["organization_id"]
     metadata = ws.get("metadata") or {}
     matter_id = ws["id"]
@@ -355,7 +358,7 @@ def list_practice_items(
 
     `status` applies only to sections whose items have a `done` flag (tasks).
     """
-    ctx = get_dev_context()
+    ctx = get_current_context()
     rows = fetch_all(
         """
         SELECT matter_uid::text, title AS matter_title,
