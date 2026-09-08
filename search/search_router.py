@@ -1,11 +1,10 @@
 from __future__ import annotations
 
 import time
-from typing import Optional
 
 from fastapi import APIRouter, HTTPException, Query
 
-from Backend.models import SearchRequest, SearchFilters
+from Backend.models import SearchRequest
 from Backend.search.research_search_service import search as run_search
 from Backend.search.search_learning import record_search_event
 from Backend.auth.context import get_current_context

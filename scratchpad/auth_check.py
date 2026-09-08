@@ -10,7 +10,6 @@ account it creates is deleted at the end.
 from __future__ import annotations
 
 import sys
-import time
 import uuid
 
 import httpx

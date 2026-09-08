@@ -85,11 +85,6 @@ def set_password(user_id: int, password: str) -> None:
     )
 
 
-def has_password(user_id: int) -> bool:
-    row = fetch_one("SELECT password_hash FROM user_credentials WHERE user_id = %s", [user_id])
-    return bool(row and row.get("password_hash"))
-
-
 def is_locked(row: Optional[Dict[str, Any]]) -> bool:
     if not row or not row.get("locked_until"):
         return False

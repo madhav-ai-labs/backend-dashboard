@@ -31,13 +31,13 @@ from Backend.boolean.router import router as boolean_router
 from Backend.cases.router import router as cases_router
 from Backend.auth.middleware import AuthMiddleware
 from Backend.config import get_settings
-from Backend.db import close_pool, init_pool, to_jsonable
+from Backend.db import close_pool, init_pool
 from Backend.documents.router import router as documents_router
 from Backend.drafting.drafting_router import router as drafting_router
 from Backend.events.router import router as events_router
 from Backend.jobs.router import router as jobs_router
 from Backend.organizations.router import router as organizations_router
-from Backend.models import ChatRequest, SearchRequest
+from Backend.models import ChatRequest
 from Backend.precedent.router import router as precedent_router
 from Backend.rag.router import router as rag_router
 from Backend.research.router import router as research_router
