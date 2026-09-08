@@ -97,6 +97,9 @@ storage/uploads/
 storage/temp/
 # Generated drafting exports — runtime output, never source.
 storage/exports/
+# Uploaded profile photos. Same reason as the three above: user content, not
+# source. storage/exports/ had to be added after a generated file was committed.
+storage/avatars/
 artifacts/generated/
 artifacts/exports/
 

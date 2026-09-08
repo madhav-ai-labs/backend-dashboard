@@ -23,9 +23,13 @@ for candidate in (_PROJECT_ROOT, _BACKEND_DIR):
         sys.path.insert(0, candidate_str)
 
 from Backend.admin.router import router as admin_router
+from Backend.account.router import router as account_router
+from Backend.auth.router import router as auth_router
+from Backend.notifications.router import router as notifications_router
 from Backend.artifacts.router import router as artifacts_router
 from Backend.boolean.router import router as boolean_router
 from Backend.cases.router import router as cases_router
+from Backend.auth.middleware import AuthMiddleware
 from Backend.config import get_settings
 from Backend.db import close_pool, init_pool, to_jsonable
 from Backend.documents.router import router as documents_router
@@ -69,6 +73,13 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+# Resolves the session cookie into the request identity, and (only when
+# AUTH_DISABLED is false) rejects anything unauthenticated outside the exempt
+# list. Added BEFORE CORSMiddleware on purpose: Starlette makes the
+# last-added middleware outermost, and a 401 that skips the CORS layer
+# reaches the browser as an opaque CORS failure instead of a readable error.
+app.add_middleware(AuthMiddleware)
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.cors_origins,
@@ -94,6 +105,12 @@ app.include_router(drafting_router)
 app.include_router(admin_router)
 app.include_router(jobs_router)
 app.include_router(traditional_router)
+
+# Accounts. `auth` must stay reachable without a session -- it is how you get
+# one; `auth.middleware` exempts it explicitly.
+app.include_router(auth_router)
+app.include_router(account_router)
+app.include_router(notifications_router)
 
 
 @app.get("/")

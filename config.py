@@ -50,6 +50,15 @@ class Settings(BaseSettings):
     dev_org_name: str = Field(default="Madhav Local Dev Org", alias="DEV_ORG_NAME")
     dev_org_slug: str = Field(default="madhav-local-dev", alias="DEV_ORG_SLUG")
 
+    # Session cookie. Lax is correct for local development: a site is scheme +
+    # registrable domain, so localhost:3000 calling localhost:8000 is same-site.
+    # A deployment that splits the app and the API across different registrable
+    # domains needs SAMESITE=none together with SECURE=true.
+    session_ttl_days: int = Field(default=30, alias="SESSION_TTL_DAYS")
+    session_cookie_secure: bool = Field(default=False, alias="SESSION_COOKIE_SECURE")
+    session_cookie_samesite: str = Field(default="lax", alias="SESSION_COOKIE_SAMESITE")
+    allow_registration: bool = Field(default=True, alias="ALLOW_REGISTRATION")
+
     memory_backend_url: str | None = Field(default=None, alias="MEMORY_BACKEND_URL")
     memory_bridge_enabled: bool = Field(default=False, alias="MEMORY_BRIDGE_ENABLED")
 
