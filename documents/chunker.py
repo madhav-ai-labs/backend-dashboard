@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import re
-from typing import List, Dict
 
 
 def chunk_text(text: str, *, max_words: int = 450, overlap: int = 60) -> list[dict]:

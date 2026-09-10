@@ -3,12 +3,10 @@ from __future__ import annotations
 from typing import Any
 
 from Backend.config import get_settings
-from Backend.db import fetch_all, rows_to_jsonable, to_jsonable
+from Backend.db import fetch_all, rows_to_jsonable
 from Backend.services.alias_learning_service import learn_opened_case
-from Backend.services.case_enrichment_service import enrichments_status, get_enrichment_map
+from Backend.services.case_enrichment_service import enrichments_status
 from Backend.services.case_identity_resolver import resolve_case_identity
-from Backend.services.resolved_case_service import get_case_by_uid
-from Backend.utils.text import short_snippet
 
 
 def get_case_viewer(case_uid_or_identifier: str, *, query: str | None = None) -> dict[str, Any] | None:

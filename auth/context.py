@@ -17,6 +17,7 @@ exactly as it did before authentication existed.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 from contextvars import ContextVar, Token
 from typing import Any, Dict, Optional
 
@@ -45,6 +46,29 @@ def current_context_or_none() -> Optional[Dict[str, Any]]:
     'is someone actually signed in?' rather than 'who should I act as?'."""
     ctx = _ctx.get()
     return dict(ctx) if ctx is not None else None
+
+
+@contextmanager
+def run_as_system():
+    """Give a script or job an explicit identity.
+
+    Scripts have no request, so they have no ContextVar set, and once
+    AUTH_DISABLED is false the fallback that used to cover them is gone --
+    every service call would raise NotAuthenticated. Wrapping the work in this
+    makes the identity deliberate rather than incidental:
+
+        with run_as_system():
+            backfill()
+
+    It resolves to the configured DEV_ORG / DEV_USER, which is the account that
+    owns locally created data. A deployment with real tenants wants a service
+    account here instead, and this is the one place that would change.
+    """
+    token = _ctx.set(get_dev_context())
+    try:
+        yield
+    finally:
+        _ctx.reset(token)
 
 
 def get_current_context() -> Dict[str, Any]:

@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
 
 from Backend.config import get_settings
 from Backend.utils.text import clean_title_for_filename

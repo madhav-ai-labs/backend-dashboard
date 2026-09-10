@@ -6,7 +6,6 @@ Splits text into ~300-word chunks with overlap, respecting paragraph boundaries.
 Generates paragraph IDs compatible with the existing legal_paragraphs table.
 """
 
-import uuid
 import re
 import logging
 from typing import List, Dict, Any

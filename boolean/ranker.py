@@ -29,7 +29,6 @@ No DB calls — operates entirely on data already fetched by executor.py.
 from __future__ import annotations
 import math
 from dataclasses import dataclass
-from typing import Any
 
 
 # ─────────────────────────────────────────────────────────────────────────────
