@@ -6,7 +6,7 @@ Supports full_case output_type in research mode.
 """
 
 import logging
-from typing import List, Dict, Any
+from typing import List
 
 from database.hybrid_search import SearchResult
 

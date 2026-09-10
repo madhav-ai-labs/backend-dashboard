@@ -3,7 +3,7 @@ from __future__ import annotations
 from fastapi import BackgroundTasks
 
 from Backend.jobs.service import create_job, update_job
-from Backend.jobs.tasks import TASK_REGISTRY, run_noop_job
+from Backend.jobs.tasks import TASK_REGISTRY
 
 
 def enqueue_local(job_type: str, payload: dict | None, background_tasks: BackgroundTasks):

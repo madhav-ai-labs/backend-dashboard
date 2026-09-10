@@ -2,8 +2,11 @@
 
 `notify()` is called from the points that already write -- an event is created,
 a document finishes uploading, a matter is added. Like `services.audit`, it is
-best-effort and never raises: a notification failing is not a reason for an
-upload to fail.
+best-effort: a notification failing is not a reason for an upload to fail.
+
+It swallows everything except `NotAuthenticated`, which means the caller has no
+identity at all. Suppressing that turns an out-of-request producer into a silent
+no-op -- reporting success and writing nothing -- which is worse than failing.
 
 IMPORTANT: `type` is an enum key and nothing more. The label, icon and colour
 belong to the frontend (`NOTIFICATION_TYPES`), and so do the "2h ago" string
@@ -17,7 +20,7 @@ from __future__ import annotations
 import logging
 from typing import Any, Dict, List, Optional
 
-from Backend.auth.context import get_current_context
+from Backend.auth.context import NotAuthenticated, get_current_context
 from Backend.db import execute, fetch_all, fetch_one, to_jsonable
 
 log = logging.getLogger("madhav.notifications")
@@ -48,7 +51,14 @@ def notify(
     user_id: Optional[int] = None,
     dedupe: bool = True,
 ) -> None:
-    """Record something worth telling the user about. Never raises."""
+    """Record something worth telling the user about.
+
+    Best-effort by design: a notification failing is not a reason for an
+    upload to fail. The one exception is NotAuthenticated, which means the
+    caller has no identity at all -- that is a programming error, not a
+    transient failure, and swallowing it turns an out-of-request producer
+    into a silent no-op that reports success and writes nothing.
+    """
     try:
         if type_ not in TYPES:
             log.warning("Ignoring notification with unknown type %r", type_)
@@ -77,6 +87,10 @@ def notify(
             """,
             [organization_id, user_id, type_, title, body or "", href, entity_type, entity_uid],
         )
+    except NotAuthenticated:
+        # Never swallowed. A script or job that reaches here has no identity,
+        # and reporting success while writing nothing is the worst outcome.
+        raise
     except Exception as exc:
         # Same rule as services/audit.py -- this must never break a product flow.
         log.debug("notify() suppressed: %s", exc)

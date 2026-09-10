@@ -14,7 +14,7 @@ Requires parsing citation formats.
 """
 
 import re
-from typing import Dict, Tuple, List
+from typing import Dict, Tuple
 import psycopg2
 from psycopg2.extras import RealDictCursor
 

@@ -1,1 +1,0 @@
-from Backend.precedent.service import get_precedent_profile

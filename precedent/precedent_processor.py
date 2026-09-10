@@ -19,21 +19,13 @@ import argparse
 import logging
 from datetime import datetime, timedelta
 from Backend.db import get_connection
-from psycopg2.extras import RealDictCursor, Json
+from psycopg2.extras import RealDictCursor
 
 # Import Option 1B scoring (citation frequency + court weighting)
 from Backend.precedent.citation_prominence_scorer import (
     calculate_prominence_for_citation,
     extract_court_type,
     get_relationship_modifier,
-)
-
-# Import detection logic from the router (no circular imports — pure functions)
-from Backend.precedent.precedent_router import (
-    detect_treatment_in_text,
-    extract_context_window,
-    determine_status_label,
-    score_precedent_strength,
 )
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s  %(levelname)s  %(message)s")
