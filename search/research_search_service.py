@@ -1,9 +1,8 @@
 from __future__ import annotations
 
 from collections import OrderedDict
-from typing import Any, Dict, List
+from typing import Any
 
-from psycopg2.extras import Json
 
 from Backend.config import get_settings
 from Backend.db import fetch_all, rows_to_jsonable

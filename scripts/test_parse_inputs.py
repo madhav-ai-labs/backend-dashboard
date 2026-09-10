@@ -56,15 +56,15 @@ for text, expect in SAMPLES:
     # Validate expectations where provided
     for k, v in expect.items():
         try:
-                if k.startswith("filters."):
-                    fk = k.split(".", 1)[1]
-                    # special marker: when the expectation key is `filters.citation_present`
-                    if fk == "citation_present":
-                        if not getattr(filters, "citation", None):
-                            raise AssertionError(f"expected citation present but got None for '{text}'")
-                    else:
-                        actual = getattr(filters, fk, None)
-                        assert actual == v, f"expected filters.{fk} == {v!r}, got {actual!r}"
+            if k.startswith("filters."):
+                fk = k.split(".", 1)[1]
+                # special marker: when the expectation key is `filters.citation_present`
+                if fk == "citation_present":
+                    if not getattr(filters, "citation", None):
+                        raise AssertionError(f"expected citation present but got None for '{text}'")
+                else:
+                    actual = getattr(filters, fk, None)
+                    assert actual == v, f"expected filters.{fk} == {v!r}, got {actual!r}"
             elif k == "looks_like_case_title":
                 assert parsed.looks_like_case_title == v, f"expected looks_like_case_title {v}"
             elif k == "looks_like_citation":

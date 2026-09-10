@@ -194,6 +194,12 @@ def main() -> int:
     from Backend.main import app
 
     with TestClient(app) as client:
+        # TestClient drives the real ASGI stack, so the auth middleware runs.
+        # Without a session every assertion below 401s once auth is enabled.
+        from Backend.auth.check_session import ensure_session
+
+        ensure_session(client)
+
         r = client.get("/research/presets")
         check("GET /research/presets lists nine", r.status_code == 200 and len(r.json()["presets"]) == 9)
 

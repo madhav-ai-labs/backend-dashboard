@@ -23,14 +23,13 @@ Design notes:
 """
 
 from fastapi import APIRouter, HTTPException
-from fastapi.responses import StreamingResponse, JSONResponse
+from fastapi.responses import  JSONResponse
 from pydantic import BaseModel
 from typing import Optional
 import asyncpg
 import httpx
 import json
 import logging
-import asyncio
 import os
 from pathlib import Path
 from dotenv import load_dotenv

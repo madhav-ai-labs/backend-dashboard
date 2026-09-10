@@ -21,6 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from Backend.db import fetch_all, init_pool  # noqa: E402
 from Backend.notifications import producers  # noqa: E402
 from Backend.notifications.service import count_items  # noqa: E402
+from Backend.auth.context import run_as_system  # noqa: E402
 from Backend.services.dev_context import get_dev_context  # noqa: E402
 
 
@@ -31,6 +32,16 @@ def main() -> int:
     args = parser.parse_args()
 
     init_pool()
+
+    # `notify()` and `count_items()` both ask for the current identity. A script
+    # has no request, so without this they raise NotAuthenticated the moment
+    # authentication is enabled -- and notify() used to swallow that, which made
+    # this script report success while writing nothing.
+    with run_as_system():
+        return _run(args)
+
+
+def _run(args) -> int:
     ctx = get_dev_context()
     org_id = ctx["organization_id"]
 

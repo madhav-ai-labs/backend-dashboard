@@ -12,7 +12,6 @@ Provides:
 
 import re
 from typing import Optional
-from pydantic import BaseModel
 
 # ─────────────────────────────────────────────────────────
 # 1. LEGAL SYNONYM MAP

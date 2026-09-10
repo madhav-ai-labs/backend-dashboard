@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import re
-from typing import Iterable, List
+from typing import  List
 
 _WORD_RE = re.compile(r"[A-Za-z0-9]+")
 DEFAULT_SNIPPET_LIMIT = 420

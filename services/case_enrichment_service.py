@@ -4,7 +4,7 @@ from typing import Any
 from uuid import uuid4
 
 from Backend.config import get_settings
-from Backend.db import execute, fetch_all, fetch_one, rows_to_jsonable, table_exists
+from Backend.db import execute, fetch_all, rows_to_jsonable, table_exists
 
 ENRICHMENT_TABS = [
     "summary", "key_facts", "judgment_analysis", "quick_brief", "legal_test",

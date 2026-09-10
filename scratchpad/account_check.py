@@ -1,8 +1,9 @@
 """End-to-end check of the account, security and notification endpoints.
 
-Runs against a live backend with AUTH_DISABLED=true, i.e. as the dev user, which
-is the state the app actually ships in today. The sign-in flow itself is covered
-separately by auth_check.py, which needs AUTH_DISABLED=false.
+Runs against a live backend in either state. With AUTH_DISABLED=true it acts as
+the dev user, which is how it has always run; with authentication enforced it
+signs in first (set CHECK_PASSWORD). The sign-in flow itself is covered
+separately by auth_check.py, which requires AUTH_DISABLED=false.
 
     python Backend/scratchpad/account_check.py [base_url]
 
@@ -41,6 +42,13 @@ def tiny_png() -> bytes:
 
 
 c = httpx.Client(base_url=BASE, timeout=30.0)
+
+# No-op while the backend has auth disabled, which is how this suite has
+# always run. httpx keeps the cookie itself once signed in.
+sys.path.insert(0, ".")
+from Backend.auth.check_session import ensure_session  # noqa: E402
+
+ensure_session(c)
 
 print("\n[1] Profile")
 before = c.get("/account/profile").json()
