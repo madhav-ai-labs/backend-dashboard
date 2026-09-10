@@ -139,7 +139,11 @@ def health():
 def chat(request: ChatRequest):
     """Frontend compatibility endpoint.
 
-    Maps the chat UI into normal/research/study search without requiring auth.
+    Maps the chat UI into normal/research/study search.
+
+    This used to say it worked without auth. It does not: it is deliberately
+    NOT in auth.middleware's exempt list, so it requires a session like every
+    other data route once AUTH_DISABLED is false.
     """
     start = time.time()
     try:

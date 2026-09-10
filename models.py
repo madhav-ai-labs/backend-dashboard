@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional, Literal
+from typing import List, Optional, Literal
 from pydantic import BaseModel, Field, model_validator
 
 
@@ -60,11 +60,3 @@ class ChatRequest(BaseModel):
     filters: Optional[SearchFilters] = None
     session_uid: Optional[str] = None
     matter_uid: Optional[str] = None
-
-
-class APIResponse(BaseModel):
-    success: bool = True
-    data: Any = None
-    message: Optional[str] = None
-    errors: Optional[List[str]] = None
-    meta: Dict[str, Any] = Field(default_factory=dict)

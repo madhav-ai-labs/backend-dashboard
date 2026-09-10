@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import Any
 
 from Backend.config import get_settings
-from Backend.db import fetch_all, fetch_one, rows_to_jsonable, table_exists, view_exists
+from Backend.db import fetch_all, fetch_one, table_exists, view_exists
 
 MAIN_TABLES = [
     "legal_cases", "legal_paragraphs", "legal_semantic_chunks", "legal_citations",
