@@ -7,7 +7,7 @@ from Backend.config import get_settings
 from Backend.db import fetch_all
 
 if TYPE_CHECKING:
-    from embeddings.embedding_generator import EmbeddingGenerator
+    from Backend.embeddings.embedding_generator import EmbeddingGenerator
 
 log = logging.getLogger("madhav.search.semantic")
 
@@ -42,7 +42,7 @@ def _get_embedder() -> EmbeddingGenerator:
     # sentence-transformers is optional (requirements-optional.txt).  Import it
     # only when semantic search is explicitly enabled so ordinary search/RAG and
     # their tests do not require a local embedding-model installation.
-    from embeddings.embedding_generator import EmbeddingGenerator
+    from Backend.embeddings.embedding_generator import EmbeddingGenerator
 
     if not hasattr(_get_embedder, "_generator"):
         _get_embedder._generator = EmbeddingGenerator(

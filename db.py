@@ -23,6 +23,21 @@ _settings = get_settings()
 _pool: pool.ThreadedConnectionPool | None = None
 
 
+# Session settings applied by the server at connect time, so they cost no extra
+# round trip and cannot be forgotten by a caller.
+#
+# `hnsw.iterative_scan` is not optional once the ANN index exists. An HNSW scan
+# walks the index globally and applies the WHERE clause afterwards, so a
+# selective filter -- `case_uid = ...`, roughly 0.3% of 560k chunks -- discards
+# every one of the ef_search candidates and the query returns ZERO rows. No
+# error, no warning: Research Mode would simply stop finding semantic evidence.
+# Measured on this database: `off` returns 0 rows, `strict_order` returns 5.
+#
+# Safe on a server without pgvector: PostgreSQL accepts any namespaced GUC at
+# connect time as a placeholder, whether or not an extension defines it.
+SESSION_OPTIONS = "-c hnsw.iterative_scan=strict_order"
+
+
 def _make_pool() -> pool.ThreadedConnectionPool:
     if _settings.database_url:
         return psycopg2.pool.ThreadedConnectionPool(
@@ -30,10 +45,12 @@ def _make_pool() -> pool.ThreadedConnectionPool:
             _settings.db_maxconn,
             dsn=_settings.database_url,
             connect_timeout=_settings.db_connect_timeout,
+            options=SESSION_OPTIONS,
         )
     return psycopg2.pool.ThreadedConnectionPool(
         _settings.db_minconn,
         _settings.db_maxconn,
+        options=SESSION_OPTIONS,
         **_settings.db_kwargs(),
     )
 

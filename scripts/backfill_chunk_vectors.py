@@ -125,7 +125,10 @@ def build_index() -> None:
     with conn.cursor() as cur:
         # Session-level, USERSET: no restart and no superuser. The 64MB server
         # default makes this build spill to disk over 560k vectors.
-        cur.execute("SET maintenance_work_mem = '2GB'")
+        # 1GB, not 2GB: PostgreSQL caps this parameter at 2097151 kB, one kB
+        # short of a round 2GB, so '2GB' is rejected outright. Still 16x the
+        # 64MB server default, which is what matters for the build.
+        cur.execute("SET maintenance_work_mem = '1GB'")
         print("building idx_chunks_embedding_hnsw (this takes a while) ...", flush=True)
         cur.execute(
             "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_chunks_embedding_hnsw "
