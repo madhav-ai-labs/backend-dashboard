@@ -1,16 +1,23 @@
 from __future__ import annotations
 
+import json
 import logging
 import re
-from typing import Any, Literal, Optional, Union
+from dataclasses import dataclass
+from typing import Any, Generator, Literal, Optional, Union
 from fastapi import APIRouter, HTTPException
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field, field_validator
 
-from Backend.artifacts.service import create_artifact, get_artifact, update_artifact_content_json
+from Backend.artifacts.service import (
+    create_artifact,
+    get_artifact,
+    new_version_id,
+    update_artifact_content_json,
+)
 from Backend.config import get_settings
-from Backend.llm.adapter import generate_llm_completion
-from Backend.drafting import format_spec, statutory
+from Backend.llm.adapter import generate_llm_completion, stream_llm_completion
+from Backend.drafting import format_spec, refine, statutory
 from Backend.drafting.analyzer import analyze_draft
 from Backend.drafting.template_matcher import get_suggestions, is_acceptable, resolve_template
 from Backend.drafting.templates_registry import (
@@ -479,12 +486,43 @@ BEGIN THE DOCUMENT NOW. START DIRECTLY WITH THE COURT HEADER:
 {language_instr}"""
 
 
-def build_refine_prompt(previous_content: str, instruction: str, template_title: str | None) -> str:
+def _scope_instruction(scope: refine.EditScope) -> str:
+    """Tell the model exactly how far it is allowed to reach.
+
+    "Be surgical" is advice; naming the target is a constraint. Everything
+    outside it must come back verbatim, which is also what makes the diff
+    downstream meaningful -- if the model reflows untouched paragraphs, every
+    one of them reads as a change and the summary drowns the real edit.
+    """
+    if scope.kind == refine.DOCUMENT:
+        return (
+            "SCOPE: the whole document. The instruction names no particular field, "
+            "paragraph or section, so a broad revision is what was asked for."
+        )
+    where = {
+        refine.FIELD: f"the field(s) {', '.join(scope.targets)}",
+        refine.PHRASE: f"the text {', '.join(repr(t) for t in scope.targets)}",
+        refine.PARAGRAPH: "paragraph " + ", ".join(str(n) for n in scope.paragraph_numbers),
+        refine.SECTION: "the section(s) " + ", ".join(scope.sections),
+    }[scope.kind]
+    return (
+        f"SCOPE: {where} — and NOTHING else.\n"
+        "Reproduce every other paragraph of the draft EXACTLY as given, character for "
+        "character, including its numbering, spacing and wording. Do not improve, "
+        "reword, reformat or re-cite anything you were not asked to change."
+    )
+
+
+def build_refine_prompt(previous_content: str, instruction: str, template_title: str | None,
+                        scope: refine.EditScope | None = None) -> str:
     tmpl_hint = f"\nDocument type: {template_title}" if template_title else ""
+    scope_block = _scope_instruction(scope) if scope else ""
     return f"""You are Madhav -- an expert Indian legal document refiner.{tmpl_hint}
 
 REFINEMENT INSTRUCTION:
 "{instruction}"
+
+{scope_block}
 
 RULES DURING REFINEMENT:
 1. Apply the instruction SURGICALLY -- modify only what is asked.
@@ -496,6 +534,9 @@ RULES DURING REFINEMENT:
 7. If asked to REMOVE content, maintain sequential paragraph numbering.
 8. Maintain the same tone, formatting, and language throughout.
 9. Do NOT alter the Verification or Signature block unless explicitly asked.
+10. Do NOT change any date, name, amount, FIR particular, statutory provision or
+    case citation unless the instruction explicitly asks for that change. These
+    are checked after generation and any unasked-for change is reported to counsel.
 
 ORIGINAL DRAFT:
 {previous_content}
@@ -709,6 +750,10 @@ def generate_draft(payload: DraftRequest):
             "tone": payload.tone,
             "language": payload.language,
             "legal_regime": regime,
+            # Kept so a later refine can re-validate against the same forum.
+            # Without it, statutory checks after an edit would fall back to
+            # "forum unknown" and assert nothing.
+            "court": payload.court,
             "statutory_validation": statutory_validation.as_dict(),
             "format_spec_id": format_resolution.spec.format_spec_id,
             "taxonomy": taxonomy(template_key),
@@ -736,35 +781,219 @@ def generate_draft(payload: DraftRequest):
     }
 
 
-@router.post("/refine")
-def refine_draft(payload: RefineRequest):
+@dataclass
+class _RefinePrep:
+    """Everything decided before a model is involved."""
+
+    artifact: dict[str, Any]
+    previous: str
+    template_key: Optional[str]
+    template_title: Optional[str]
+    scope: refine.EditScope
+    deterministic: Optional[refine.DeterministicEdit]
+    regime: str
+    court: Optional[str]
+
+
+def _prepare_refine(payload: RefineRequest) -> _RefinePrep:
     artifact = get_artifact(payload.artifact_uid)
     if not artifact:
         raise HTTPException(status_code=404, detail=f"Artifact '{payload.artifact_uid}' not found.")
 
-    previous_content = artifact.get("content") or ""
-    if not previous_content.strip():
+    previous = artifact.get("content") or ""
+    if not previous.strip():
         raise HTTPException(status_code=400, detail="Artifact has no content to refine.")
+    if not (payload.instruction or "").strip():
+        raise HTTPException(status_code=400, detail="An instruction is required.")
 
-    template_key = (artifact.get("content_json") or {}).get("template_key")
-    template_title = TEMPLATES.get(template_key, {}).get("title") if template_key else None
+    content_json = artifact.get("content_json") or {}
+    template_key = content_json.get("template_key")
+    return _RefinePrep(
+        artifact=artifact,
+        previous=previous,
+        template_key=template_key,
+        template_title=TEMPLATES.get(template_key, {}).get("title") if template_key else None,
+        scope=refine.intended_scope(payload.instruction, template_key, previous),
+        deterministic=refine.try_deterministic(previous, payload.instruction),
+        regime=content_json.get("legal_regime") or statutory.REGIME_UNKNOWN,
+        court=content_json.get("court"),
+    )
 
-    settings = get_settings()
-    if not settings.enable_llm:
+
+def _commit_refine(prep: _RefinePrep, instruction: str, new_content: str,
+                   *, rule: str | None = None) -> dict[str, Any]:
+    """Measure the edit, then write it — in that order, and only if it is real.
+
+    This is the function that makes the assistant honest. It returns what
+    actually happened, measured from the two documents, and there is no branch
+    that reports success without a change to point at. The panel used to answer
+    every call with "Done — I've updated the draft", which was true only by
+    coincidence.
+    """
+    uid = prep.artifact["artifact_uid"]
+    previous = prep.previous
+    new_content = (new_content or "").strip()
+
+    # Whitespace-only differences are not an edit. Returning `changed` for a
+    # reflow would train the lawyer to ignore the summary.
+    if not new_content or refine.normalise(new_content) == refine.normalise(previous):
+        return {
+            "status": refine.NO_CHANGE,
+            "changes": [],
+            "summary": refine.build_summary(refine.NO_CHANGE, [], []),
+            "affected_sections": [],
+            "version_id": None,
+            "drift": None,
+            "statutory_validation": None,
+            "artifact": prep.artifact,
+            "instruction": instruction,
+        }
+
+    changes = refine.diff_blocks(previous, new_content)
+    sections = refine.affected_sections(changes)
+    drift = refine.assess_drift(previous, new_content, instruction, changes, prep.scope)
+
+    # Re-validated after every edit, not only at generation. A refine can
+    # introduce a provision that was never checked — that gap was real until now.
+    validation = statutory.validate(
+        new_content,
+        template_key=prep.template_key or "",
+        regime=prep.regime,
+        forum=prep.court,
+    )
+
+    version_id = new_version_id()
+    from Backend.artifacts.service import update_artifact
+
+    updated = update_artifact(
+        uid,
+        content=new_content,
+        origin="refine",
+        version_id=version_id,
+        metadata={"last_refine": {
+            "instruction": instruction,
+            "version_id": version_id,
+            "rule": rule,
+            "scope": prep.scope.kind,
+            "changed_paragraphs": len(changes),
+        }},
+    )
+    update_artifact_content_json(uid, {"statutory_validation": validation.as_dict()})
+
+    return {
+        "status": refine.CHANGED,
+        "changes": [c.as_dict() for c in changes],
+        "summary": refine.build_summary(refine.CHANGED, changes, sections, drift, rule),
+        "affected_sections": sections,
+        # The restore point this edit can be undone to.
+        "version_id": version_id,
+        "drift": drift.as_dict(),
+        "statutory_validation": validation.as_dict(),
+        "artifact": updated,
+        "instruction": instruction,
+    }
+
+
+@router.post("/refine")
+def refine_draft(payload: RefineRequest):
+    """Apply an instruction to a draft and report exactly what changed."""
+    prep = _prepare_refine(payload)
+
+    # A recognisable directive is applied verbatim: instant, free, and incapable
+    # of drifting, because the substitution is the only thing that can move.
+    if prep.deterministic:
+        return _commit_refine(prep, payload.instruction, prep.deterministic.content,
+                              rule=prep.deterministic.rule)
+
+    if not get_settings().enable_llm:
         raise HTTPException(status_code=503, detail="LLM generation is disabled on this deployment.")
 
-    prompt = build_refine_prompt(previous_content, payload.instruction, template_title)
+    prompt = build_refine_prompt(prep.previous, payload.instruction, prep.template_title, prep.scope)
     try:
         refined = generate_llm_completion(prompt, style="drafting")
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Refinement generation failed: {exc}")
 
-    if not refined or not refined.strip():
-        raise HTTPException(status_code=502, detail="Refinement produced no content.")
+    return _commit_refine(prep, payload.instruction, refined or "")
 
-    from Backend.artifacts.service import update_artifact
-    updated = update_artifact(payload.artifact_uid, content=refined.strip())
-    return {"artifact": updated, "instruction": payload.instruction}
+
+@router.post("/refine/stream")
+def refine_draft_stream(payload: RefineRequest):
+    """The same refinement, streamed.
+
+    ⚠️ **Tokens are provisional.** They are accumulated in memory and shown to
+    the lawyer as progress, never written to the draft. The artifact is touched
+    exactly once, after the full output has arrived and been measured — so a
+    cancelled or dropped stream leaves the document untouched, with no partial
+    revision to clean up.
+
+    The `done` event carries the same authoritative result as `POST /refine`.
+    """
+    prep = _prepare_refine(payload)
+    settings = get_settings()
+
+    def sse(event: str, data: dict[str, Any]) -> str:
+        return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False, default=str)}\n\n"
+
+    def event_stream() -> Generator[str, None, None]:
+        committed = False
+        try:
+            yield sse("stage", {"stage": "connecting"})
+            yield sse("stage", {"stage": "reading", "scope": prep.scope.as_dict()})
+
+            if prep.deterministic:
+                # Nothing to stream: the edit is a substitution, already computed.
+                yield sse("stage", {"stage": "applying"})
+                result = _commit_refine(prep, payload.instruction, prep.deterministic.content,
+                                        rule=prep.deterministic.rule)
+                committed = True
+                yield sse("done", result)
+                return
+
+            if not settings.enable_llm:
+                yield sse("error", {"code": "llm_disabled",
+                                    "message": "Draft refinement is disabled on this deployment."})
+                return
+
+            yield sse("stage", {"stage": "locating"})
+            prompt = build_refine_prompt(prep.previous, payload.instruction,
+                                         prep.template_title, prep.scope)
+            buffer = ""
+            streaming = False
+            for token in stream_llm_completion(prompt, style="drafting"):
+                if not streaming:
+                    streaming = True
+                    yield sse("stage", {"stage": "applying"})
+                buffer += token
+                yield sse("token", {"content": token})
+
+            yield sse("stage", {"stage": "validating"})
+            if not buffer.strip():
+                yield sse("error", {"code": "empty_refinement",
+                                    "message": "The model returned nothing. The draft is unchanged."})
+                return
+
+            yield sse("stage", {"stage": "committing"})
+            result = _commit_refine(prep, payload.instruction, buffer)
+            committed = True
+            yield sse("done", result)
+        except Exception as exc:  # noqa: BLE001 — the stream must report, not 500
+            log.exception("Streaming refinement failed")
+            yield sse("error", {"code": "refine_failed", "message": str(exc)})
+        finally:
+            # Reached on client disconnect too (GeneratorExit). Nothing is
+            # written here by design: if the commit had not happened yet, it
+            # never happens, and the draft is exactly as the lawyer left it.
+            if not committed:
+                log.info("Refine stream for %s ended without committing",
+                         prep.artifact.get("artifact_uid"))
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        # Proxies that buffer would defeat the point of streaming.
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 
 @router.post("/export-pdf")
