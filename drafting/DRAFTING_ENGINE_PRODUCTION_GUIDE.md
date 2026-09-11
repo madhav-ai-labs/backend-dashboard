@@ -1,5 +1,27 @@
 # 📋 Madhav.ai Drafting Engine — Production Guide v2.0
 
+> ## ⚠️ Partly superseded — read this first
+>
+> This guide describes the engine as it stood in April 2026. Four things have
+> changed since, and the sections below do not reflect them:
+>
+> 1. **The registry is keyed to the frontend document catalogue.** `draft_type`
+>    is now a `DRAFTING_CATALOGUE` id from `Frontend/lib/drafting-schema.ts`
+>    (`bail_regular`, `bail_medical`, `divorce_mutual`, …), not the old
+>    22-key set. The old keys survive as aliases. The "12 templates" list below
+>    is out of date — there are 31, of which 28 have a card.
+> 2. **A `draft_type` that does not resolve is now a 400.** It used to be
+>    fuzzy-matched to the nearest template no matter how poor the score, which
+>    silently produced a different document.
+> 3. **Nothing edits the draft after generation.** The bail sanitizer and the
+>    end-matter appender are gone. Statutory problems and missing sections are
+>    *reported* — see `statutory.py` and the `validation` block in the response.
+> 4. **Format is a separate layer.** `format_spec.py` owns page size, margins and
+>    typography; `pdf_export.py` reads a resolved profile rather than hardcoding
+>    one. There is exactly one profile so far, and it is honest about that.
+>
+> The prompt-engineering and tone/language sections below are still accurate.
+
 ## Overview
 
 The Drafting Engine generates **court-ready legal documents** for Indian courts. As of April 14, 2026, the engine has been significantly upgraded with:

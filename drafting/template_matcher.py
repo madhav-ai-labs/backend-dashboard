@@ -16,7 +16,17 @@ Public API (backward compatible):
 
 New:
     resolve_template(draft_type: str) -> TemplateMatch
+    is_acceptable(match: TemplateMatch) -> bool
     get_suggestions(draft_type: str, n: int = 3) -> list[dict]
+
+⚠️ **`resolve_template()` always returns a key when TEMPLATES is non-empty.**
+The fuzzy branch picks the best scoring template no matter how poor the score,
+so a falsy `template_key` means only that the input was empty. The threshold is
+advisory data on the result, and the CALLER decides -- use `is_acceptable()`.
+
+That distinction was the whole bug. `generate_draft` used to check only
+`if not match.template_key`, so `bail_interim` silently resolved to Counter-Claim
+at 0.48 confidence and a lawyer got the wrong document with no error anywhere.
 """
 
 from __future__ import annotations
@@ -72,6 +82,20 @@ def resolve_template(draft_type: str) -> TemplateMatch:
         return TemplateMatch(None, None, 0.0, "no_match")
     method = "fuzzy" if best_score >= _FUZZY_ACCEPT_THRESHOLD else "fuzzy_below_threshold"
     return TemplateMatch(best_key, _title(best_key), round(best_score, 3), method)
+
+
+def is_acceptable(match: TemplateMatch) -> bool:
+    """Whether a resolution is good enough to draft from.
+
+    Exact and alias hits always are. A fuzzy hit must clear the threshold --
+    below it the match is noise, and drafting from noise produces a confidently
+    wrong legal document, which is worse than a 400.
+    """
+    if not match.template_key:
+        return False
+    if match.method in {"exact", "alias"}:
+        return True
+    return match.confidence >= _FUZZY_ACCEPT_THRESHOLD
 
 
 def get_suggestions(draft_type: str, n: int = 3) -> list[dict]:

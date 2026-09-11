@@ -1,6 +1,17 @@
 """
 PDF export for drafted documents.
 
+⚠️ **This module renders; it does not decide the format.** The page size,
+margins and typography used to be hardcoded here -- A4, 1in/1.25in, Cambria
+12pt -- for every court in India, which format spec §8 forbids outright
+("never hard-code one universal 'Indian legal document' format"). They now come
+from a `FormatSpec` resolved by `format_spec.py`, and this module reads it.
+
+Passing no spec falls back to `GENERIC_INDIA`, whose values are exactly what was
+hardcoded here before, so today's output is unchanged. What changed is that the
+values are now inspectable, attributed to a source, and replaceable by a real
+court profile without editing this file.
+
 Ported (data/HTML template only, not MVP's routing) from Backend-mvp, which
 used WeasyPrint. WeasyPrint has real system-level dependencies (Pango,
 Cairo, GDK-PixBuf) that may not be present on every deployment target, so
@@ -13,7 +24,9 @@ from __future__ import annotations
 
 import re
 import tempfile
-from typing import Any
+from typing import Any, Optional
+
+from Backend.drafting.format_spec import GENERIC_INDIA, FormatSpec
 
 try:
     from weasyprint import HTML  # type: ignore
@@ -22,17 +35,40 @@ except Exception:
     WEASYPRINT_AVAILABLE = False
 
 
-def _build_pdf_html(title: str, draft_text: str, party_name: str = "", opposite_party: str = "", court: str = "") -> str:
-    # draft_text is rendered inside <pre>, so escape the handful of characters
-    # that would otherwise break the HTML (draft text can contain user-supplied
-    # facts/instructions, so this is also a basic injection guard).
-    safe_draft = (
-        draft_text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+def _esc(value: str) -> str:
+    """Escape for HTML. Draft text carries user-supplied facts, so this is also
+    the injection guard for the `<pre>` block it lands in."""
+    return (value or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def _build_pdf_html(title: str, draft_text: str, party_name: str = "", opposite_party: str = "",
+                    court: str = "", spec: Optional[FormatSpec] = None) -> str:
+    safe_draft = _esc(draft_text)
+    safe_title = _esc(title)
+    safe_party = _esc(party_name)
+    safe_opposite = _esc(opposite_party)
+    safe_court = _esc(court)
+
+    fmt = (spec or GENERIC_INDIA).formatting
+    page = fmt["page"]
+    m = fmt["margins"]
+    type_ = fmt["typography"]
+    margin_rule = f"{m['top']} {m['right']} {m['bottom']} {m['left']}"
+    body_font = type_["body_font"]
+    body_size = type_["body_size"]
+    line_spacing = type_["line_spacing"]
+    alignment = fmt["paragraph"]["alignment"]
+    # A profile may switch page numbering off; the generic one keeps it, and
+    # keeps it off the first page, exactly as this file used to hardcode.
+    page_number = fmt.get("page_number") or {}
+    footer_content = (
+        '"Page " counter(page) " of " counter(pages)'
+        if page_number.get("position") else '""'
     )
-    safe_title = title.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-    safe_party = (party_name or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-    safe_opposite = (opposite_party or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-    safe_court = (court or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    first_page_rule = (
+        '  @page :first { @bottom-center { content: ""; } }\n'
+        if page_number.get("skip_first_page") else ""
+    )
 
     return f"""<!DOCTYPE html>
 <html>
@@ -41,17 +77,16 @@ def _build_pdf_html(title: str, draft_text: str, party_name: str = "", opposite_
 <title>{safe_title}</title>
 <style>
   @page {{
-    size: A4;
-    margin: 1in 1.25in 1in 1.25in;
-    @bottom-center {{ content: "Page " counter(page) " of " counter(pages); font-size: 9pt; color: #666; }}
+    size: {page['size']} {page['orientation']};
+    margin: {margin_rule};
+    @bottom-center {{ content: {footer_content}; font-size: 9pt; color: #666; }}
   }}
-  @page :first {{ @bottom-center {{ content: ""; }} }}
-  * {{ margin: 0; padding: 0; box-sizing: border-box; }}
-  body {{ font-family: "Cambria", "Times New Roman", Georgia, serif; font-size: 12pt; line-height: 1.6; color: #111; text-align: justify; text-justify: inter-word; }}
-  .court-header {{ text-align: center; font-weight: bold; font-size: 13pt; text-transform: uppercase; letter-spacing: 1px; margin-bottom: 0.6rem; }}
+{first_page_rule}  * {{ margin: 0; padding: 0; box-sizing: border-box; }}
+  body {{ font-family: {body_font}; font-size: {body_size}; line-height: {line_spacing}; color: #111; text-align: {alignment}; text-justify: inter-word; }}
+  .court-header {{ text-align: center; font-weight: bold; font-size: {type_['heading_size']}; text-transform: uppercase; letter-spacing: 1px; margin-bottom: 0.6rem; }}
   .parties-block {{ text-align: center; font-size: 11.5pt; margin: 0.8rem 0; line-height: 1.8; }}
   hr.header-rule {{ border: none; border-top: 1.5px solid #111; margin: 0.8rem 0; }}
-  pre {{ white-space: pre-wrap; word-break: break-word; font-family: "Cambria", "Times New Roman", Georgia, serif; font-size: 12pt; line-height: 1.6; }}
+  pre {{ white-space: pre-wrap; word-break: break-word; font-family: {body_font}; font-size: {body_size}; line-height: {line_spacing}; }}
   .footer {{ margin-top: 2rem; border-top: 1px solid #ccc; padding-top: 0.6rem; font-size: 8.5pt; color: #888; text-align: center; }}
 </style>
 </head>
@@ -73,7 +108,8 @@ def _build_pdf_html(title: str, draft_text: str, party_name: str = "", opposite_
 </html>"""
 
 
-def export_draft_pdf(*, title: str, draft_text: str, party_name: str = "", opposite_party: str = "", court: str = "") -> dict[str, Any]:
+def export_draft_pdf(*, title: str, draft_text: str, party_name: str = "", opposite_party: str = "",
+                     court: str = "", spec: Optional[FormatSpec] = None) -> dict[str, Any]:
     """Render a draft to PDF. Returns either a file-path result or a fallback dict.
 
     Success: {"status": "ok", "path": <tmp pdf path>, "filename": <suggested filename>}
@@ -90,7 +126,8 @@ def export_draft_pdf(*, title: str, draft_text: str, party_name: str = "", oppos
         }
 
     try:
-        html_content = _build_pdf_html(title=title, draft_text=draft_text, party_name=party_name, opposite_party=opposite_party, court=court)
+        html_content = _build_pdf_html(title=title, draft_text=draft_text, party_name=party_name,
+                                       opposite_party=opposite_party, court=court, spec=spec)
         with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tmp:
             pdf_path = tmp.name
         HTML(string=html_content).write_pdf(pdf_path)
