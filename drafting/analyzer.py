@@ -4,7 +4,7 @@ import re
 from typing import Any
 
 from Backend.drafting.templates_registry import TEMPLATES
-from Backend.drafting.template_matcher import resolve_template
+from Backend.drafting.template_matcher import is_acceptable, resolve_template
 
 # Citations a draft might rely on, in the forms Indian judgments use.
 #
@@ -18,18 +18,13 @@ _CITATION_RE = re.compile(
     r"|\b\d{4}\s+SCC\s+(?:OnLine\s+)?[A-Z]{0,4}\s*\d+)\b"
 )
 
-# Annexures a pleading commonly must carry. Absence is a prompt, not a verdict —
-# the lawyer decides; we only flag what the draft does not mention.
-_EXPECTED_ANNEXURES: dict[str, list[str]] = {
-    "bail_application": ["FIR", "custody certificate", "vakalatnama"],
-    "anticipatory_bail": ["FIR", "vakalatnama"],
-    "quashing_petition": ["FIR", "charge sheet", "vakalatnama"],
-    "plaint": ["cause of action documents", "court fee", "vakalatnama"],
-    "written_statement": ["vakalatnama"],
-    "writ_petition_hc": ["impugned order", "vakalatnama"],
-    "writ_petition_sc": ["impugned order", "vakalatnama"],
-    "consumer_complaint": ["purchase invoice", "correspondence"],
-}
+# Annexures now live on the template itself (`templates_registry`), not in a
+# second dict here. They were maintained separately, so a template could declare
+# sections in one file and annexures in another and the two could disagree —
+# and eight of the twenty-two templates simply had no annexure list at all.
+#
+# Absence is still a prompt, not a verdict: the lawyer decides what is filed,
+# and this only flags what the draft never mentions.
 
 
 def _mentions(text: str, phrase: str) -> bool:
@@ -52,8 +47,11 @@ def analyze_draft(draft: str, draft_type: str | None = None) -> list[dict[str, A
         return insights
 
     lowered = text.lower()
+    # A weak fuzzy match is worse than no match here: it would check the draft
+    # against another document's section list and report every one of them as
+    # missing. No template simply means no template-derived cards.
     match = resolve_template(draft_type) if draft_type else None
-    template_key = match.template_key if match else None
+    template_key = match.template_key if (match and is_acceptable(match)) else None
     template = TEMPLATES.get(template_key or "", {})
 
     # 1. Mandatory sections the template declares but the draft never mentions.
@@ -78,7 +76,7 @@ def analyze_draft(draft: str, draft_type: str | None = None) -> list[dict[str, A
     # 2. Annexures typically filed with this kind of pleading.
     missing_annexures = [
         item
-        for item in _EXPECTED_ANNEXURES.get(template_key or "", [])
+        for item in (template.get("annexures") or [])
         if not _mentions(lowered, item.lower())
     ]
     if missing_annexures:

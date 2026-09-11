@@ -107,6 +107,32 @@ def get_artifact(artifact_uid: str) -> dict[str, Any] | None:
     return to_jsonable(row) if row else None
 
 
+def update_artifact_content_json(artifact_uid: str, patch: dict[str, Any]) -> dict[str, Any] | None:
+    """Shallow-merge keys into `content_json`, leaving content and history alone.
+
+    Separate from `update_artifact` deliberately. That function snapshots the
+    artifact into `metadata.versions` on every call, which is right for an edit
+    and wrong for a bookkeeping write -- recording that a lawyer accepted a
+    statutory suggestion should not manufacture a document version whose content
+    is identical to the previous one.
+    """
+    current = get_artifact(artifact_uid)
+    if not current:
+        return None
+    merged = {**(current.get("content_json") or {}), **patch}
+    rows = execute(
+        """
+        UPDATE workspace_artifacts
+        SET content_json = %s, updated_at = NOW()
+        WHERE artifact_uid = %s
+        RETURNING id, artifact_uid::text, artifact_type, title, content, content_json, status, metadata, created_at, updated_at
+        """,
+        [as_jsonb(merged), artifact_uid],
+        returning=True,
+    )
+    return to_jsonable(rows[0]) if rows else None
+
+
 def update_artifact(artifact_uid: str, *, title: str | None = None, content: str | None = None, status: str | None = None, metadata: dict[str, Any] | None = None) -> dict[str, Any] | None:
     current = get_artifact(artifact_uid)
     if not current:
