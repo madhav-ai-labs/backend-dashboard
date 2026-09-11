@@ -1,10 +1,63 @@
 from __future__ import annotations
 
+import secrets
 from typing import Any
 
 from Backend.db import execute, fetch_all, fetch_one, rows_to_jsonable, to_jsonable, as_jsonb
 from Backend.notifications import producers
 from Backend.auth.context import get_current_context
+
+# ---------------------------------------------------------------------------
+# Version history
+# ---------------------------------------------------------------------------
+#
+# Every write snapshots the previous state into `metadata.versions`. That list
+# used to be a flat "last 25", which does not survive contact with the product:
+# the editor autosaves 1.5s after you stop typing, so a couple of minutes of
+# ordinary editing evicts every earlier entry -- including the snapshot a refine
+# was taken against. "The lawyer can revert" was aspirational.
+#
+# So retention is split. Autosave snapshots are churn and get the recency cap;
+# refine and revert snapshots are RESTORE POINTS and are kept separately, so
+# typing can never push one out.
+
+AUTOSAVE_ORIGIN = "autosave"
+RESTORE_ORIGINS = frozenset({"refine", "revert"})
+AUTOSAVE_KEEP = 25
+RESTORE_KEEP = 15
+
+
+def new_version_id() -> str:
+    return secrets.token_hex(8)
+
+
+def _retain(versions: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Cap the history without losing a restore point to editing churn."""
+    restore = [v for v in versions if v.get("origin") in RESTORE_ORIGINS]
+    churn = [v for v in versions if v.get("origin") not in RESTORE_ORIGINS]
+    kept = churn[-AUTOSAVE_KEEP:] + restore[-RESTORE_KEEP:]
+    # `updated_at` ties on fast successive writes, so order by the sequence
+    # number rather than the timestamp.
+    kept.sort(key=lambda v: v.get("seq") or 0)
+    return kept
+
+
+def _snapshot(current: dict[str, Any], versions: list[dict[str, Any]], *,
+              origin: str, version_id: str) -> dict[str, Any]:
+    return {
+        "version_id": version_id,
+        "origin": origin,
+        "seq": max((v.get("seq") or 0) for v in versions) + 1 if versions else 1,
+        "title": current.get("title"),
+        "content": current.get("content"),
+        "status": current.get("status"),
+        "updated_at": current.get("updated_at"),
+    }
+
+
+def find_version(artifact: dict[str, Any], version_id: str) -> dict[str, Any] | None:
+    versions = (artifact.get("metadata") or {}).get("versions") or []
+    return next((v for v in versions if v.get("version_id") == version_id), None)
 
 
 def _resolve_matter_id(matter_uid: str | None, org_id: int) -> int | None:
@@ -133,15 +186,33 @@ def update_artifact_content_json(artifact_uid: str, patch: dict[str, Any]) -> di
     return to_jsonable(rows[0]) if rows else None
 
 
-def update_artifact(artifact_uid: str, *, title: str | None = None, content: str | None = None, status: str | None = None, metadata: dict[str, Any] | None = None) -> dict[str, Any] | None:
+def update_artifact(
+    artifact_uid: str,
+    *,
+    title: str | None = None,
+    content: str | None = None,
+    status: str | None = None,
+    metadata: dict[str, Any] | None = None,
+    origin: str = AUTOSAVE_ORIGIN,
+    version_id: str | None = None,
+) -> dict[str, Any] | None:
+    """Write an artifact, snapshotting the state it is replacing.
+
+    `origin` decides whether the snapshot is churn or a restore point — pass
+    "refine" or "revert" for an edit the lawyer must be able to undo. The
+    caller may supply `version_id` so it can quote the restore point back in its
+    own response without re-reading the row.
+    """
     current = get_artifact(artifact_uid)
     if not current:
         return None
     meta = current.get("metadata") or {}
-    versions = meta.get("versions") or []
-    versions.append({"title": current.get("title"), "content": current.get("content"), "status": current.get("status"), "updated_at": current.get("updated_at")})
+    versions = list(meta.get("versions") or [])
+    versions.append(
+        _snapshot(current, versions, origin=origin, version_id=version_id or new_version_id())
+    )
     meta.update(metadata or {})
-    meta["versions"] = versions[-25:]
+    meta["versions"] = _retain(versions)
     rows = execute(
         """
         UPDATE workspace_artifacts
@@ -153,3 +224,28 @@ def update_artifact(artifact_uid: str, *, title: str | None = None, content: str
         returning=True,
     )
     return to_jsonable(rows[0]) if rows else None
+
+
+def revert_artifact(artifact_uid: str, version_id: str) -> dict[str, Any] | None:
+    """Restore a previous version, keeping the state it replaced.
+
+    The current content is snapshotted first, so a revert is itself undoable —
+    a one-way undo would just be a second way to lose work. Both the snapshot
+    taken here and the version being restored are restore points, so neither
+    can be evicted by subsequent typing.
+
+    Returns None when the artifact does not exist; raises KeyError when the
+    version does, so the caller can tell "no such draft" from "no such version".
+    """
+    current = get_artifact(artifact_uid)
+    if not current:
+        return None
+    version = find_version(current, version_id)
+    if not version:
+        raise KeyError(version_id)
+    return update_artifact(
+        artifact_uid,
+        title=version.get("title"),
+        content=version.get("content"),
+        origin="revert",
+    )
