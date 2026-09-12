@@ -151,8 +151,19 @@ unread_after = c.get("/notifications?status=unread&count_only=true").json()["cou
 check("mark-read decrements the unread count", unread_after == unread_before - 1)
 c.post("/notifications/read-all")
 check("mark-all-read clears it", c.get("/notifications?status=unread&count_only=true").json()["count"] == 0)
-check("count_only agrees with the list it replaces",
-      c.get("/notifications?count_only=true").json()["count"] == len(c.get("/notifications?limit=200").json()["results"]))
+# `count_only` must agree with the list it replaces -- compared against a page
+# big enough to hold everything, not a fixed 200. With a hard 200 this assertion
+# started failing the moment the table passed that many rows, which says nothing
+# about the endpoint: the list was correctly capped and the count was correctly
+# larger. `limit` maxes out at 200 per request, so page through.
+total = c.get("/notifications?count_only=true").json()["count"]
+listed = 0
+while True:
+    page = c.get(f"/notifications?limit=200&offset={listed}").json()["results"]
+    listed += len(page)
+    if len(page) < 200:
+        break
+check("count_only agrees with the list it replaces", total == listed, f"{total} vs {listed}")
 
 print("\n[7] Export and sessions")
 export = c.get("/account/export").json()

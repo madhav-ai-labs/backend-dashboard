@@ -677,12 +677,28 @@ def _resolve_or_400(draft_type: str):
     return match
 
 
-@router.post("/generate")
-def generate_draft(payload: DraftRequest):
+@dataclass
+class _GeneratePrep:
+    """Everything decided before the model runs."""
+
+    payload: DraftRequest
+    template_match: Any
+    template_key: str
+    tmpl: dict[str, Any]
+    regime: str
+    evidence: list[dict[str, Any]]
+    prompt: str
+
+
+def _prepare_generate(payload: DraftRequest) -> _GeneratePrep:
+    """Resolve the template, absorb the form, gather evidence, build the prompt.
+
+    Split out so the blocking and streaming endpoints cannot drift: both run
+    exactly this, then exactly `_finalise_generate`, and differ only in how the
+    model is called in between.
+    """
     template_match = _resolve_or_400(payload.draft_type)
     template_key = template_match.template_key
-    tmpl = TEMPLATES[template_key]
-
     payload = _absorb_inputs(payload)
     regime = statutory.resolve_regime(statutory.parse_date(payload.fir_date))
 
@@ -693,41 +709,50 @@ def generate_draft(payload: DraftRequest):
         except Exception:
             evidence = []
 
-    settings = get_settings()
-    if not settings.enable_llm:
-        raise HTTPException(status_code=503, detail={"code": "llm_disabled", "message": "Draft generation is disabled."})
-
-    try:
-        prompt = build_draft_prompt(payload, evidence, template_key, regime)
-        generated = generate_llm_completion(prompt, style="drafting")
-        if not generated or not generated.strip():
-            raise RuntimeError("Ollama returned an empty draft")
-        content = generated.strip()
-    except Exception as exc:
-        log.exception("Live drafting generation failed")
+    if not get_settings().enable_llm:
         raise HTTPException(
             status_code=503,
-            detail={
-                "code": "draft_generation_failed",
-                "message": "Ollama could not generate this draft. The existing document was not changed.",
-                "reason": str(exc),
-            },
-        ) from exc
+            detail={"code": "llm_disabled", "message": "Draft generation is disabled."},
+        )
 
-    # ── Checks. `content` is not reassigned past this point, by design. ──
+    return _GeneratePrep(
+        payload=payload,
+        template_match=template_match,
+        template_key=template_key,
+        tmpl=TEMPLATES[template_key],
+        regime=regime,
+        evidence=evidence,
+        prompt=build_draft_prompt(payload, evidence, template_key, regime),
+    )
+
+
+def _finalise_generate(prep: _GeneratePrep, content: str) -> dict[str, Any]:
+    """Check the generated draft, persist it, and build the response.
+
+    Every check here was hard-won — a wrong forum in the cause title, a
+    statutory provision that does not match the document type, a draft that
+    stops at a heading. There is one copy of them on purpose: a second endpoint
+    with its own copy is how a check quietly stops running on one path.
+
+    `content` is not reassigned anywhere below. Nothing in this pipeline edits a
+    draft in place.
+    """
+    payload, template_key = prep.payload, prep.template_key
+    content = content.strip()
+
     statutory_validation = statutory.validate(
-        content, template_key=template_key, regime=regime, forum=payload.court
+        content, template_key=template_key, regime=prep.regime, forum=payload.court
     )
     findings = [
         *_completeness_findings(content, template_key),
         *_court_findings(content, payload.court),
     ]
     format_resolution = format_spec.resolve_format(
-        document_family=tmpl["family"],
-        document_type=tmpl["document_type"],
+        document_family=prep.tmpl["family"],
+        document_type=prep.tmpl["document_type"],
         court_name=payload.court,
         state=payload.jurisdiction,
-        law_version="current" if regime != statutory.LEGACY else "legacy",
+        law_version="current" if prep.regime != statutory.LEGACY else "legacy",
     )
 
     notes = ["Draft generated through the live LLM drafting pipeline; legal review remains required."]
@@ -745,11 +770,11 @@ def generate_draft(payload: DraftRequest):
         payload.matter_uid,
         payload.session_uid,
         {
-            "evidence": evidence,
+            "evidence": prep.evidence,
             "template_key": template_key,
             "tone": payload.tone,
             "language": payload.language,
-            "legal_regime": regime,
+            "legal_regime": prep.regime,
             # Kept so a later refine can re-validate against the same forum.
             # Without it, statutory checks after an edit would fall back to
             # "forum unknown" and assert nothing.
@@ -762,23 +787,126 @@ def generate_draft(payload: DraftRequest):
     )
     return {
         "artifact": artifact,
-        "evidence": evidence,
+        "evidence": prep.evidence,
         "verification_note": " ".join(notes),
         # Retained for response-shape compatibility. Always empty now: nothing
         # in this pipeline repairs a draft in place any more.
         "completion_repairs": [],
         "template_match": {
-            "resolved": template_match.template_key,
-            "title": template_match.title,
-            "confidence": template_match.confidence,
-            "method": template_match.method,
+            "resolved": prep.template_match.template_key,
+            "title": prep.template_match.title,
+            "confidence": prep.template_match.confidence,
+            "method": prep.template_match.method,
         },
         "taxonomy": taxonomy(template_key),
-        "legal_regime": regime,
+        "legal_regime": prep.regime,
         "statutory_validation": statutory_validation.as_dict(),
         "format_match": format_resolution.as_dict(),
         "validation": {"completeness": findings},
     }
+
+
+@router.post("/generate")
+def generate_draft(payload: DraftRequest):
+    """Generate a draft in one shot. The fallback for callers that cannot stream."""
+    prep = _prepare_generate(payload)
+    try:
+        generated = generate_llm_completion(prep.prompt, style="drafting")
+        if not generated or not generated.strip():
+            raise RuntimeError("Ollama returned an empty draft")
+    except Exception as exc:
+        log.exception("Live drafting generation failed")
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "code": "draft_generation_failed",
+                "message": "Ollama could not generate this draft. The existing document was not changed.",
+                "reason": str(exc),
+            },
+        ) from exc
+
+    return _finalise_generate(prep, generated)
+
+
+# `llm/adapter._stream_text` reports a mid-stream provider failure by yielding
+# this INTO the token stream, so a caller that is already printing sees it. Passed
+# through blindly it is typed into the canvas and then saved as a paragraph of a
+# legal document, which is how a generation failure would end up filed in court.
+_INTERRUPTED_MARKER = "[generation interrupted:"
+
+
+@router.post("/generate/stream")
+def generate_draft_stream(payload: DraftRequest):
+    """The same generation, streamed token by token.
+
+    Why it exists: a draft takes two to four minutes on a local model, and
+    `POST /generate` returns nothing until it is finished — so the studio sat
+    empty and then filled instantly. Streaming lets the document type itself
+    across the whole wait.
+
+    ⚠️ **Tokens are provisional.** They accumulate in memory; the artifact is
+    created exactly once, after the full buffer has arrived and been checked. A
+    cancelled or dropped stream creates **nothing** — no orphan row to clean up.
+    """
+    prep = _prepare_generate(payload)
+
+    def sse(event: str, data: dict[str, Any]) -> str:
+        return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False, default=str)}\n\n"
+
+    def event_stream() -> Generator[str, None, None]:
+        created = False
+        try:
+            yield sse("stage", {"stage": "preparing"})
+
+            buffer = ""
+            streaming = False
+            interrupted: str | None = None
+            for token in stream_llm_completion(prep.prompt, style="drafting"):
+                if _INTERRUPTED_MARKER in token:
+                    interrupted = token.strip()
+                    break
+                if not streaming:
+                    streaming = True
+                    yield sse("stage", {"stage": "generating"})
+                buffer += token
+                yield sse("token", {"content": token})
+
+            if interrupted:
+                # Report it; never let it reach the document.
+                yield sse("error", {
+                    "code": "generation_interrupted",
+                    "message": f"The model stopped part-way through. Nothing was saved. {interrupted}",
+                })
+                return
+
+            yield sse("stage", {"stage": "validating"})
+            if not buffer.strip():
+                yield sse("error", {
+                    "code": "empty_draft",
+                    "message": "The model returned nothing. No draft was created.",
+                })
+                return
+
+            yield sse("stage", {"stage": "saving"})
+            result = _finalise_generate(prep, buffer)
+            created = True
+            yield sse("done", result)
+        except Exception as exc:  # noqa: BLE001 — the stream must report, not 500
+            log.exception("Streaming draft generation failed")
+            yield sse("error", {"code": "draft_generation_failed", "message": str(exc)})
+        finally:
+            # Reached on client disconnect too (GeneratorExit). Nothing is
+            # written here by design: if the artifact had not been created yet,
+            # it never is, and the lawyer is left with no half-saved draft.
+            if not created:
+                log.info("Draft generation stream ended without creating an artifact")
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        # Proxies that buffer would defeat the point of streaming.
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 
 @dataclass
