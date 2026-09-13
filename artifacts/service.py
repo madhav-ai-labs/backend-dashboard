@@ -81,6 +81,11 @@ def _resolve_session_id(session_uid: str | None, org_id: int) -> int | None:
 
 
 def create_artifact(title: str, content: str, artifact_type: str = "draft", matter_uid: str | None = None, session_uid: str | None = None, content_json: dict[str, Any] | None = None, metadata: dict[str, Any] | None = None) -> dict[str, Any]:
+    from Backend.drafting.content import ensure_html
+
+    # Same invariant as the update path: `content` is canonical HTML. Generation
+    # already normalises, but every other creator goes through here too.
+    content = ensure_html(content)
     ctx = get_current_context()
     matter_id = _resolve_matter_id(matter_uid, int(ctx["organization_id"]))
     session_id = _resolve_session_id(session_uid, int(ctx["organization_id"]))
@@ -206,6 +211,13 @@ def update_artifact(
     current = get_artifact(artifact_uid)
     if not current:
         return None
+    # The column holds canonical HTML. Normalised here rather than trusted from
+    # the caller, so there is no route by which markdown gets back in -- the
+    # editor already sends HTML, and this catches anything else.
+    if content is not None:
+        from Backend.drafting.content import ensure_html
+
+        content = ensure_html(content)
     meta = current.get("metadata") or {}
     versions = list(meta.get("versions") or [])
     versions.append(

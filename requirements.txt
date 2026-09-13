@@ -8,6 +8,12 @@ python-multipart>=0.0.9
 httpx>=0.27.0
 pypdf>=4.2.0
 python-docx>=1.1.2
+# Canonical-HTML content layer (drafting/content.py). Both were already present
+# transitively; declared here because the drafting pipeline now depends on them
+# directly for markdown->HTML at the generation boundary and for every
+# projection off the stored HTML.
+lxml>=5.0
+markdown-it-py>=3.0
 pytest>=8.2.0
 # Accounts and authentication.
 bcrypt>=4.1.0

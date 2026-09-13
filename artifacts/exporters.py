@@ -1,31 +1,102 @@
+"""
+Artifact exports, rendered from canonical HTML.
+
+`workspace_artifacts.content` is canonical HTML (see `drafting/content.py`).
+Markdown and DOCX are *export formats*, produced here at export time; neither is
+storage, and nothing round-trips through them.
+
+### What was wrong before
+
+Both exporters treated `content` as plain text:
+
+* `export_markdown` wrote it verbatim, so a `.md` file of any draft that had
+  been autosaved was full of `<p>` and `<h2>` tags.
+* `export_docx` did `content.split("\\n")`. Editor HTML contains no newlines at
+  all, so **the entire pleading came out as a single DOCX paragraph** — no
+  headings, no numbering, one unbroken wall of text with the tags still in it.
+
+Neither showed up in a test because both suites only checked that a file was
+produced.
+"""
+
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 from Backend.config import get_settings
+from Backend.drafting.content import html_to_markdown, iter_blocks, to_plain_text
 from Backend.utils.text import clean_title_for_filename
 
 
 def export_markdown(title: str, content: str) -> Path:
+    """Canonical HTML -> Markdown, converted at export time."""
     out_dir = get_settings().storage_path / "exports"
     out_dir.mkdir(parents=True, exist_ok=True)
     path = out_dir / f"{clean_title_for_filename(title)}.md"
-    path.write_text(content or "", encoding="utf-8")
+    path.write_text(html_to_markdown(content or ""), encoding="utf-8")
     return path
 
 
+# HTML heading level -> Word heading level. Level 1 is reserved for the document
+# title added above, so a body `<h1>` starts at 2 — otherwise a draft whose first
+# heading is an `<h1>` would render as a second title.
+_DOCX_HEADING_LEVEL = {1: 2, 2: 2, 3: 3, 4: 4, 5: 4, 6: 4}
+
+
+def _add_runs(paragraph: Any, block: dict[str, Any]) -> None:
+    """Write the block's text, preserving bold and italic spans."""
+    runs = block.get("runs") or []
+    if not runs:
+        paragraph.add_run(block.get("text") or "")
+        return
+    for run in runs:
+        added = paragraph.add_run(run["text"])
+        added.bold = bool(run.get("bold"))
+        added.italic = bool(run.get("italic"))
+
+
 def export_docx(title: str, content: str) -> Path:
+    """Canonical HTML -> DOCX, keeping the document's structure.
+
+    Walks the block stream from `content.iter_blocks` so headings stay headings,
+    lists stay lists and emphasis survives — the thing a lawyer opening the file
+    in Word actually needs.
+    """
     out_dir = get_settings().storage_path / "exports"
     out_dir.mkdir(parents=True, exist_ok=True)
     path = out_dir / f"{clean_title_for_filename(title)}.docx"
     try:
         from docx import Document
+
         doc = Document()
         doc.add_heading(title, 0)
-        for para in (content or "").split("\n"):
-            doc.add_paragraph(para)
+        for block in iter_blocks(content or ""):
+            kind = block["kind"]
+            if kind == "heading":
+                doc.add_heading(block["text"], level=_DOCX_HEADING_LEVEL.get(block["level"], 4))
+            elif kind == "bullet-item":
+                _add_runs(doc.add_paragraph(style="List Bullet"), block)
+            elif kind == "ordered-item":
+                _add_runs(doc.add_paragraph(style="List Number"), block)
+            elif kind == "quote":
+                _add_runs(doc.add_paragraph(style="Intense Quote"), block)
+            elif kind == "rule":
+                doc.add_paragraph()
+            else:
+                _add_runs(doc.add_paragraph(), block)
         doc.save(path)
         return path
     except Exception:
-        # Fallback creates markdown if python-docx is not installed.
+        # python-docx missing, or a style this template does not define. A
+        # readable Markdown file beats a failed export.
         return export_markdown(title, content)
+
+
+def export_plain_text(title: str, content: str) -> Path:
+    """The projection, for anything that wants the words and nothing else."""
+    out_dir = get_settings().storage_path / "exports"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    path = out_dir / f"{clean_title_for_filename(title)}.txt"
+    path.write_text(to_plain_text(content or ""), encoding="utf-8")
+    return path
