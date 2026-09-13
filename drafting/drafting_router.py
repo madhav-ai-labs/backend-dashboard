@@ -17,7 +17,7 @@ from Backend.artifacts.service import (
 )
 from Backend.config import get_settings
 from Backend.llm.adapter import generate_llm_completion, stream_llm_completion
-from Backend.drafting import format_spec, refine, statutory
+from Backend.drafting import content as content_layer, format_spec, refine, review, statutory
 from Backend.drafting.analyzer import analyze_draft
 from Backend.drafting.template_matcher import get_suggestions, is_acceptable, resolve_template
 from Backend.drafting.templates_registry import (
@@ -738,7 +738,10 @@ def _finalise_generate(prep: _GeneratePrep, content: str) -> dict[str, Any]:
     draft in place.
     """
     payload, template_key = prep.payload, prep.template_key
-    content = content.strip()
+    # Canonical HTML at the boundary, so the artifact never receives raw
+    # markdown. The model emits `**bold**` and `---`; converted here they become
+    # real markup, converted nowhere they arrive in the editor as punctuation.
+    content = content_layer.ensure_html(content)
 
     statutory_validation = statutory.validate(
         content, template_key=template_key, regime=prep.regime, forum=payload.court
@@ -960,7 +963,7 @@ def _commit_refine(prep: _RefinePrep, instruction: str, new_content: str,
     """
     uid = prep.artifact["artifact_uid"]
     previous = prep.previous
-    new_content = (new_content or "").strip()
+    new_content = content_layer.ensure_html(new_content)
 
     # Whitespace-only differences are not an edit. Returning `changed` for a
     # reflow would train the lawyer to ignore the summary.
@@ -1200,7 +1203,23 @@ def analyze(payload: AnalyzeRequest):
             )
             insights = [*validation.as_insights(), *insights]
 
-    return {"insights": insights}
+    # A previously completed AI review, if one is on record. Served from here so
+    # reopening a draft does not throw away a review that already ran -- and
+    # marked stale when the document has moved on, because its findings quote
+    # sentences the lawyer may already have changed.
+    stored = review.stale_marker(
+        (artifact.get("content_json") or {}).get("ai_review") if payload.artifact_uid else None,
+        content_layer.content_version(draft or ""),
+    )
+    return {
+        "insights": insights,
+        "brief": (stored or {}).get("brief") or "",
+        "ai_review": {
+            "status": (stored or {}).get("status", "not_run"),
+            "stale": bool((stored or {}).get("stale")),
+        },
+        "ai_insights": (stored or {}).get("findings", []),
+    }
 
 
 @router.post("/statutory/{artifact_uid}/decision")
@@ -1230,6 +1249,98 @@ def record_statutory_decision(artifact_uid: str, payload: StatutoryDecisionReque
         "artifact_uid": artifact_uid,
         "statutory_validation": (updated or {}).get("content_json", {}).get("statutory_validation", updated_audit),
     }
+
+
+class ReviewRequest(BaseModel):
+    artifact_uid: str
+
+
+@router.post("/review/stream")
+def review_draft_stream(payload: ReviewRequest):
+    """Stream an LLM review of a saved draft.
+
+    Deliberately its own endpoint, opened by the client AFTER the draft is
+    saved -- never chained onto generation. A review is a second model run of a
+    minute or two, and making the lawyer wait for it before seeing their
+    document would undo the streaming work entirely. Deterministic findings are
+    already on screen from `/analyze` by the time this starts.
+
+    Findings are emitted as they parse, persisted when the review completes, and
+    keyed to the text they reviewed.
+    """
+    artifact = get_artifact(payload.artifact_uid)
+    if not artifact:
+        raise HTTPException(status_code=404, detail=f"Artifact '{payload.artifact_uid}' not found.")
+
+    draft = artifact.get("content") or ""
+    # Checked on the TEXT, not the markup: `<p></p>` is a non-empty string and a
+    # completely empty document, and reviewing one would spend a model run to
+    # say nothing about nothing.
+    if not content_layer.to_plain_text(draft).strip():
+        raise HTTPException(status_code=400, detail="Artifact has no content to review.")
+
+    content_json = artifact.get("content_json") or {}
+    template_key = content_json.get("template_key") or artifact.get("artifact_type")
+    version = content_layer.content_version(draft)
+    match = resolve_template(template_key) if template_key else None
+    resolved_key = match.template_key if (match and is_acceptable(match)) else None
+
+    def sse(event: str, data: dict[str, Any]) -> str:
+        return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False, default=str)}\n\n"
+
+    def event_stream() -> Generator[str, None, None]:
+        saved = False
+        try:
+            yield sse("stage", {"stage": "reading", "version": version})
+            if not get_settings().enable_llm:
+                yield sse("error", {
+                    "code": "llm_disabled",
+                    "message": "AI review is unavailable — no model is configured. "
+                               "The deterministic checks above are unaffected.",
+                })
+                return
+
+            rule_findings = analyze_draft(draft, resolved_key)
+            prompt = review.build_review_prompt(
+                content_layer.to_plain_text(draft),
+                TEMPLATES.get(resolved_key or "", {}),
+                review.rule_fingerprints(rule_findings),
+            )
+
+            yield sse("stage", {"stage": "reviewing"})
+            result = review.ReviewResult()
+            index = 0
+            for kind, payload_item in review.review_stream(
+                draft, resolved_key, rule_findings,
+                stream_llm_completion(prompt, style="brief"),
+            ):
+                if kind == review.BRIEF:
+                    result.brief = payload_item
+                    yield sse("brief", {"text": payload_item})
+                else:
+                    result.findings.append(payload_item)
+                    yield sse("finding", payload_item.as_insight(index))
+                    index += 1
+
+            # Persisted only once the review has actually finished, and stamped
+            # with the version it read -- a cancelled review records nothing.
+            stored = result.as_dict(version)
+            update_artifact_content_json(payload.artifact_uid, {"ai_review": stored})
+            saved = True
+            yield sse("done", {"status": "complete", "version": version,
+                               "brief": result.brief, "count": len(result.findings)})
+        except Exception as exc:  # noqa: BLE001 — the stream reports, never 500s
+            log.exception("Draft review failed")
+            yield sse("error", {"code": "review_failed", "message": str(exc)})
+        finally:
+            if not saved:
+                log.info("Review stream for %s ended without persisting", payload.artifact_uid)
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 
 @router.get("/templates")

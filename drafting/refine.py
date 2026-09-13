@@ -40,7 +40,7 @@ from dataclasses import dataclass, field
 from difflib import SequenceMatcher
 from typing import Any, Iterable, Optional
 
-from Backend.drafting import statutory
+from Backend.drafting import content as content_layer, statutory
 from Backend.drafting.analyzer import _CITATION_RE
 from Backend.drafting.templates_registry import TEMPLATES
 
@@ -79,13 +79,17 @@ class Block:
 def split_blocks(text: str) -> list[Block]:
     """Split a draft into blocks, tracking the section heading each falls under.
 
-    Blank-line separated, which is how the drafting prompt asks for output and
-    how markdown reads. A heading is its own block AND becomes the section for
-    everything after it, so a changed heading is attributed to itself.
+    Blank-line separated — so the input is projected to plain text first.
+    `content` is canonical HTML, which contains no blank lines at all: without
+    the projection every draft read as ONE block, and a change summary could
+    only ever say "revised 1 paragraph" however much had actually moved.
+
+    A heading is its own block AND becomes the section for everything after it,
+    so a changed heading is attributed to itself.
     """
     blocks: list[Block] = []
     section: Optional[str] = None
-    for raw in re.split(r"\n\s*\n", text or ""):
+    for raw in re.split(r"\n\s*\n", content_layer.to_plain_text(text or "")):
         chunk = raw.strip()
         if not chunk:
             continue
