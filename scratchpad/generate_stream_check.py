@@ -37,6 +37,7 @@ from fastapi.testclient import TestClient  # noqa: E402
 
 from Backend.artifacts import service as artifacts  # noqa: E402
 from Backend.db import execute, fetch_all, init_pool  # noqa: E402
+from Backend.drafting import content as _C  # noqa: E402
 from Backend.drafting import drafting_router  # noqa: E402
 from Backend.main import app  # noqa: E402
 
@@ -55,7 +56,7 @@ def check(name: str, ok: bool, detail: str = "") -> None:
 
 TITLE = "Generate stream check"
 
-DRAFT = """## COURT & CASE HEADER
+DRAFT_MD = """## COURT & CASE HEADER
 
 IN THE COURT OF SESSIONS AT PUNE
 
@@ -74,6 +75,13 @@ registered at Shivajinagar Police Station on 15/01/2026.
 
 3. It is prayed that the applicant be released on bail under Section 483 BNSS 2023.
 """
+
+# ⚠️ The fixture is CANONICAL HTML, because that is what the column holds.
+# `create_artifact` and `update_artifact` normalise everything they are given,
+# so a markdown fixture would never equal what came back and every
+# "the draft is untouched" assertion would fail against a working product.
+DRAFT = _C.markdown_to_html(DRAFT_MD)
+
 
 REQUEST = {
     "draft_type": "bail_regular",
@@ -227,7 +235,14 @@ try:
     done = only(events, "done")
     check("a done event closes the stream", done is not None)
     check("with a real artifact_uid", bool(done["artifact"]["artifact_uid"]))
-    check("and the raw markdown, not html", done["artifact"]["content"].startswith("## COURT"))
+    # The model emits markdown; the artifact must not. Converting at the
+    # generation boundary is what stops `**bold**` arriving in a WYSIWYG editor
+    # as punctuation, so this asserts the conversion rather than the raw output.
+    check("the artifact holds canonical HTML, not the model's markdown",
+          done["artifact"]["content"].lstrip().startswith("<"),
+          done["artifact"]["content"][:40])
+    check("and no markdown syntax survived into it",
+          "**" not in done["artifact"]["content"] and "## " not in done["artifact"]["content"])
     for key in ("verification_note", "statutory_validation", "format_match",
                 "validation", "template_match", "taxonomy", "legal_regime"):
         check(f"done carries {key}", key in done and done[key] is not None)

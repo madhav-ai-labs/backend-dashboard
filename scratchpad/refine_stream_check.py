@@ -31,6 +31,7 @@ from fastapi.testclient import TestClient  # noqa: E402
 
 from Backend.artifacts import service as artifacts  # noqa: E402
 from Backend.db import execute, init_pool  # noqa: E402
+from Backend.drafting import content as _C  # noqa: E402
 from Backend.drafting import drafting_router, refine as rf, statutory  # noqa: E402
 from Backend.main import app  # noqa: E402
 
@@ -47,7 +48,7 @@ def check(name: str, ok: bool, detail: str = "") -> None:
         FAIL += 1
 
 
-DRAFT = """## COURT & CASE HEADER
+DRAFT_MD = """## COURT & CASE HEADER
 
 IN THE COURT OF SESSIONS AT PUNE
 
@@ -59,6 +60,13 @@ IN THE COURT OF SESSIONS AT PUNE
 
 2. It is prayed that the applicant be released on bail under Section 483 BNSS 2023.
 """
+
+# ⚠️ The fixture is CANONICAL HTML, because that is what the column holds.
+# `create_artifact` and `update_artifact` normalise everything they are given,
+# so a markdown fixture would never equal what came back and every
+# "the draft is untouched" assertion would fail against a working product.
+DRAFT = _C.markdown_to_html(DRAFT_MD)
+
 
 REFINED = DRAFT.replace("aged 34 years", "aged 34 years and is a resident of this district")
 

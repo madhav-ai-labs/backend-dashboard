@@ -425,12 +425,25 @@ class StatutoryValidation:
         frontend type has to change for them to be seen.
         """
         cards: list[dict[str, Any]] = []
+        # A statute cited three times produced three identical cards. The audit
+        # record keeps every occurrence -- that is what makes it an audit -- but
+        # the panel says a thing once.
+        seen: set[tuple[str, str]] = set()
         for index, finding in enumerate(self.findings):
             if not finding.needs_review:
                 continue
+            mark = (re.sub(r"\s+", " ", finding.original.strip().lower()), finding.status)
+            if mark in seen:
+                continue
+            seen.add(mark)
             card: dict[str, Any] = {
                 "id": f"statutory-{index}-{re.sub(r'[^a-z0-9]+', '-', finding.original.lower())[:40]}",
                 "kind": "clause",
+                # Statutory validation is deterministic: it outranks the model,
+                # and the panel groups it with the other rule findings.
+                "source": "rule",
+                "severity": "warning" if finding.status in (MISMATCH, POSSIBLE_MISMATCH) else "info",
+                "confidence": finding.confidence,
                 "title": f"Statutory reference: {_STATUS_LABEL.get(finding.status, finding.status)}",
                 "body": (
                     f"{finding.reason} "

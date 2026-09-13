@@ -33,6 +33,7 @@ for candidate in (_PROJECT_ROOT, _BACKEND_DIR):
     if str(candidate) not in sys.path:
         sys.path.insert(0, str(candidate))
 
+from Backend.drafting import content as _C  # noqa: E402
 from Backend.drafting import format_spec, statutory as st  # noqa: E402
 
 PASS = 0
@@ -56,7 +57,7 @@ def only(text: str, **kw) -> st.StatutoryFinding:
 
 # A realistic fragment. The surrounding legal content must survive every check
 # untouched -- that is what "does not alter unrelated legal content" means.
-DRAFT = """## GROUNDS FOR BAIL
+DRAFT_MD = """## GROUNDS FOR BAIL
 
 3. It is respectfully submitted that the applicant has been falsely implicated
    in the present matter. The application is preferred under Section 482 BNSS
@@ -65,6 +66,13 @@ DRAFT = """## GROUNDS FOR BAIL
 4. The applicant has clean antecedents and deep roots in the community, and
    there is no likelihood of his absconding or tampering with the evidence.
 """
+
+# ⚠️ The fixture is CANONICAL HTML, because that is what the column holds.
+# `create_artifact` and `update_artifact` normalise everything they are given,
+# so a markdown fixture would never equal what came back and every
+# "the draft is untouched" assertion would fail against a working product.
+DRAFT = _C.markdown_to_html(DRAFT_MD)
+
 
 print("\n[1] A correct reference passes")
 f = only("The application lies under Section 482 BNSS 2023.",
@@ -193,6 +201,24 @@ try:
     check("an invented decision value is refused", False)
 except ValueError:
     check("an invented decision value is refused", True)
+
+check("the card is tagged as a rule finding, outranking the model",
+      card.get("source") == "rule", str(card.get("source")))
+check("and carries the severity the panel groups by",
+      card.get("severity") in {"info", "warning"}, str(card.get("severity")))
+
+# The screenshots showed the same statutory card twice over. One reference
+# cited three times is one problem, not three.
+REPEATED = _C.markdown_to_html(
+    "Bail is sought under Section 482 BNSS 2023. As held above, Section 482 BNSS "
+    "2023 governs. The prayer under Section 482 BNSS 2023 follows."
+)
+repeated = st.validate(REPEATED, template_key="bail_regular", regime=st.CURRENT,
+                       forum="Sessions Court")
+check("every occurrence is still recorded in the audit trail",
+      len(repeated.findings) == 3, f"{len(repeated.findings)} findings")
+check("but the panel is shown one card, not three",
+      len(repeated.as_insights()) == 1, f"{len(repeated.as_insights())} cards")
 
 print("\n[8] The layers stay apart")
 check("the format resolver is never handed draft text",
