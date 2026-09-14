@@ -7,6 +7,7 @@ from typing import Any, Iterator
 import httpx
 
 from Backend.config import get_settings
+from Backend.llm.scheduler import P0, get_gate
 
 log = logging.getLogger("madhav.llm")
 
@@ -110,6 +111,21 @@ STYLE_PRESETS: dict[str, StylePreset] = {
         "proposition with the label of the evidence supporting it, such as [E1]. If the "
         "evidence is insufficient, say so explicitly rather than filling the gap.",
         "llm_num_predict_case_analysis",
+    ),
+    "metadata_verification": StylePreset(
+        # Research Mode Phase 2 self-healing (healing/detector.py). Asked only
+        # about fields the deterministic checks could not settle, and every value
+        # it returns is re-checked against the judgment text before it can
+        # become even a proposal -- so the prompt's job is to make the model
+        # quote, not to make it trustworthy.
+        "You verify the metadata recorded for ONE Indian court judgment against the "
+        "judgment's own opening and closing text. Use ONLY the supplied evidence. "
+        "Never guess, never use outside knowledge, and never repair a value the "
+        "evidence does not state. For every field you are asked about, copy the exact "
+        "words from the evidence that support your verdict. If the evidence does not "
+        "settle a field, say cannot_determine. Respond with a single JSON object and "
+        "nothing else.",
+        "llm_num_predict_default",
     ),
     "simplify": StylePreset(
         "You are Madhav, explaining Indian law to someone with no legal background. Use plain, "
@@ -399,29 +415,43 @@ def _stream_fallback(settings: Any, system_prompt: str, user_prompt: str, *, pre
 # Provider dispatch (primary + optional fallback)
 # ---------------------------------------------------------------------------
 
-def _generate_text(system_prompt: str, user_prompt: str, *, style: str, max_tokens: int | None) -> str:
+def _generate_text(system_prompt: str, user_prompt: str, *, style: str, max_tokens: int | None, priority: int = P0) -> str:
     settings = get_settings()
     preset = _preset(style)
     provider = (settings.llm_provider or "ollama").strip().lower()
     if provider != "ollama":
         raise RuntimeError(f"Unsupported primary LLM provider: {settings.llm_provider}")
 
-    try:
-        return _call_ollama_blocking(settings, system_prompt, user_prompt, preset=preset, max_tokens=max_tokens)
-    except Exception as exc:
-        if _fallback_configured(settings):
-            log.warning("Primary LLM provider failed (%s); trying configured fallback provider.", exc)
-            return _call_fallback_blocking(settings, system_prompt, user_prompt, preset=preset, max_tokens=max_tokens)
-        raise
+    # One slot for the whole call, fallback included: the scheduler exists so
+    # that nothing reaches the model without going through it.
+    with get_gate().acquire(priority, label=style):
+        try:
+            return _call_ollama_blocking(settings, system_prompt, user_prompt, preset=preset, max_tokens=max_tokens)
+        except Exception as exc:
+            if _fallback_configured(settings):
+                log.warning("Primary LLM provider failed (%s); trying configured fallback provider.", exc)
+                return _call_fallback_blocking(settings, system_prompt, user_prompt, preset=preset, max_tokens=max_tokens)
+            raise
 
 
-def _stream_text(system_prompt: str, user_prompt: str, *, style: str, max_tokens: int | None) -> Iterator[str]:
+def _stream_text(system_prompt: str, user_prompt: str, *, style: str, max_tokens: int | None, priority: int = P0) -> Iterator[str]:
     settings = get_settings()
     preset = _preset(style)
     provider = (settings.llm_provider or "ollama").strip().lower()
     if provider != "ollama":
         raise RuntimeError(f"Unsupported primary LLM provider: {settings.llm_provider}")
 
+    # ⚠️ The slot is held for as long as the stream is open, and released in the
+    # context manager's `finally` — which runs when the generator finishes, when
+    # the consumer closes it (an SSE client disconnecting), or when it is
+    # garbage-collected. An abandoned stream therefore cannot pin the model.
+    # Nothing is acquired until the first token is requested, because a
+    # generator body does not start until then.
+    with get_gate().acquire(priority, label=style):
+        yield from _stream_text_unlocked(settings, system_prompt, user_prompt, preset=preset, max_tokens=max_tokens)
+
+
+def _stream_text_unlocked(settings: Any, system_prompt: str, user_prompt: str, *, preset: StylePreset, max_tokens: int | None) -> Iterator[str]:
     yielded_any = False
     try:
         for token in _stream_ollama(settings, system_prompt, user_prompt, preset=preset, max_tokens=max_tokens):
@@ -446,32 +476,71 @@ def _stream_text(system_prompt: str, user_prompt: str, *, style: str, max_tokens
 # Public API
 # ---------------------------------------------------------------------------
 
-def generate_llm_answer(query: str, evidence: list[dict[str, Any]], *, style: str = "research") -> str:
+def generate_llm_answer(query: str, evidence: list[dict[str, Any]], *, style: str = "research", priority: int = P0) -> str:
     """Evidence-grounded answer generation. Backward-compatible entry point."""
     preset = _preset(style)
     user_prompt = _build_evidence_prompt(query, evidence)
-    return _generate_text(preset.system_prompt, user_prompt, style=style, max_tokens=None)
+    return _generate_text(preset.system_prompt, user_prompt, style=style, max_tokens=None, priority=priority)
 
 
-def stream_llm_answer(query: str, evidence: list[dict[str, Any]], *, style: str = "research") -> Iterator[str]:
+def stream_llm_answer(query: str, evidence: list[dict[str, Any]], *, style: str = "research", priority: int = P0) -> Iterator[str]:
     """Evidence-grounded answer generation, streamed token-by-token."""
     preset = _preset(style)
     user_prompt = _build_evidence_prompt(query, evidence)
-    yield from _stream_text(preset.system_prompt, user_prompt, style=style, max_tokens=None)
+    yield from _stream_text(preset.system_prompt, user_prompt, style=style, max_tokens=None, priority=priority)
 
 
-def generate_llm_completion(prompt: str, *, style: str = "drafting", max_tokens: int | None = None) -> str:
+def generate_llm_completion(prompt: str, *, style: str = "drafting", max_tokens: int | None = None, priority: int = P0) -> str:
     """Raw completion for callers that build their own complete prompt (e.g. drafting).
 
     Unlike generate_llm_answer(), this does NOT re-wrap the prompt in evidence
     formatting or a "Query: ..." template — it sends exactly what you give it,
     under the given style's system prompt.
+
+    `priority` defaults to P0: every existing caller is a person waiting on the
+    answer. Pass a lower one only for work nobody is waiting on.
     """
     preset = _preset(style)
-    return _generate_text(preset.system_prompt, prompt, style=style, max_tokens=max_tokens)
+    return _generate_text(preset.system_prompt, prompt, style=style, max_tokens=max_tokens, priority=priority)
 
 
-def stream_llm_completion(prompt: str, *, style: str = "drafting", max_tokens: int | None = None) -> Iterator[str]:
+def stream_llm_completion(prompt: str, *, style: str = "drafting", max_tokens: int | None = None, priority: int = P0) -> Iterator[str]:
     """Raw completion, streamed token-by-token. See generate_llm_completion()."""
     preset = _preset(style)
-    yield from _stream_text(preset.system_prompt, prompt, style=style, max_tokens=max_tokens)
+    yield from _stream_text(preset.system_prompt, prompt, style=style, max_tokens=max_tokens, priority=priority)
+
+
+class ModelYielded(RuntimeError):
+    """Background generation stopped to let a more important request run.
+
+    Not a failure. The caller should put its job back in the queue without
+    counting an attempt: the work was interrupted by the scheduler doing its
+    job, and will be retried whole when the model is free again.
+    """
+
+
+def generate_background_completion(prompt: str, *, style: str, priority: int, max_tokens: int | None = None) -> str:
+    """A complete answer for work nobody is waiting on — one that gets out of the way.
+
+    Ollama cannot be pre-empted mid-generation, so this streams and checks the
+    scheduler between tokens. The moment a better-priority request is waiting,
+    it closes the stream — releasing the slot — and raises `ModelYielded`. So a
+    lawyer's request waits behind a healing check only until its next token (or,
+    at the very start, until the model has read the prompt), never for a whole
+    generation.
+
+    Partial output is discarded, never returned: half a verification verdict is
+    worse than none.
+    """
+    gate = get_gate()
+    stream = stream_llm_completion(prompt, style=style, max_tokens=max_tokens, priority=priority)
+    parts: list[str] = []
+    try:
+        for token in stream:
+            if gate.should_yield(priority):
+                raise ModelYielded(f"yielded to a higher-priority request after {len(parts)} tokens")
+            parts.append(token)
+    finally:
+        # Closing runs the stream's `finally`, which is what releases the slot.
+        stream.close()
+    return "".join(parts)

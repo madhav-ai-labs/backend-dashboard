@@ -17,6 +17,7 @@ from Backend.artifacts.service import (
 )
 from Backend.config import get_settings
 from Backend.llm.adapter import generate_llm_completion, stream_llm_completion
+from Backend.llm.scheduler import P1
 from Backend.drafting import content as content_layer, format_spec, refine, review, statutory
 from Backend.drafting.analyzer import analyze_draft
 from Backend.drafting.template_matcher import get_suggestions, is_acceptable, resolve_template
@@ -1312,7 +1313,10 @@ def review_draft_stream(payload: ReviewRequest):
             index = 0
             for kind, payload_item in review.review_stream(
                 draft, resolved_key, rule_findings,
-                stream_llm_completion(prompt, style="brief"),
+                # P1: the lawyer started this, but is not waiting on it — their
+                # document is already on screen and editable. So their next
+                # generate or refine (P0) goes first if both want the model.
+                stream_llm_completion(prompt, style="brief", priority=P1),
             ):
                 if kind == review.BRIEF:
                     result.brief = payload_item
