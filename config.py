@@ -100,6 +100,31 @@ class Settings(BaseSettings):
 
     job_runner_mode: str = Field(default="local", alias="JOB_RUNNER_MODE")  # local | external
 
+    # --- Model scheduler (llm/scheduler.py) ---
+    # How many generations may run at once. Local Ollama effectively serves one,
+    # so anything above 1 only makes sense once the model runs somewhere that can.
+    model_concurrency: int = Field(default=1, alias="MODEL_CONCURRENCY")
+    # Background model work will not start until no user generation has run for
+    # this long, so it cannot slip between a lawyer's generate and their refine.
+    model_idle_cooldown_seconds: float = Field(default=5.0, alias="MODEL_IDLE_COOLDOWN_SECONDS")
+
+    # --- Research Mode Phase 2: self-healing (healing/) ---
+    # The worker thread that drains `model_jobs`. Off stops ALL background model
+    # use; on-demand jobs still queue and wait for it.
+    healing_worker_enabled: bool = Field(default=True, alias="HEALING_WORKER_ENABLED")
+    # ⚠️ Off until thresholds are calibrated against reviewed corrections. Even
+    # when on, policy.py only ever auto-applies formatting-class changes to
+    # fields that are not identity, party, court, date or citation fields.
+    healing_auto_apply: bool = Field(default=False, alias="HEALING_AUTO_APPLY")
+    healing_auto_apply_formatting_threshold: float = Field(
+        default=0.98, alias="HEALING_AUTO_APPLY_FORMATTING_THRESHOLD"
+    )
+    healing_max_attempts: int = Field(default=3, alias="HEALING_MAX_ATTEMPTS")
+    # A running job's lease. A worker that dies stops renewing it and the job
+    # becomes claimable again after this long.
+    healing_lease_seconds: int = Field(default=600, alias="HEALING_LEASE_SECONDS")
+    healing_poll_seconds: float = Field(default=3.0, alias="HEALING_POLL_SECONDS")
+
     @property
     def cors_origins(self) -> List[str]:
         if self.cors_origins_raw.strip() == "*":

@@ -36,6 +36,7 @@ from Backend.documents.router import router as documents_router
 from Backend.drafting.drafting_router import router as drafting_router
 from Backend.events.router import router as events_router
 from Backend.jobs.router import router as jobs_router
+from Backend.healing.router import router as healing_router
 from Backend.organizations.router import router as organizations_router
 from Backend.models import ChatRequest
 from Backend.precedent.router import router as precedent_router
@@ -62,8 +63,22 @@ async def lifespan(app: FastAPI):
     except Exception as exc:
         # Keep app bootable for frontend development; /admin/health/full will show DB error.
         log.error("Database pool initialization failed: %s", exc)
-    yield
-    close_pool()
+
+    # Research Mode Phase 2: the healing worker drains `model_jobs` on model
+    # capacity nobody is using. It shares this process's model scheduler, which
+    # is why it runs here rather than as a separate process.
+    from Backend.healing.worker import start_worker, stop_worker
+
+    try:
+        start_worker()
+    except Exception as exc:  # healing is background work; it must never stop the API booting
+        log.error("Healing worker failed to start: %s", exc)
+    try:
+        yield
+    finally:
+        # Stop taking jobs and hand back a running one before the pool closes.
+        stop_worker()
+        close_pool()
 
 
 app = FastAPI(
@@ -104,6 +119,7 @@ app.include_router(documents_router)
 app.include_router(drafting_router)
 app.include_router(admin_router)
 app.include_router(jobs_router)
+app.include_router(healing_router)
 app.include_router(traditional_router)
 
 # Accounts. `auth` must stay reachable without a session -- it is how you get
