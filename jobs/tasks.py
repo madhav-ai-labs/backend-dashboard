@@ -22,19 +22,22 @@ def run_noop_job(job_uid: str, payload: dict[str, Any] | None = None) -> None:
 
 
 def run_enrich_case_job(job_uid: str, payload: dict[str, Any] | None = None) -> None:
-    """Local/free placeholder for case enrichment jobs.
+    """Report which Research analyses a case has archived.
 
-    Real LLM work is intentionally disabled unless ENABLE_LLM is wired later.
-    This typed job exists so the frontend/job API behaves like production now.
+    Generation is not triggered from here: an analysis is generated when a reader
+    opens its tab (or refreshes it), through the model scheduler, so it can never
+    compete with the request someone is waiting on. This job used to import
+    `get_case_enrichments`, which never existed, so every run failed.
     """
     update_job(job_uid, status="running")
     try:
-        from Backend.services.case_enrichment_service import get_case_enrichments
+        from Backend.services.case_enrichment_service import enrichments_status
 
         case_uid = (payload or {}).get("case_uid")
         if not case_uid:
             raise ValueError("case_uid is required for enrich_case jobs")
-        _complete(job_uid, {"case_uid": case_uid, "enrichments": get_case_enrichments(case_uid), "llm_generation": "disabled_or_cached_only"})
+        _complete(job_uid, {"case_uid": case_uid, "enrichments": enrichments_status(case_uid),
+                            "llm_generation": "on_demand_via_research_archive"})
     except Exception as exc:
         _fail(job_uid, exc)
 

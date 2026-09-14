@@ -17,8 +17,14 @@ Usage:  python Backend/scripts/research_check.py
 """
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
+
+# The endpoint section drives the app through `with TestClient(app)`, which runs
+# the lifespan — and the lifespan starts the healing worker. A background worker
+# claiming jobs mid-suite would make the run depend on whatever is queued.
+os.environ["HEALING_WORKER_ENABLED"] = "false"
 
 _BACKEND_DIR = Path(__file__).resolve().parents[1]
 _PROJECT_ROOT = _BACKEND_DIR.parent
@@ -193,6 +199,14 @@ def main() -> int:
 
     from Backend.main import app
 
+    # Phase 2: POST /research now archives what it generates and queues a
+    # metadata check. Record where the tables stood, so only rows THIS run
+    # created are removed afterwards — never an archive a real reader built.
+    marks = {
+        table: (fetch_one(f"SELECT COALESCE(MAX(id), 0) AS m FROM {table}") or {}).get("m", 0)
+        for table in ("research_analyses", "model_jobs", "case_source_versions")
+    }
+
     with TestClient(app) as client:
         # TestClient drives the real ASGI stack, so the auth middleware runs.
         # Without a session every assertion below 401s once auth is enabled.
@@ -232,6 +246,22 @@ def main() -> int:
             f"status={body['status']}",
         )
 
+        # Phase 2 -- the same preset of the same judgment, asked again.
+        again = client.post("/research", json={"query": "Legal Test", "case_uid": uid, "preset": "legal-test"}).json()
+        if body["status"] == "ok":
+            check(
+                "a second request for the same preset is served from the Research Archive",
+                (again.get("archive") or {}).get("hit") is True and again["answer"] == body["answer"],
+                str((again.get("archive") or {}).get("hit")),
+            )
+        else:
+            stored = fetch_one(
+                "SELECT count(*) AS n FROM research_analyses WHERE case_uid = %s AND preset = 'legal-test' "
+                "AND status = 'current' AND id > %s",
+                [uid, marks["research_analyses"]],
+            )["n"]
+            check("an insufficient answer is not archived", stored == 0, f"{stored} archived")
+
         r = client.post("/research", json={"query": "x", "case_uid": uid, "preset": "not-a-preset"})
         check("an unknown preset is a 422", r.status_code == 422, f"HTTP {r.status_code}")
 
@@ -250,6 +280,20 @@ def main() -> int:
             r.status_code == 200 and {"query", "answer", "evidence", "verification"} <= set(body),
             f"HTTP {r.status_code}",
         )
+
+    from Backend.db import execute
+
+    execute("UPDATE research_analyses SET superseded_by = NULL WHERE id > %s", [marks["research_analyses"]])
+    execute("DELETE FROM research_analyses WHERE id > %s", [marks["research_analyses"]])
+    execute("DELETE FROM model_jobs WHERE id > %s", [marks["model_jobs"]])
+    execute(
+        """
+        DELETE FROM case_source_versions v WHERE v.id > %s
+          AND NOT EXISTS (SELECT 1 FROM research_analyses r WHERE r.source_version_id = v.id)
+          AND NOT EXISTS (SELECT 1 FROM model_jobs j WHERE j.source_version_id = v.id)
+        """,
+        [marks["case_source_versions"]],
+    )
 
     print(f"\n{'ALL PASS' if FAIL == 0 else f'{FAIL} FAILED'} ({PASS} passed)")
     return 0 if FAIL == 0 else 1
