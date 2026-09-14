@@ -1,61 +1,53 @@
+"""Which Research analyses a case has — read from the Research Archive.
+
+This module used to read and write `llm_case_enrichments`, and three things
+about it were wrong at once:
+
+* its writer targeted `ON CONFLICT (case_uid, enrichment_type, model_name,
+  prompt_version)`, which matches no constraint on that table — the real key is
+  `(case_id, enrichment_type, prompt_version)` — so it could only ever raise;
+* the rows it did describe were `local-placeholder` text stored as `active` at
+  confidence 0.40, i.e. a generated-looking analysis that no model produced;
+* its tab keys (`key_facts`, `weaknesses`, `citation_analysis`…) matched none of
+  the nine preset ids the Research screen actually uses.
+
+The Research Archive (`research_analyses`, via `research/archive.py`) is now the
+one place analyses live, keyed by the real preset ids. This keeps the function
+the case viewer's payload already calls, answering from there.
+"""
 from __future__ import annotations
 
 from typing import Any
-from uuid import uuid4
 
 from Backend.config import get_settings
-from Backend.db import execute, fetch_all, rows_to_jsonable, table_exists
-
-ENRICHMENT_TABS = [
-    "summary", "key_facts", "judgment_analysis", "quick_brief", "legal_test",
-    "arguments", "weaknesses", "strategy", "fact_vs_law", "citation_analysis"
-]
-
-
-def get_enrichments(case_uid: str) -> list[dict[str, Any]]:
-    if not table_exists("llm_case_enrichments"):
-        return []
-    rows = fetch_all(
-        """
-        SELECT enrichment_uid, case_id, case_uid, enrichment_type, model_name, prompt_version,
-               content, content_json, evidence_paragraph_ids, evidence_chunk_ids, evidence_citation_ids,
-               evidence_summary, confidence, status, created_at, updated_at
-        FROM llm_case_enrichments
-        WHERE case_uid = %s AND status = 'active'
-        ORDER BY enrichment_type, updated_at DESC
-        """,
-        [case_uid],
-    )
-    return rows_to_jsonable(rows)
-
-
-def get_enrichment_map(case_uid: str) -> dict[str, Any]:
-    out = {tab: None for tab in ENRICHMENT_TABS}
-    for item in get_enrichments(case_uid):
-        out[item["enrichment_type"]] = item
-    return out
-
-
-def ensure_placeholder_enrichment(case_id: int, case_uid: str, enrichment_type: str, content: str) -> None:
-    if not table_exists("llm_case_enrichments"):
-        return
-    execute(
-        """
-        INSERT INTO llm_case_enrichments(enrichment_uid, case_id, case_uid, enrichment_type, model_name, prompt_version, content, confidence, status, generated_by)
-        VALUES (%s, %s, %s, %s, 'local-placeholder', 'v5-no-llm', %s, 0.40, 'active', 'backend')
-        ON CONFLICT(case_uid, enrichment_type, model_name, prompt_version) DO NOTHING
-        """,
-        [str(uuid4()), case_id, case_uid, enrichment_type, content],
-    )
+from Backend.db import table_exists
 
 
 def enrichments_status(case_uid: str) -> dict[str, Any]:
-    current = get_enrichment_map(case_uid)
-    missing = [k for k, v in current.items() if not v]
-    return {
+    """Per-preset archive state for the case viewer. No model is called."""
+    from Backend.research.presets import PRESET_IDS
+
+    base = {
         "case_uid": case_uid,
         "llm_enabled": get_settings().enable_llm,
-        "available": {k: bool(v) for k, v in current.items()},
-        "missing": missing,
-        "items": current,
+        "available": {pid: False for pid in PRESET_IDS},
+        "missing": list(PRESET_IDS),
+        "items": {pid: None for pid in PRESET_IDS},
+    }
+    if not table_exists("research_analyses"):
+        return base
+
+    from Backend.research import archive, source_version
+
+    source = source_version.current_source_version(case_uid)
+    if source is None:
+        return base
+    summary = archive.summary(case_uid, source)
+    items = {p["preset"]: p for p in summary["presets"]}
+    available = {pid: items.get(pid, {}).get("state") in ("current", "stale", "critical") for pid in PRESET_IDS}
+    return {
+        **base,
+        "available": available,
+        "missing": [pid for pid, ok in available.items() if not ok],
+        "items": items,
     }

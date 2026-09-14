@@ -81,6 +81,11 @@ def answer(payload: RagRequest):
             case_uid=case_uid,
             preset_id=getattr(payload, "facet", None),
             limit=payload.limit,
+            # ⚠️ Never archived. The paragraph-analysis note calls this alias
+            # with one paragraph's text as the query and `facet: key-points`;
+            # archiving it would store one paragraph's note as the whole
+            # judgment's Key Points for every later reader.
+            use_archive=False,
         )
         # Re-shaped to this endpoint's response contract, which existing callers
         # already read.
