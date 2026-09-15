@@ -2,12 +2,9 @@
 Research Archive it now reads from and writes to."""
 from __future__ import annotations
 
-from typing import Literal
-
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 
-from Backend.llm.scheduler import P0, P1
 from Backend.research import archive, source_version
 from Backend.research.presets import PRESET_IDS, PRESETS, resolve as resolve_preset
 from Backend.research.service import UnknownPreset, run_research
@@ -26,9 +23,15 @@ class ResearchRequest(BaseModel):
     #: Generate a new analysis version even though one is archived. The old one
     #: is kept, and stays current until the new one has generated successfully.
     refresh: bool = False
-    #: `background` for work the reader is not waiting on (Refresh All). A
-    #: client can only lower its own priority: there is nothing above `user`.
-    priority: Literal["user", "background"] = "user"
+    # There is no client `priority` field any more: priority is computed by the
+    # platform (orchestration §14). Refresh-all is `POST /research/refresh`, a
+    # background workflow. A client still sending `priority` is simply ignored.
+
+
+class RefreshRequest(BaseModel):
+    case_uid: str
+    #: Which presets to regenerate. Omitted: every stale or critical one.
+    presets: list[str] | None = None
 
 
 def _user_id() -> int | None:
@@ -70,7 +73,27 @@ def list_presets():
 
 @router.post("")
 @router.post("/")
-def research(payload: ResearchRequest):
+def research(payload: ResearchRequest, request: Request):
+    """One research request, run as a `research.preset` job (attached).
+
+    The response body is unchanged; it additionally carries `job_id`, and
+    `degradation` when the answer came from a lower rung of the ladder.
+    """
+    from Backend.orchestration import request_manager as rm
+
+    if not rm.enforced():
+        return _legacy_research(payload)
+    _, outcome = rm.run(
+        "research.preset",
+        {"query": payload.query, "case_uid": payload.case_uid, "preset": payload.preset,
+         "limit": payload.limit, "refresh": payload.refresh},
+        idempotency_key=rm.idempotency_key_from(request),
+    )
+    return outcome.get("result") if outcome.get("result") is not None else outcome
+
+
+def _legacy_research(payload: ResearchRequest):
+    """ORCHESTRATION_ENFORCED=false only: the pre-orchestration direct path."""
     try:
         return run_research(
             payload.query,
@@ -78,7 +101,6 @@ def research(payload: ResearchRequest):
             preset_id=payload.preset,
             limit=payload.limit,
             refresh=payload.refresh,
-            priority=P1 if payload.priority == "background" else P0,
             user_id=_user_id(),
         )
     except UnknownPreset as exc:
@@ -86,6 +108,20 @@ def research(payload: ResearchRequest):
             status_code=422,
             detail=f"Unknown preset '{exc}'. Expected one of: {', '.join(PRESET_IDS)}",
         )
+
+
+@router.post("/refresh", status_code=202)
+def refresh_stale(payload: RefreshRequest, request: Request):
+    """Refresh-all: regenerate stale presets as a background workflow.
+
+    202 Accepted with the workflow id; follow `GET /workflows/{id}/events`. Each
+    preset is its own detached job, so a lawyer can close the tab and the
+    analyses still land in the archive.
+    """
+    from Backend.orchestration import request_manager as rm
+
+    handle = rm.submit("research.refresh_stale", payload.model_dump(), idempotency_key=rm.idempotency_key_from(request))
+    return rm.accepted_response(handle)
 
 
 @router.get("/archive/{case_uid}")

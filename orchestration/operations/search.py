@@ -1,0 +1,69 @@
+"""Corpus search as HEAVY attached operations.
+
+    search.normal    POST /search, /search/normal
+    search.research  POST /search/research (and /search in research mode)
+    search.boolean   POST /boolean/search
+
+A search holds a heavy database slot (`HEAVY_DB_SLOTS` of them run at once) and
+runs under a statement timeout, so a pathological query ends as a classified
+`timeout` instead of pinning a pooled connection. The attached-heavy SLO refuses
+a search that would wait more than a minute for a slot, with a Retry-After.
+No model, no grounding: a search returns what the database returns.
+"""
+from __future__ import annotations
+
+from Backend.orchestration import registry
+from Backend.orchestration.contracts import (
+    DegradationLevel,
+    ExecutionMode,
+    PriorityClass,
+    QueueClass,
+    ResourceProfile,
+    SLOClass,
+)
+from Backend.orchestration.registry import Operation
+from Backend.orchestration.runtime import ExecutorResult, JobContext
+
+_PROFILE = ResourceProfile(cpu=1.0, ram_gb=0.5, db_connections=2, heavy_db_slots=1, estimated_duration_s=20.0)
+
+
+def _search(ctx: JobContext) -> ExecutorResult:
+    from Backend.models import SearchRequest
+    from Backend.search.search_router import perform_search
+
+    ctx.stage("searching")
+    return ExecutorResult(result=perform_search(SearchRequest(**ctx.payload)), emit_done=False)
+
+
+def _boolean(ctx: JobContext) -> ExecutorResult:
+    from Backend.boolean.router import perform_boolean_search
+    from Backend.models import BooleanSearchRequest
+
+    ctx.stage("searching")
+    return ExecutorResult(result=perform_boolean_search(BooleanSearchRequest(**ctx.payload)), emit_done=False)
+
+
+def _chat(ctx: JobContext) -> ExecutorResult:
+    import time
+
+    from Backend.models import SearchFilters
+    from Backend.retrieval.router import route_query
+
+    ctx.stage("searching")
+    started = time.time()
+    p = ctx.payload
+    filters = SearchFilters(**p["filters"]) if p.get("filters") else None
+    result = route_query(p.get("mode") or "normal", p["query"], filters=filters, limit=20)
+    result["latency_ms"] = round((time.time() - started) * 1000, 2)
+    return ExecutorResult(result=result, emit_done=False)
+
+
+for _name, _executor in (("search.normal", _search), ("search.research", _search), ("search.boolean", _boolean),
+                         ("search.chat", _chat)):
+    registry.register(Operation(
+        name=_name, feature="search", queue_class=QueueClass.HEAVY, mode=ExecutionMode.ATTACHED,
+        slo_class=SLOClass.ATTACHED_HEAVY, priority_class=PriorityClass.NORMAL,
+        resource_profile=_PROFILE, timeout_s=300.0, max_attempts=1, hard_requires=("postgres",),
+        ladder=(DegradationLevel.FULL, DegradationLevel.CONTROLLED_FAILURE),
+        executor=_executor,
+    ))

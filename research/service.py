@@ -370,6 +370,15 @@ def _archived_research(
             return response
         return _present(query, preset, internal)
 
+    # The orchestration commit point: stale check, then compare-and-set to
+    # COMMITTING — after this the job cannot be cancelled, only finished.
+    from Backend.orchestration.runtime import call_on_job
+
+    try:
+        call_on_job(lambda ctx: ctx.before_commit())
+    except BaseException:
+        archive.release(claimed)  # stopped before writing: the previous analysis stays current
+        raise
     committed = archive.commit(claimed, internal)
     return _from_archive(query, preset, committed, source, how="generated")
 

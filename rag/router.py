@@ -4,7 +4,7 @@ import json
 import re
 from typing import Generator
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
@@ -62,42 +62,41 @@ class RagRequest(BaseModel):
 
 
 @router.post("/answer")
-def answer(payload: RagRequest):
+def answer(payload: RagRequest, request: Request):
     """Corpus-wide RAG, and a compatibility alias for Research Mode.
 
     A request carrying `case_uid` is a Research Mode request in everything but
-    name -- one identified judgment, one preset. Those are delegated to
-    `POST /research`, so there is exactly one case-scoped retrieval
-    implementation rather than two that drift apart. `facet` maps to `preset`.
+    name -- one identified judgment, one preset. Those are delegated to Research
+    Mode's pipeline, so there is exactly one case-scoped retrieval implementation
+    rather than two that drift apart. `facet` maps to `preset`.
 
-    Requests without a `case_uid` are broad corpus questions and keep the
-    original behaviour unchanged.
+    Requests without a `case_uid` are broad corpus questions.
+
+    Runs as a `rag.answer` job through the Request Manager (admission, quotas,
+    audit, provenance); the response body is unchanged.
     """
-    case_uid = getattr(payload, "case_uid", None)
+    from Backend.orchestration import request_manager as rm
 
-    if case_uid:
-        result = run_research(
-            payload.query,
-            case_uid=case_uid,
-            preset_id=getattr(payload, "facet", None),
-            limit=payload.limit,
-            # ⚠️ Never archived. The paragraph-analysis note calls this alias
-            # with one paragraph's text as the query and `facet: key-points`;
-            # archiving it would store one paragraph's note as the whole
-            # judgment's Key Points for every later reader.
-            use_archive=False,
-        )
-        # Re-shaped to this endpoint's response contract, which existing callers
-        # already read.
-        return {
-            "query": result["query"],
-            "answer": result["answer"],
-            "evidence": result["evidence"],
-            "semantic_chunks": [],
-            "verification": result["verification"],
-            "search_diagnostics": result.get("diagnostics"),
-        }
+    if not rm.enforced():
+        return _legacy_answer(payload)
+    _, outcome = rm.run("rag.answer", payload.model_dump(mode="json"), idempotency_key=rm.idempotency_key_from(request))
+    return outcome.get("result") if outcome.get("result") is not None else outcome
 
+
+def reshape_research(result: dict) -> dict:
+    """A Research Mode result, in this endpoint's response contract."""
+    return {
+        "query": result["query"],
+        "answer": result["answer"],
+        "evidence": result["evidence"],
+        "semantic_chunks": [],
+        "verification": result["verification"],
+        "search_diagnostics": result.get("diagnostics"),
+    }
+
+
+def corpus_answer(payload: RagRequest) -> dict:
+    """The corpus-wide pipeline: context pack, generation, guard, report."""
     try:
         evidence_payload = build_context_pack(
             payload.query,
@@ -128,6 +127,17 @@ def answer(payload: RagRequest):
         "verification": remove_case_uid_recursive(report),
         "search_diagnostics": evidence_payload["search"].get("diagnostics"),
     }
+
+
+def _legacy_answer(payload: RagRequest) -> dict:
+    """ORCHESTRATION_ENFORCED=false only: the pre-orchestration direct path."""
+    if payload.case_uid:
+        # ⚠️ Never archived. The paragraph-analysis note calls this alias with one
+        # paragraph's text as the query and `facet: key-points`; archiving it would
+        # store one paragraph's note as the whole judgment's Key Points.
+        return reshape_research(run_research(payload.query, case_uid=payload.case_uid, preset_id=payload.facet,
+                                             limit=payload.limit, use_archive=False))
+    return corpus_answer(payload)
 
 
 _BASE_SECTIONS = [
@@ -163,15 +173,13 @@ def _ordered_sections() -> list[str]:
     return ordered
 
 
-@router.post("/answer/stream")
-def answer_stream(payload: RagRequest):
-    """Stream sectioned LLM output as Server-Sent Events (SSE).
+def stream_frames(payload: RagRequest):
+    """The sectioned answer as (event, data) pairs, in order:
 
-    Emits, in order:
-      event: meta    -> {"query": ..., "sections": [...]}
-      event: token    -> {"section": <name or None>, "content": <incremental text>}  (repeated)
-      event: section  -> {"section": <n>, "content": <full text for that section>}   (once per section, in order)
-      event: done     -> {"status": "complete"}
+      meta     {"query": ..., "sections": [...]}
+      token    {"section": <name or None>, "content": <incremental text>}  (repeated)
+      section  {"section": <n>, "content": <full text for that section>}   (once per section, in order)
+      done     {"status": "complete"}
     """
     try:
         evidence_payload = build_context_pack(payload.query, filters=payload.filters, limit=payload.limit, include_semantic=True)
@@ -191,50 +199,68 @@ def answer_stream(payload: RagRequest):
         f"User query: {payload.query}"
     )
 
-    def event_stream() -> Generator[str, None, None]:
-        safe_query = mask_case_uid_in_text(payload.query or "")
-        yield f"event: meta\ndata: {json.dumps({'query': safe_query, 'sections': ordered})}\n\n"
+    yield "meta", {"query": mask_case_uid_in_text(payload.query or ""), "sections": ordered}
 
-        full_text = ""
-        matches_seen = 0
-        current_section: str | None = None
+    full_text = ""
+    matches_seen = 0
+    current_section: str | None = None
 
-        try:
-            for token in stream_llm_answer(combined_query, evidence, style=payload.style):
-                safe_token = mask_case_uid_in_text(token)
-                full_text += token
-                yield f"event: token\ndata: {json.dumps({'section': current_section, 'content': safe_token}, ensure_ascii=False)}\n\n"
+    try:
+        for token in stream_llm_answer(combined_query, evidence, style=payload.style):
+            full_text += token
+            yield "token", {"section": current_section, "content": mask_case_uid_in_text(token)}
 
-                matches = list(_HEADING_RE.finditer(full_text))
-                if len(matches) > matches_seen:
-                    for idx in range(matches_seen, len(matches)):
-                        m = matches[idx]
-                        if idx > 0:
-                            prev = matches[idx - 1]
-                            prev_name = prev.group(1).strip()
-                            prev_content = mask_case_uid_in_text(full_text[prev.end():m.start()].strip())
-                            yield f"event: section\ndata: {json.dumps({'section': prev_name, 'content': prev_content}, ensure_ascii=False)}\n\n"
-                    matches_seen = len(matches)
-                    current_section = matches[-1].group(1).strip()
-        except Exception as exc:
-            yield f"event: section\ndata: {json.dumps({'section': current_section or 'Answer', 'content': f'(generation failed: {exc})'}, ensure_ascii=False)}\n\n"
-            yield f"event: done\ndata: {json.dumps({'status': 'error'})}\n\n"
-            return
+            matches = list(_HEADING_RE.finditer(full_text))
+            if len(matches) > matches_seen:
+                for idx in range(matches_seen, len(matches)):
+                    m = matches[idx]
+                    if idx > 0:
+                        prev = matches[idx - 1]
+                        yield "section", {"section": prev.group(1).strip(),
+                                          "content": mask_case_uid_in_text(full_text[prev.end():m.start()].strip())}
+                matches_seen = len(matches)
+                current_section = matches[-1].group(1).strip()
+    except Exception as exc:
+        # A cancel or a deadline is the job's business, not a section's content.
+        if type(exc).__name__ == "JobCancelled" or getattr(exc, "code", None) in ("timeout", "cancelled"):
+            raise
+        yield "section", {"section": current_section or "Answer", "content": f"(generation failed: {exc})"}
+        yield "done", {"status": "error"}
+        return
 
-        matches = list(_HEADING_RE.finditer(full_text))
-        if matches:
-            last = matches[-1]
-            last_name = last.group(1).strip()
-            last_content = mask_case_uid_in_text(full_text[last.end():].strip())
-            yield f"event: section\ndata: {json.dumps({'section': last_name, 'content': last_content}, ensure_ascii=False)}\n\n"
-        elif full_text.strip():
-            # Model didn't use section headers — fall back to one combined section
-            # rather than silently dropping the generated content.
-            yield f"event: section\ndata: {json.dumps({'section': 'Answer', 'content': mask_case_uid_in_text(full_text.strip())}, ensure_ascii=False)}\n\n"
+    matches = list(_HEADING_RE.finditer(full_text))
+    if matches:
+        last = matches[-1]
+        yield "section", {"section": last.group(1).strip(), "content": mask_case_uid_in_text(full_text[last.end():].strip())}
+    elif full_text.strip():
+        # Model didn't use section headers — fall back to one combined section
+        # rather than silently dropping the generated content.
+        yield "section", {"section": "Answer", "content": mask_case_uid_in_text(full_text.strip())}
 
-        yield f"event: done\ndata: {json.dumps({'status': 'complete'})}\n\n"
+    yield "done", {"status": "complete"}
 
-    return StreamingResponse(event_stream(), media_type="text/event-stream")
+
+@router.post("/answer/stream")
+def answer_stream(payload: RagRequest, request: Request):
+    """Stream sectioned LLM output as Server-Sent Events (SSE).
+
+    Emits, in order: `meta` (now also carrying `job_id`), `token` (repeated),
+    `section` (once per section), `done`. Runs as a `rag.answer_stream` job; a
+    dropped connection is only a closed view — `GET /jobs/{job_id}/events`
+    replays the sections and follows the rest.
+    """
+    from Backend.orchestration import request_manager as rm
+
+    if not rm.enforced():
+        return StreamingResponse(_legacy_stream(payload), media_type="text/event-stream")
+    handle = rm.submit("rag.answer_stream", payload.model_dump(mode="json"), idempotency_key=rm.idempotency_key_from(request))
+    return rm.sse_response(rm.stream(handle))
+
+
+def _legacy_stream(payload: RagRequest) -> Generator[str, None, None]:
+    """ORCHESTRATION_ENFORCED=false only."""
+    for event, data in stream_frames(payload):
+        yield f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
 
 
 @router.get("/citation")
