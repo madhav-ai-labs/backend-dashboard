@@ -1,0 +1,173 @@
+"""§24 / §25 — version snapshots and stale-job protection.
+
+Every job records, when it is admitted, exactly which versions of its inputs it
+was asked to work on:
+
+    case       the judgment's source version (`case_source_versions`)
+    artifact   the draft's text version (`drafting.content.content_version`)
+    document   the uploaded file's storage hash, and whether it still exists
+    model      the model the platform would route to
+    pipeline   a hash of the operation's executor code
+
+At START and again immediately BEFORE COMMIT, the inputs are resolved again and
+compared. What happens when they differ is the operation's declared policy —
+never an accident of timing:
+
+    CANCEL    stop; commit nothing (a refine must not overwrite a newer edit)
+    REQUEUE   run again against the new version (a refresh must not archive the
+              analysis of text that has since changed)
+    UPDATE    continue with refreshed inputs (at commit, run again instead)
+    SNAPSHOT  finish against the admitted version and say so
+
+Only `version_inputs` are compared; model and pipeline versions are recorded for
+provenance, not treated as staleness — a code deploy does not invalidate a draft.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any, Callable
+
+from Backend.db import fetch_one
+from Backend.orchestration.contracts import StalePolicy, TenantContext
+
+
+# ---------------------------------------------------------------------------
+# Resolvers
+# ---------------------------------------------------------------------------
+
+def _case(payload: dict[str, Any], tenant: TenantContext) -> dict[str, Any] | None:
+    case_uid = payload.get("case_uid") or tenant.case_uid
+    if not case_uid:
+        return None
+    from Backend.research.source_version import current_source_version
+
+    version = current_source_version(str(case_uid))
+    if not version:
+        return {"case_uid": case_uid, "exists": False}
+    return {"case_uid": case_uid, "exists": True, "source_version_id": int(version["id"]),
+            "version_no": int(version["version_no"])}
+
+
+def _artifact(payload: dict[str, Any], tenant: TenantContext) -> dict[str, Any] | None:
+    artifact_uid = payload.get("artifact_uid")
+    if not artifact_uid:
+        return None
+    from Backend.drafting.content import content_version
+
+    row = fetch_one(
+        "SELECT content, updated_at FROM workspace_artifacts WHERE artifact_uid::text = %s AND organization_id = %s",
+        [str(artifact_uid), tenant.organization_id],
+    )
+    if not row:
+        return {"artifact_uid": artifact_uid, "exists": False}
+    # The TEXT version: a bookkeeping write to content_json (a statutory decision,
+    # a stored review) is not a change a refinement could overwrite.
+    return {"artifact_uid": artifact_uid, "exists": True, "content_version": content_version(row["content"] or "")}
+
+
+def _document(payload: dict[str, Any], tenant: TenantContext) -> dict[str, Any] | None:
+    document_uid = payload.get("document_uid")
+    if not document_uid:
+        return None
+    row = fetch_one(
+        "SELECT storage_hash, COALESCE(is_deleted, FALSE) AS is_deleted FROM workspace_documents "
+        "WHERE document_uid::text = %s AND organization_id = %s",
+        [str(document_uid), tenant.organization_id],
+    )
+    if not row or row["is_deleted"]:
+        return {"document_uid": document_uid, "exists": False}
+    return {"document_uid": document_uid, "exists": True, "storage_hash": row["storage_hash"]}
+
+
+RESOLVERS: dict[str, Callable[[dict[str, Any], TenantContext], dict[str, Any] | None]] = {
+    "case": _case,
+    "artifact": _artifact,
+    "document": _document,
+}
+
+
+def register_resolver(name: str, fn: Callable[[dict[str, Any], TenantContext], dict[str, Any] | None]) -> None:
+    RESOLVERS[name] = fn
+
+
+def snapshot(op, payload: dict[str, Any], tenant: TenantContext) -> dict[str, Any]:
+    from Backend.orchestration import control_plane
+
+    inputs = {}
+    for name in op.version_inputs:
+        resolved = RESOLVERS[name](payload, tenant)
+        if resolved is not None:
+            inputs[name] = resolved
+    models = control_plane.local_models()
+    return {
+        "inputs": inputs,
+        "model_version": models[0] if models else None,
+        "pipeline_version": op.pipeline_version,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Decisions
+# ---------------------------------------------------------------------------
+
+@dataclass
+class StaleDecision:
+    changed: bool
+    action: str = "none"          # none | cancel | requeue | update | snapshot
+    detail: str = ""
+    policy: str = StalePolicy.NONE.value
+    phase: str = "start"
+    differences: dict[str, Any] = field(default_factory=dict)
+    new_snapshot: dict[str, Any] | None = None
+    new_payload: dict[str, Any] | None = None
+
+    def as_dict(self) -> dict[str, Any]:
+        return {"changed": self.changed, "action": self.action, "detail": self.detail, "policy": self.policy,
+                "phase": self.phase, "differences": self.differences}
+
+
+def _differences(before: dict[str, Any], after: dict[str, Any]) -> dict[str, Any]:
+    out = {}
+    for name in set(before) | set(after):
+        if before.get(name) != after.get(name):
+            out[name] = {"admitted": before.get(name), "now": after.get(name)}
+    return out
+
+
+_DETAIL = {
+    "artifact": "The draft was edited while this was running, so the result was not applied over the newer text.",
+    "case": "The judgment's text or metadata changed while this was running.",
+    "document": "The document was replaced or deleted while this was running.",
+}
+
+
+def check(op, job: dict[str, Any], tenant: TenantContext, *, phase: str) -> StaleDecision:
+    policy = op.stale_policy
+    if policy is StalePolicy.NONE or not op.version_inputs:
+        return StaleDecision(False, phase=phase)
+    admitted = (job.get("version_snapshot") or {}).get("inputs") or {}
+    payload = dict(job.get("payload") or {})
+    current = snapshot(op, payload, tenant)
+    diffs = _differences(admitted, current["inputs"])
+    if not diffs:
+        return StaleDecision(False, policy=policy.value, phase=phase)
+
+    detail = " ".join(_DETAIL.get(name, f"{name} changed.") for name in sorted(diffs))
+    decision = StaleDecision(True, policy=policy.value, phase=phase, detail=detail, differences=diffs,
+                             new_snapshot=current)
+    gone = any(isinstance(v.get("now"), dict) and v["now"].get("exists") is False for v in diffs.values())
+
+    if policy is StalePolicy.CANCEL or gone:
+        decision.action = "cancel"
+        if gone and policy is not StalePolicy.CANCEL:
+            decision.detail = "What this was working on no longer exists. " + detail
+    elif policy is StalePolicy.SNAPSHOT:
+        decision.action = "snapshot"
+        decision.detail = detail + " The result reflects the version it was asked about."
+    elif policy is StalePolicy.REQUEUE or (policy is StalePolicy.UPDATE and phase == "commit"):
+        decision.action = "requeue"
+        decision.new_payload = op.refresh_payload(payload, tenant) if op.refresh_payload else payload
+    elif policy is StalePolicy.UPDATE:
+        decision.action = "update"
+        decision.new_payload = op.refresh_payload(payload, tenant) if op.refresh_payload else payload
+    return decision
