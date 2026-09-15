@@ -478,14 +478,9 @@ def case_health(case_uid: str) -> dict[str, Any]:
     `state` is the one line a lawyer might care about — or `none`, in which case
     nothing is shown at all.
     """
-    job = fetch_one(
-        """
-        SELECT status, result, finished_at FROM model_jobs
-        WHERE case_uid = %s AND job_type = 'metadata_heal'
-        ORDER BY updated_at DESC LIMIT 1
-        """,
-        [case_uid],
-    )
+    from Backend.healing.queue import latest_for_case
+
+    job = latest_for_case(case_uid)
     open_count = fetch_one(
         "SELECT count(*) AS n FROM metadata_correction_candidates WHERE case_uid = %s AND source = %s AND status = ANY(%s)",
         [case_uid, SOURCE, list(OPEN)],

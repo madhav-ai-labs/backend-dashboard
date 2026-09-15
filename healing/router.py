@@ -150,13 +150,15 @@ def verify_case(case_uid: str):
 
 @router.get("/queue/stats")
 def queue_stats():
-    from Backend.healing.worker import get_worker
+    from Backend.orchestration.workers import get_supervisor
 
-    worker = get_worker()
     settings = get_settings()
+    pools = get_supervisor().stats()
     return {
         **queue.stats(),
-        "worker": worker.status() if worker else {"running": False, "enabled": settings.healing_worker_enabled},
+        # Healing runs on the orchestration AI pool now; this is that pool.
+        "worker": {"running": pools["started"], "enabled": settings.orchestration_workers_enabled,
+                   "pool": pools["pools"].get("ai")},
         "scheduler": get_gate().stats(),
         "auto_apply_enabled": settings.healing_auto_apply,
     }

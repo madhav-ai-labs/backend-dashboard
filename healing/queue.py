@@ -1,50 +1,87 @@
-"""The durable model-job queue (`model_jobs`).
+"""Healing jobs — queued through the Request Manager, run by the AI pool.
 
-Postgres rather than Redis, which this deployment does not run, and rather than
-the in-memory `jobs/` store, which forgets everything on restart. The ~40,000-case
-healing backlog is a workload that has to survive restarts, retries and a worker
-dying mid-job, and one table gives all of that:
+Research Mode Phase 2 introduced `model_jobs`, a dedicated durable queue with its
+own claim, lease, retry and worker. Request orchestration v3 generalised exactly
+that design into `orch_jobs`, so healing is now an ordinary operation and this
+module is the healing-shaped view of it. `model_jobs` is retired (it never held
+a row).
 
-* **Dedupe per version.** `dedupe_key` is unique across every status, and for
-  healing it names the case AND its source version. A completed row is therefore
-  the cached result for that version: the same version is never processed twice,
-  and a changed source is a new key, so the case becomes eligible again.
-* **Claim with SKIP LOCKED**, best priority first, oldest first within it — safe
-  if a second worker is ever added.
-* **Leases.** A running job holds `locked_until`. A worker that dies stops
-  renewing it; the job becomes claimable again and that counts as an attempt.
-* **Bounded retries** with exponential backoff, then `permanently_failed`.
-* **Yielding is not failing.** A job that gives the model back to user work
-  returns to the queue with its attempt refunded.
+What is unchanged, because it was right:
+
+* **Dedupe per version.** A check is keyed to the case AND its source version
+  (`heal_dedupe_key`). A finished check is the cached answer for that version;
+  a changed source is a new key.
+* **Priority.** P1 a reviewer's Re-verify, P2 on-demand after research, P3 the
+  ingestion backlog. P0 is refused: nobody is waiting on a healing job. A job
+  already waiting is promoted by a more urgent request.
+* **Yielding and outages are not failures.** The executor hands the job back
+  with its attempt refunded (`runtime.JobDeferred`).
+
+What orchestration now provides instead of this module: claim (the AI pool, which
+takes P2/P3 work only once the model gate has been idle for the cooldown), leases
+and reclaim (the watchdog), retry with backoff and the dead-letter queue, stale
+REQUEUE against a new version, audit and provenance.
+
+Statuses are reported in the vocabulary the review screen already speaks:
+queued · running · retryable · completed · skipped · permanently_failed.
 """
 from __future__ import annotations
 
 import logging
 from typing import Any
 
-from Backend.config import get_settings
-from Backend.db import as_jsonb, execute, fetch_all, fetch_one, to_jsonable
+import psycopg2
+
+from Backend.db import db_cursor, fetch_all, fetch_one, to_jsonable
 from Backend.llm.scheduler import P1, P2, P3
 
 log = logging.getLogger("madhav.healing.queue")
 
 JOB_HEAL = "metadata_heal"
+OPERATIONS = {P1: "metadata.verify", P2: "metadata.heal", P3: "metadata.heal_backlog"}
+HEAL_OPERATIONS = tuple(OPERATIONS.values())
 
-CLAIMABLE = ("queued", "retryable")
-ACTIVE = ("queued", "retryable", "running")
+ACTIVE_ORCH = ("created", "queued", "running", "committing", "retrying")
 FINISHED = ("completed", "skipped", "permanently_failed")
 
-#: First retry after this long; each later one waits 4x longer, capped at an hour.
-BACKOFF_BASE_SECONDS = 30
-BACKOFF_CAP_SECONDS = 3600
+_COLUMNS = """
+    id, job_uid, operation, status, gate_priority AS priority, attempts, max_attempts, case_uid, dedupe_key,
+    payload, result, error_code, error_detail AS last_error, locked_by, locked_until, workflow_id,
+    created_at, started_at, finished_at, updated_at
+"""
 
 
 def heal_dedupe_key(case_uid: str, source: dict[str, Any]) -> str:
     return f"heal:{case_uid}:{source['source_content_hash']}:{source['metadata_hash']}"
 
 
-def backoff_seconds(attempts: int) -> int:
-    return min(BACKOFF_CAP_SECONDS, BACKOFF_BASE_SECONDS * (4 ** max(0, attempts - 1)))
+def legacy_status(row: dict[str, Any]) -> str:
+    status = row.get("status")
+    if status in ("created", "queued"):
+        return "queued"
+    if status in ("running", "committing"):
+        return "running"
+    if status == "retrying":
+        return "retryable"
+    if status in ("succeeded", "degraded"):
+        return "skipped" if (row.get("result") or {}).get("heal_status") == "skipped" else "completed"
+    if status == "cancelled":
+        return "skipped"
+    return "permanently_failed"
+
+
+def _shape(row: dict[str, Any] | None) -> dict[str, Any] | None:
+    if row is None:
+        return None
+    out = dict(row)
+    out["orchestration_status"] = row["status"]
+    out["status"] = legacy_status(row)
+    out["job_type"] = JOB_HEAL
+    return to_jsonable(out)
+
+
+def _by_key(key: str) -> dict[str, Any] | None:
+    return fetch_one(f"SELECT {_COLUMNS} FROM orch_jobs WHERE dedupe_key = %s", [key])
 
 
 # ---------------------------------------------------------------------------
@@ -59,166 +96,61 @@ def enqueue_heal(
     reason: str = "on_demand",
     requeue_finished: bool = False,
 ) -> dict[str, Any] | None:
-    """Queue a healing check for this case at this source version.
+    """Queue a healing check for this case at this source version. Idempotent.
 
-    Idempotent. A job already waiting is promoted if this request is more urgent
-    (a reviewer's Re-verify lifts a queued backlog job to P1). A finished job is
-    left alone — it IS the cached answer for this version — unless
-    `requeue_finished`, which only an explicit user action passes.
+    Submitted through the Request Manager as the platform (not as whoever
+    happened to trigger it), so it passes the same admission, quota and audit
+    path as everything else.
     """
-    if priority not in (P1, P2, P3):
+    if priority not in OPERATIONS:
         raise ValueError("healing runs at P1, P2 or P3; P0 is reserved for requests someone is waiting on")
     key = heal_dedupe_key(case_uid, source)
-    settings = get_settings()
-    rows = execute(
-        """
-        INSERT INTO model_jobs (job_type, priority, dedupe_key, case_uid, source_version_id, payload, max_attempts)
-        VALUES (%s, %s, %s, %s, %s, %s, %s)
-        ON CONFLICT (dedupe_key) DO UPDATE
-            SET priority = LEAST(model_jobs.priority, EXCLUDED.priority),
-                updated_at = NOW()
-            WHERE model_jobs.status IN ('queued', 'retryable')
-              AND EXCLUDED.priority < model_jobs.priority
-        RETURNING *
-        """,
-        [JOB_HEAL, priority, key, case_uid, source.get("id"),
-         as_jsonb({"reason": reason, "source_version_no": source.get("version_no")}),
-         int(settings.healing_max_attempts)],
-    )
-    if rows:
-        return rows[0]
-    existing = fetch_one("SELECT * FROM model_jobs WHERE dedupe_key = %s", [key])
-    if existing and requeue_finished and existing["status"] in FINISHED:
-        requeued = requeue(job_uids=[str(existing["job_uid"])], priority=priority)
-        return requeued[0] if requeued else existing
-    return existing
+    existing = _by_key(key)
+    if existing:
+        if existing["status"] in ("created", "queued", "retrying") and priority < int(existing["priority"]):
+            _promote(existing, priority)
+            existing = _by_key(key)
+        elif legacy_status(existing) in FINISHED and requeue_finished:
+            reopened = requeue(job_uids=[str(existing["job_uid"])], priority=priority)
+            return reopened[0] if reopened else _shape(existing)
+        return _shape(existing)
+
+    from Backend.orchestration import control_plane, request_manager
+
+    payload = {
+        "case_uid": case_uid,
+        "reason": reason,
+        "source_content_hash": source["source_content_hash"],
+        "metadata_hash": source["metadata_hash"],
+        "source_version_no": source.get("version_no"),
+    }
+    try:
+        handle = request_manager.submit(OPERATIONS[priority], payload, control_plane.system_tenant(case_uid=case_uid))
+    except psycopg2.errors.UniqueViolation:
+        # Two requests raced to queue the same version: the other one won.
+        return _shape(_by_key(key))
+    return _shape(fetch_one(f"SELECT {_COLUMNS} FROM orch_jobs WHERE id = %s", [handle.job["id"]]))
 
 
-# ---------------------------------------------------------------------------
-# Claim / lease / finish
-# ---------------------------------------------------------------------------
-
-def claim(worker_id: str, *, job_type: str = JOB_HEAL, lease_seconds: int | None = None) -> dict[str, Any] | None:
-    """Take the most important claimable job, or reclaim one whose lease expired."""
-    lease = int(lease_seconds or get_settings().healing_lease_seconds)
-    # A job whose worker died never reached `fail()`, so its attempts were never
-    # judged. Without this, a job that kills the process would be reclaimed and
-    # kill it again, forever. An expired lease on the final attempt is final.
-    execute(
-        """
-        UPDATE model_jobs
-        SET status = 'permanently_failed', locked_by = NULL, locked_until = NULL, finished_at = NOW(),
-            last_error = COALESCE(last_error || ' | ', '') || 'lease expired on the final attempt (worker stopped)',
-            updated_at = NOW()
-        WHERE job_type = %s AND status = 'running' AND locked_until < NOW() AND attempts >= max_attempts
-        """,
-        [job_type],
-    )
-    rows = execute(
-        """
-        UPDATE model_jobs
-        SET status = 'running', locked_by = %s,
-            locked_until = NOW() + make_interval(secs => %s),
-            attempts = attempts + 1,
-            started_at = COALESCE(started_at, NOW()),
-            updated_at = NOW()
-        WHERE id = (
-            SELECT id FROM model_jobs
-            WHERE job_type = %s
-              AND ((status IN ('queued', 'retryable') AND next_attempt_at <= NOW())
-                   OR (status = 'running' AND locked_until < NOW()))
-            ORDER BY priority, next_attempt_at, id
-            FOR UPDATE SKIP LOCKED
-            LIMIT 1
-        )
-        RETURNING *
-        """,
-        [worker_id, lease, job_type],
-    )
-    return rows[0] if rows else None
-
-
-def heartbeat(job: dict[str, Any], worker_id: str, *, lease_seconds: int | None = None) -> bool:
-    lease = int(lease_seconds or get_settings().healing_lease_seconds)
-    rows = execute(
-        """
-        UPDATE model_jobs SET locked_until = NOW() + make_interval(secs => %s), updated_at = NOW()
-        WHERE id = %s AND status = 'running' AND locked_by = %s
-        RETURNING id
-        """,
-        [lease, job["id"], worker_id],
-    )
-    return bool(rows)
-
-
-def complete(job: dict[str, Any], *, status: str = "completed", result: dict[str, Any] | None = None) -> None:
-    if status not in ("completed", "skipped"):
-        raise ValueError("complete() takes completed or skipped")
-    execute(
-        """
-        UPDATE model_jobs
-        SET status = %s, result = %s, last_error = NULL, locked_by = NULL, locked_until = NULL,
-            finished_at = NOW(), updated_at = NOW()
-        WHERE id = %s
-        """,
-        [status, as_jsonb(to_jsonable(result or {})), job["id"]],
-    )
-
-
-def fail(job: dict[str, Any], error: str, *, retryable: bool = True) -> str:
-    """Record a failure. Returns the status the job ended in."""
-    attempts = int(job.get("attempts") or 0)
-    final = not retryable or attempts >= int(job.get("max_attempts") or 1)
-    status = "permanently_failed" if final else "retryable"
-    execute(
-        """
-        UPDATE model_jobs
-        SET status = %s, last_error = %s, locked_by = NULL, locked_until = NULL,
-            next_attempt_at = NOW() + make_interval(secs => %s),
-            finished_at = CASE WHEN %s THEN NOW() ELSE finished_at END,
-            updated_at = NOW()
-        WHERE id = %s
-        """,
-        [status, (error or "")[:4000], 0 if final else backoff_seconds(attempts), final, job["id"]],
-    )
-    return status
-
-
-def release(job: dict[str, Any], *, yielded: bool) -> None:
-    """Put a job back without it counting as an attempt — it did not fail.
-
-    `yielded`: the scheduler asked for the model back. Otherwise the worker is
-    shutting down.
-    """
-    execute(
-        """
-        UPDATE model_jobs
-        SET status = 'queued', attempts = GREATEST(attempts - 1, 0),
-            yields = yields + %s, locked_by = NULL, locked_until = NULL,
-            next_attempt_at = NOW(), updated_at = NOW()
-        WHERE id = %s AND status = 'running'
-        """,
-        [1 if yielded else 0, job["id"]],
-    )
-
-
-def defer(job: dict[str, Any], *, seconds: int, reason: str) -> None:
-    """Try again later without spending an attempt (e.g. no model is configured)."""
-    execute(
-        """
-        UPDATE model_jobs
-        SET status = 'queued', attempts = GREATEST(attempts - 1, 0), last_error = %s,
-            locked_by = NULL, locked_until = NULL,
-            next_attempt_at = NOW() + make_interval(secs => %s), updated_at = NOW()
-        WHERE id = %s
-        """,
-        [reason, seconds, job["id"]],
-    )
+def _promote(job: dict[str, Any], priority: int) -> None:
+    with db_cursor(commit=True) as cur:
+        cur.execute("UPDATE orch_jobs SET gate_priority = %s, updated_at = NOW() WHERE id = %s AND gate_priority > %s",
+                    [priority, job["id"], priority])
+        cur.execute("UPDATE orch_queue_items SET gate_priority = %s WHERE job_id = %s AND gate_priority > %s",
+                    [priority, job["id"], priority])
 
 
 # ---------------------------------------------------------------------------
 # Operator tools
 # ---------------------------------------------------------------------------
+
+_LEGACY_TO_ORCH = {
+    "permanently_failed": ("failed", "dead_letter", "expired", "validation_failed"),
+    "retryable": ("retrying",),
+    "completed": ("succeeded", "degraded"),
+    "skipped": ("succeeded", "cancelled"),
+}
+
 
 def requeue(
     *,
@@ -226,75 +158,103 @@ def requeue(
     job_uids: list[str] | None = None,
     case_uid: str | None = None,
     priority: int | None = None,
-    job_type: str = JOB_HEAL,
     limit: int = 10_000,
 ) -> list[dict[str, Any]]:
-    """Put finished or failed jobs back in the queue, attempts reset."""
-    where, params = ["job_type = %s", "status <> 'running'"], [job_type]
+    """Put finished or failed healing jobs back in the queue, attempts reset."""
+    if not (status or job_uids or case_uid):
+        raise ValueError("requeue needs a status, job ids or a case — it will not requeue everything")
+    where = ["operation = ANY(%s)", "status NOT IN ('running', 'committing', 'queued', 'created')"]
+    params: list[Any] = [list(HEAL_OPERATIONS)]
     if status:
-        where.append("status = %s")
-        params.append(status)
+        if status not in _LEGACY_TO_ORCH:
+            raise ValueError(f"unknown status {status!r}")
+        where.append("status = ANY(%s)")
+        params.append(list(_LEGACY_TO_ORCH[status]))
     if job_uids:
         where.append("job_uid::text = ANY(%s)")
         params.append(job_uids)
     if case_uid:
         where.append("case_uid = %s")
         params.append(case_uid)
-    if len(where) == 2:
-        raise ValueError("requeue needs a status, job ids or a case — it will not requeue everything")
-    set_priority = "priority = %s," if priority is not None else ""
-    return execute(
-        f"""
-        UPDATE model_jobs
-        SET status = 'queued', {set_priority} attempts = 0, last_error = NULL, result = NULL,
-            next_attempt_at = NOW(), finished_at = NULL, locked_by = NULL, locked_until = NULL,
-            updated_at = NOW()
-        WHERE id IN (SELECT id FROM model_jobs WHERE {' AND '.join(where)} ORDER BY id LIMIT %s)
-        RETURNING *
-        """,
-        ([priority] if priority is not None else []) + params + [limit],
-    ) or []
+    rows = fetch_all(f"SELECT {_COLUMNS} FROM orch_jobs WHERE {' AND '.join(where)} ORDER BY id LIMIT %s", [*params, limit])
+    if status:
+        rows = [r for r in rows if legacy_status(r) == status]
+    reopened = []
+    from Backend.orchestration import store
+
+    with db_cursor(commit=True) as cur:
+        for row in rows:
+            cur.execute(
+                """
+                UPDATE orch_jobs SET status = 'queued', attempts = 0, error_code = NULL, error_detail = NULL,
+                       result = NULL, cancel_requested = FALSE, cancel_reason = NULL, locked_by = NULL,
+                       locked_until = NULL, finished_at = NULL, next_attempt_at = NOW(), queued_at = NOW(),
+                       gate_priority = COALESCE(%s, gate_priority), expires_at = NOW() + INTERVAL '30 days',
+                       updated_at = NOW()
+                WHERE id = %s
+                RETURNING queue_class
+                """,
+                [priority, row["id"]],
+            )
+            queue_class = cur.fetchone()["queue_class"]
+            cur.execute("UPDATE orch_workflows SET status = 'running', finished_at = NULL, updated_at = NOW() "
+                        "WHERE id = %s", [row["workflow_id"]])
+            store.insert_outbox(cur, job_id=row["id"], queue_class=queue_class)
+            reopened.append(row["id"])
+    if reopened:
+        try:
+            from Backend.orchestration import workers
+
+            workers.wake()
+        except Exception:
+            pass
+    return [_shape(r) for r in fetch_all(f"SELECT {_COLUMNS} FROM orch_jobs WHERE id = ANY(%s) ORDER BY id", [reopened])]
 
 
-def stats(job_type: str = JOB_HEAL) -> dict[str, Any]:
-    by_status = {r["status"]: r["n"] for r in fetch_all(
-        "SELECT status, count(*) AS n FROM model_jobs WHERE job_type = %s GROUP BY status", [job_type]
-    )}
-    by_priority = {int(r["priority"]): r["n"] for r in fetch_all(
-        "SELECT priority, count(*) AS n FROM model_jobs WHERE job_type = %s AND status = ANY(%s) GROUP BY priority",
-        [job_type, list(ACTIVE)],
-    )}
+def latest_for_case(case_uid: str) -> dict[str, Any] | None:
+    return _shape(fetch_one(
+        f"SELECT {_COLUMNS} FROM orch_jobs WHERE case_uid = %s AND operation = ANY(%s) ORDER BY updated_at DESC LIMIT 1",
+        [case_uid, list(HEAL_OPERATIONS)],
+    ))
+
+
+def stats() -> dict[str, Any]:
+    rows = fetch_all(
+        "SELECT status, result ->> 'heal_status' AS heal_status, gate_priority, count(*) AS n "
+        "FROM orch_jobs WHERE operation = ANY(%s) GROUP BY 1, 2, 3",
+        [list(HEAL_OPERATIONS)],
+    )
+    by_status = {s: 0 for s in ("queued", "running", "retryable", "completed", "skipped", "permanently_failed")}
+    waiting = {f"p{p}": 0 for p in (P1, P2, P3)}
+    for r in rows:
+        legacy = legacy_status({"status": r["status"], "result": {"heal_status": r["heal_status"]}})
+        by_status[legacy] += int(r["n"])
+        if r["status"] in ("created", "queued", "retrying") and int(r["gate_priority"]) in (P1, P2, P3):
+            waiting[f"p{int(r['gate_priority'])}"] += int(r["n"])
     recent = fetch_one(
         """
         SELECT count(*) FILTER (WHERE finished_at > NOW() - INTERVAL '1 hour') AS finished_last_hour,
-               min(created_at) FILTER (WHERE status IN ('queued', 'retryable')) AS oldest_waiting,
-               count(*) FILTER (WHERE status = 'running' AND locked_until < NOW()) AS expired_leases,
-               COALESCE(sum(yields), 0) AS total_yields
-        FROM model_jobs WHERE job_type = %s
+               min(created_at) FILTER (WHERE status IN ('queued', 'retrying')) AS oldest_waiting,
+               count(*) FILTER (WHERE status IN ('running', 'committing') AND locked_until < NOW()) AS expired_leases
+        FROM orch_jobs WHERE operation = ANY(%s)
         """,
-        [job_type],
+        [list(HEAL_OPERATIONS)],
     ) or {}
     running = fetch_all(
-        """
-        SELECT job_uid, case_uid, priority, attempts, locked_by, locked_until, started_at
-        FROM model_jobs WHERE job_type = %s AND status = 'running' ORDER BY started_at
-        """,
-        [job_type],
+        "SELECT job_uid, case_uid, gate_priority AS priority, attempts, locked_by, locked_until, started_at "
+        "FROM orch_jobs WHERE operation = ANY(%s) AND status IN ('running', 'committing') ORDER BY started_at",
+        [list(HEAL_OPERATIONS)],
     )
     outcomes = {r["outcome"]: r["n"] for r in fetch_all(
-        """
-        SELECT COALESCE(result->>'outcome', status) AS outcome, count(*) AS n
-        FROM model_jobs WHERE job_type = %s AND status IN ('completed', 'skipped') GROUP BY 1
-        """,
-        [job_type],
+        "SELECT COALESCE(result->>'outcome', status) AS outcome, count(*) AS n FROM orch_jobs "
+        "WHERE operation = ANY(%s) AND status IN ('succeeded', 'degraded') GROUP BY 1",
+        [list(HEAL_OPERATIONS)],
     )}
     return to_jsonable({
-        "job_type": job_type,
-        "by_status": {s: by_status.get(s, 0) for s in
-                      ("queued", "running", "retryable", "completed", "skipped", "permanently_failed")},
-        "waiting_by_priority": {f"p{p}": by_priority.get(p, 0) for p in (P1, P2, P3)},
+        "job_type": JOB_HEAL,
+        "by_status": by_status,
+        "waiting_by_priority": waiting,
         "outcomes": outcomes,
         "running": running,
         **recent,
     })
-
