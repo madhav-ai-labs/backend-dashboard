@@ -1,20 +1,22 @@
 """Queue, inspect and requeue the metadata-healing backlog.
 
 The ingestion pipeline flagged 99,706 review items across 40,603 cases in
-`human_review_queue`. This turns them into durable P3 jobs in `model_jobs` — one
-per case, at that case's current source version — for the healing worker to work
-through on model capacity nobody else is using.
+`human_review_queue`. This turns them into durable `metadata.heal_backlog` jobs
+(P3) through the Request Manager — one per case, at that case's current source
+version — for the orchestration AI pool to work through on model capacity nobody
+else is using.
 
 This script only ever WRITES THE QUEUE. It never calls the model and never runs a
-check itself: processing belongs to the worker inside the API process, because
+check itself: processing belongs to the AI pool inside the API process, because
 that is where the model scheduler lives, and a second process calling Ollama on
-its own would be exactly the competition the scheduler exists to prevent.
+its own would be exactly the competition the scheduler exists to prevent. The API
+process's outbox relay picks the jobs up.
 
 Order: cases whose flagged issue is on a field v1 heals (title, parties, date)
 first, high-priority items before normal ones, then the rest.
 
 Resumable and idempotent: a case that already has a healing job is skipped, and
-`model_jobs.dedupe_key` makes a double enqueue a no-op anyway. Each case commits
+the job's per-version `dedupe_key` makes a double enqueue a no-op anyway. Each case commits
 on its own, so an interrupted run loses nothing.
 
     python Backend/scripts/healing_backlog.py enqueue                 # dry run
@@ -52,7 +54,7 @@ _BACKLOG_SQL = """
     JOIN legal_cases c ON c.id = q.case_id
     WHERE q.status = 'pending'
       AND NOT EXISTS (
-          SELECT 1 FROM model_jobs j WHERE j.case_uid = c.case_uid AND j.job_type = 'metadata_heal'
+          SELECT 1 FROM orch_jobs j WHERE j.case_uid = c.case_uid AND j.operation LIKE 'metadata.%%'
       )
     GROUP BY q.case_id, c.case_uid
     HAVING %(scope_all)s OR COALESCE(bool_or(q.field_name = ANY(%(healable)s)), false)
@@ -77,7 +79,7 @@ def cmd_enqueue(args: argparse.Namespace) -> int:
     print(f"  {identity:,} with a flagged title or party issue  — queued first")
     print(f"  {healable - identity:,} with a flagged date issue")
     print(f"  {len(rows) - healable:,} flagged on other fields (their six v1 fields are still verified)")
-    already = fetch_one("SELECT count(*) AS n FROM model_jobs WHERE job_type = 'metadata_heal'")["n"]
+    already = fetch_one("SELECT count(DISTINCT case_uid) AS n FROM orch_jobs WHERE operation LIKE %s", ["metadata.%"])["n"]
     print(f"  {already:,} healing jobs already exist and are skipped")
 
     for r in rows[:5]:
@@ -116,12 +118,9 @@ def cmd_status(_: argparse.Namespace) -> int:
 
 
 def cmd_requeue(args: argparse.Namespace) -> int:
-    from Backend.healing.queue import requeue
+    from Backend.healing.queue import requeue, stats
 
-    count = fetch_one(
-        "SELECT count(*) AS n FROM model_jobs WHERE job_type = 'metadata_heal' AND status = %s",
-        [args.status],
-    )["n"]
+    count = stats()["by_status"].get(args.status, 0)
     print(f"{count:,} jobs are {args.status}.")
     if not args.apply:
         print("DRY RUN — nothing was requeued. Re-run with --apply.")

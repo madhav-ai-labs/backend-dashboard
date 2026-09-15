@@ -12,7 +12,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 import uvicorn
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 
 _BACKEND_DIR = Path(__file__).resolve().parent
@@ -35,8 +35,10 @@ from Backend.db import close_pool, init_pool
 from Backend.documents.router import router as documents_router
 from Backend.drafting.drafting_router import router as drafting_router
 from Backend.events.router import router as events_router
-from Backend.jobs.router import router as jobs_router
 from Backend.healing.router import router as healing_router
+from Backend.orchestration.contracts import OrchestrationError
+from Backend.orchestration.interactive import InteractiveRateLimitMiddleware
+from Backend.orchestration.router import router as orchestration_router
 from Backend.organizations.router import router as organizations_router
 from Backend.models import ChatRequest
 from Backend.precedent.router import router as precedent_router
@@ -64,20 +66,25 @@ async def lifespan(app: FastAPI):
         # Keep app bootable for frontend development; /admin/health/full will show DB error.
         log.error("Database pool initialization failed: %s", exc)
 
-    # Research Mode Phase 2: the healing worker drains `model_jobs` on model
-    # capacity nobody is using. It shares this process's model scheduler, which
-    # is why it runs here rather than as a separate process.
-    from Backend.healing.worker import start_worker, stop_worker
+    # Request orchestration v3: recover what a previous process left (expired
+    # leases, the queue backend, breaker state), then start the FAST / AI / HEAVY
+    # pools, outbox relay, watchdog and health probes. They share this process's
+    # model scheduler, which is why they run here — healing included.
+    from Backend.orchestration import recovery, workers
 
     try:
-        start_worker()
-    except Exception as exc:  # healing is background work; it must never stop the API booting
-        log.error("Healing worker failed to start: %s", exc)
+        recovery.recover()
+    except Exception as exc:  # recovery must never stop the API booting
+        log.error("Orchestration recovery failed: %s", exc)
+    try:
+        workers.start()
+    except Exception as exc:
+        log.error("Orchestration workers failed to start: %s", exc)
     try:
         yield
     finally:
-        # Stop taking jobs and hand back a running one before the pool closes.
-        stop_worker()
+        # Stop taking jobs and hand running ones back to the queue before the pool closes.
+        workers.stop()
         close_pool()
 
 
@@ -93,6 +100,9 @@ app = FastAPI(
 # list. Added BEFORE CORSMiddleware on purpose: Starlette makes the
 # last-added middleware outermost, and a 401 that skips the CORS layer
 # reaches the browser as an opaque CORS failure instead of a readable error.
+# Innermost of the three: runs after AuthMiddleware has resolved who is asking,
+# so the interactive rate limit is per user rather than per address.
+app.add_middleware(InteractiveRateLimitMiddleware)
 app.add_middleware(AuthMiddleware)
 
 app.add_middleware(
@@ -118,7 +128,7 @@ app.include_router(organizations_router)
 app.include_router(documents_router)
 app.include_router(drafting_router)
 app.include_router(admin_router)
-app.include_router(jobs_router)
+app.include_router(orchestration_router)
 app.include_router(healing_router)
 app.include_router(traditional_router)
 
@@ -151,8 +161,17 @@ def health():
     }
 
 
+@app.exception_handler(OrchestrationError)
+async def orchestration_error(_: Request, err: OrchestrationError):
+    """Every classified refusal or failure: its taxonomy status, a readable
+    `detail`, the structured `error`, and Retry-After where waiting helps."""
+    from Backend.orchestration.request_manager import error_response
+
+    return error_response(err)
+
+
 @app.post("/chat")
-def chat(request: ChatRequest):
+def chat(request: ChatRequest, http_request: Request = None):
     """Frontend compatibility endpoint.
 
     Maps the chat UI into normal/research/study search.
@@ -161,6 +180,16 @@ def chat(request: ChatRequest):
     NOT in auth.middleware's exempt list, so it requires a session like every
     other data route once AUTH_DISABLED is false.
     """
+    from Backend.orchestration import request_manager as rm
+
+    if not rm.enforced():
+        return _legacy_chat(request)
+    _, outcome = rm.run("search.chat", request.model_dump(mode="json"), idempotency_key=rm.idempotency_key_from(http_request))
+    return outcome.get("result") if outcome.get("result") is not None else outcome
+
+
+def _legacy_chat(request: ChatRequest):
+    """ORCHESTRATION_ENFORCED=false only."""
     start = time.time()
     try:
         result = route_query(request.mode, request.query, filters=request.filters, limit=20)

@@ -25,12 +25,18 @@ from pathlib import Path
 # the lifespan — and the lifespan starts the healing worker. A background worker
 # claiming jobs mid-suite would make the run depend on whatever is queued.
 os.environ["HEALING_WORKER_ENABLED"] = "false"
+# Healing now runs on the orchestration AI pool; keep it off for the same reason.
+os.environ["ORCHESTRATION_WORKERS_ENABLED"] = "false"
 
 _BACKEND_DIR = Path(__file__).resolve().parents[1]
 _PROJECT_ROOT = _BACKEND_DIR.parent
-for candidate in (_PROJECT_ROOT, _BACKEND_DIR):
+for candidate in (_PROJECT_ROOT, _BACKEND_DIR, _BACKEND_DIR / "scratchpad"):
     if str(candidate) not in sys.path:
         sys.path.insert(0, str(candidate))
+
+from orchestration_fixture import clean_on_exit  # noqa: E402
+
+clean_on_exit()  # the research jobs this check's requests become are removed at exit
 
 from Backend.db import fetch_all, fetch_one, init_pool
 
