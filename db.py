@@ -5,7 +5,9 @@ production service without requiring paid infrastructure.
 """
 from __future__ import annotations
 
+import contextvars
 import logging
+import threading
 from contextlib import contextmanager
 from datetime import date, datetime
 from decimal import Decimal
@@ -21,6 +23,13 @@ from Backend.config import get_settings
 log = logging.getLogger(__name__)
 _settings = get_settings()
 _pool: pool.ThreadedConnectionPool | None = None
+# psycopg2's pool raises the instant it is empty. With orchestration's worker
+# pools, relay and watchdog sharing it, a momentary burst must WAIT for a
+# connection rather than fail a job, so every checkout goes through this
+# semaphore first. Admission (orchestration/admission.py) still refuses new
+# heavy work before the pool is saturated; this only smooths what is already in.
+_slots: threading.BoundedSemaphore | None = None
+POOL_WAIT_SECONDS = 15.0
 
 
 # Session settings applied by the server at connect time, so they cost no extra
@@ -56,9 +65,10 @@ def _make_pool() -> pool.ThreadedConnectionPool:
 
 
 def init_pool() -> None:
-    global _pool
+    global _pool, _slots
     if _pool is None:
         _pool = _make_pool()
+        _slots = threading.BoundedSemaphore(_settings.db_maxconn)
         log.info("PostgreSQL pool initialized")
 
 
@@ -75,7 +85,15 @@ def get_connection():
     if _pool is None:
         init_pool()
     assert _pool is not None
-    return _pool.getconn()
+    slots = _slots
+    if slots is not None and not slots.acquire(timeout=POOL_WAIT_SECONDS):
+        raise pool.PoolError(f"connection pool exhausted (waited {POOL_WAIT_SECONDS:.0f}s)")
+    try:
+        return _pool.getconn()
+    except Exception:
+        if slots is not None:
+            slots.release()
+        raise
 
 
 def release_connection(conn, *, close: bool = False) -> None:
@@ -86,7 +104,39 @@ def release_connection(conn, *, close: bool = False) -> None:
         except Exception:
             pass
         return
-    _pool.putconn(conn, close=close)
+    try:
+        _pool.putconn(conn, close=close)
+    finally:
+        if _slots is not None:
+            try:
+                _slots.release()
+            except ValueError:  # released more than acquired: a connection from before a pool reset
+                pass
+
+
+def pool_stats() -> dict[str, int]:
+    """Connections in use and the ceiling -- what admission reads before accepting
+    heavy work, so it refuses new work before the pool is exhausted rather than after."""
+    if _pool is None:
+        return {"in_use": 0, "max": int(_settings.db_maxconn), "idle": 0}
+    in_use = len(getattr(_pool, "_used", {}) or {})
+    idle = len(getattr(_pool, "_pool", []) or [])
+    return {"in_use": in_use, "max": int(getattr(_pool, "maxconn", _settings.db_maxconn)), "idle": idle}
+
+
+# A per-execution statement timeout. Orchestration sets it around HEAVY work (a
+# corpus-wide search) so one runaway query ends as a classified `timeout` instead
+# of holding a pooled connection for minutes. Unset -- the default -- changes nothing.
+_statement_timeout_ms: contextvars.ContextVar[int | None] = contextvars.ContextVar("db_statement_timeout_ms", default=None)
+
+
+@contextmanager
+def statement_timeout(ms: int | None):
+    token = _statement_timeout_ms.set(int(ms) if ms else None)
+    try:
+        yield
+    finally:
+        _statement_timeout_ms.reset(token)
 
 
 @contextmanager
@@ -94,6 +144,11 @@ def db_cursor(commit: bool = False):
     conn = get_connection()
     try:
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            limit = _statement_timeout_ms.get()
+            if limit:
+                # LOCAL: ends with this transaction, so the pooled connection
+                # goes back without it.
+                cur.execute("SET LOCAL statement_timeout = %s", [limit])
             yield cur
         if commit:
             conn.commit()

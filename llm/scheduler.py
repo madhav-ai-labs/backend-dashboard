@@ -29,6 +29,19 @@ In-process on purpose. The healing worker is a thread in the API process so it
 shares this gate. `acquire(priority)` is the seam: moving model execution to
 another process or raising concurrency later means a different implementation
 behind the same four methods, not a redesign of the callers.
+
+Within a priority level (orchestration v3, §10 and §14) two more keys order the
+waiters, so this stays the ONE model scheduler rather than gaining a competitor:
+
+    priority  →  rank (URGENT before NORMAL inside P0)  →  organisation fair tag
+              →  user fair tag  →  arrival
+
+The fair tags come from `orchestration/fairness.py` — the same start-time fair
+queueing state the job queues use — so one organisation, user or case firing
+many requests cannot monopolise the model while others wait at the same level.
+With a single tenant, or no tags at all, the order is exactly the old arrival
+order. `should_yield` still looks at priority only: a rank or a fair tag never
+pre-empts a running generation.
 """
 from __future__ import annotations
 
@@ -59,9 +72,13 @@ class ModelBusy(TimeoutError):
 @dataclass(order=True)
 class _Ticket:
     priority: int
+    rank: int
+    org_tag: float
+    user_tag: float
     seq: int
     label: str = field(compare=False, default="")
     since: float = field(compare=False, default=0.0)
+    organization_id: int | None = field(compare=False, default=None)
 
 
 class ModelGate:
@@ -80,20 +97,26 @@ class ModelGate:
         # "a user was just here" for the first cooldown after startup.
         self._last_user_activity = float("-inf")
         self._granted = {p: 0 for p in PRIORITY_NAMES}
+        # The largest fair tag granted so far. An untagged waiter (a script, a
+        # check) queues at it, i.e. in arrival order among tagged work.
+        self._vtime = 0.0
 
     # -- acquisition -------------------------------------------------------
 
     @contextmanager
     def acquire(
-        self, priority: int = P0, *, timeout: float | None = None, label: str = ""
+        self, priority: int = P0, *, timeout: float | None = None, label: str = "",
+        rank: int = 0, fair_tags: tuple[float, float] | None = None, organization_id: int | None = None,
     ) -> Iterator[_Ticket]:
         """Hold one generation slot for the duration of the block."""
         if priority not in PRIORITY_NAMES:
             raise ValueError(f"unknown priority {priority!r}")
-        ticket = _Ticket(priority, next(self._seq), label, self._clock())
         deadline = None if timeout is None else self._clock() + timeout
 
         with self._cond:
+            org_tag, user_tag = fair_tags if fair_tags is not None else (self._vtime, self._vtime)
+            ticket = _Ticket(priority, int(rank), float(org_tag), float(user_tag), next(self._seq), label,
+                             self._clock(), organization_id)
             heapq.heappush(self._waiting, ticket)
             if priority in USER_PRIORITIES:
                 self._last_user_activity = self._clock()
@@ -110,6 +133,7 @@ class ModelGate:
             self._discard(ticket)
             self._active[ticket.seq] = ticket
             self._granted[priority] += 1
+            self._vtime = max(self._vtime, ticket.org_tag)
 
         try:
             yield ticket
@@ -174,12 +198,21 @@ class ModelGate:
                     PRIORITY_NAMES[p]: sum(1 for t in self._waiting if t.priority == p)
                     for p in PRIORITY_NAMES
                 },
+                "waiting_by_organization": _count_by_org(self._waiting),
                 "granted": {PRIORITY_NAMES[p]: n for p, n in self._granted.items()},
                 "seconds_since_user_activity": (
                     None if self._last_user_activity == float("-inf")
                     else round(now - self._last_user_activity, 1)
                 ),
             }
+
+
+def _count_by_org(tickets: list[_Ticket]) -> dict[str, int]:
+    out: dict[str, int] = {}
+    for t in tickets:
+        key = str(t.organization_id) if t.organization_id is not None else "untagged"
+        out[key] = out.get(key, 0) + 1
+    return out
 
 
 _gate: ModelGate | None = None

@@ -109,8 +109,8 @@ class Settings(BaseSettings):
     model_idle_cooldown_seconds: float = Field(default=5.0, alias="MODEL_IDLE_COOLDOWN_SECONDS")
 
     # --- Research Mode Phase 2: self-healing (healing/) ---
-    # The worker thread that drains `model_jobs`. Off stops ALL background model
-    # use; on-demand jobs still queue and wait for it.
+    # Retired: healing checks run on the orchestration AI pool now, so
+    # ORCHESTRATION_WORKERS_ENABLED is the switch. Kept so an existing .env still loads.
     healing_worker_enabled: bool = Field(default=True, alias="HEALING_WORKER_ENABLED")
     # ⚠️ Off until thresholds are calibrated against reviewed corrections. Even
     # when on, policy.py only ever auto-applies formatting-class changes to
@@ -120,10 +120,46 @@ class Settings(BaseSettings):
         default=0.98, alias="HEALING_AUTO_APPLY_FORMATTING_THRESHOLD"
     )
     healing_max_attempts: int = Field(default=3, alias="HEALING_MAX_ATTEMPTS")
-    # A running job's lease. A worker that dies stops renewing it and the job
-    # becomes claimable again after this long.
+    # Retired with the dedicated worker: leases and polling are orchestration's
+    # (60 s leases renewed by the watchdog). Kept so an existing .env still loads.
     healing_lease_seconds: int = Field(default=600, alias="HEALING_LEASE_SECONDS")
     healing_poll_seconds: float = Field(default=3.0, alias="HEALING_POLL_SECONDS")
+
+    # --- Request orchestration v3 (orchestration/) ---
+    # Off restores direct handler execution for every migrated endpoint — the
+    # rollback switch, kept for one release.
+    orchestration_enforced: bool = Field(default=True, alias="ORCHESTRATION_ENFORCED")
+    # The FAST / AI / HEAVY pools, outbox relay and watchdog. Off leaves detached
+    # jobs queued (durably) until they are turned back on.
+    orchestration_workers_enabled: bool = Field(default=True, alias="ORCHESTRATION_WORKERS_ENABLED")
+    queue_backend: str = Field(default="postgres", alias="QUEUE_BACKEND")
+    fast_workers: int = Field(default=2, alias="FAST_WORKERS")
+    ai_workers: int = Field(default=2, alias="AI_WORKERS")
+    heavy_workers: int = Field(default=2, alias="HEAVY_WORKERS")
+    # Autoscaling ceilings per pool. The AI pool can never usefully exceed the
+    # model gate's capacity; extra AI threads would only wait on it.
+    max_workers: int = Field(default=4, alias="MAX_WORKERS")
+    heavy_db_slots: int = Field(default=2, alias="HEAVY_DB_SLOTS")
+    heavy_statement_timeout_seconds: int = Field(default=240, alias="HEAVY_STATEMENT_TIMEOUT_SECONDS")
+    gpu_vram_gb: float = Field(default=8.0, alias="GPU_VRAM_GB")
+    # Ordered local models: primary first. Empty means OLLAMA_MODEL alone. A
+    # second model is optional — the ladder works with one.
+    llm_local_models: str = Field(default="", alias="LLM_LOCAL_MODELS")
+    local_model_vram_gb: str = Field(default="", alias="LOCAL_MODEL_VRAM_GB")          # JSON {"model": gb}
+    model_cost_per_1k: str = Field(default="", alias="MODEL_COST_PER_1K")              # JSON {"model": [in, out]}
+    # ⚠️ The platform-wide switch for external models. Even when on, nothing is
+    # sent without an organisation's explicit authorization (llm/governance.py).
+    external_llm_enabled: bool = Field(default=False, alias="EXTERNAL_LLM_ENABLED")
+    orchestration_plan_weights: str = Field(default="", alias="ORCHESTRATION_PLAN_WEIGHTS")          # JSON
+    orchestration_reserved_capacity: str = Field(default="", alias="ORCHESTRATION_RESERVED_CAPACITY")  # JSON
+    orchestration_urgent_plans: str = Field(default="", alias="ORCHESTRATION_URGENT_PLANS")          # JSON list
+    orchestration_abuse_threshold: int = Field(default=600, alias="ORCHESTRATION_ABUSE_THRESHOLD")
+    orchestration_queue_soft_limit: int = Field(default=2000, alias="ORCHESTRATION_QUEUE_SOFT_LIMIT")
+    orchestration_queue_hard_limit: int = Field(default=100000, alias="ORCHESTRATION_QUEUE_HARD_LIMIT")
+    # Cheap interactive reads: a generous per-user token bucket, nothing more.
+    interactive_rate_per_minute: int = Field(default=1200, alias="INTERACTIVE_RATE_PER_MINUTE")
+    health_probe_seconds: float = Field(default=30.0, alias="HEALTH_PROBE_SECONDS")
+    cost_velocity_max: float = Field(default=25.0, alias="COST_VELOCITY_MAX")
 
     @property
     def cors_origins(self) -> List[str]:

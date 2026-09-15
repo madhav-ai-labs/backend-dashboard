@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+import contextvars
 import json
 import logging
+import threading
+import time
+from contextlib import contextmanager
 from typing import Any, Iterator
 
 import httpx
@@ -36,10 +40,12 @@ CHANGES vs original:
 4. Added real token-level streaming (`stream_llm_answer` / `stream_llm_completion`)
    using Ollama's native `stream: true`, instead of the old pattern of making N
    separate full blocking calls (one per output section).
-5. Added an optional OpenAI-compatible fallback provider (Groq / Together /
-   Fireworks / etc.). Disabled by default — only activates if
-   LLM_FALLBACK_PROVIDER is configured in settings. This ports the *capability*
-   of failover from the MVP backend without hardcoding a specific vendor.
+5. An OpenAI-compatible external provider (Groq / Together / Fireworks / etc.)
+   sits behind the same interface. It is NEVER used just because it is
+   configured: since request orchestration v3 it is one rung of the model
+   ladder, offered only to an organisation that explicitly authorized sending
+   case data externally (`llm/governance.py`), with redaction and an audit event
+   before anything leaves.
 6. Connect timeout is now separate from the read timeout, so an unreachable
    Ollama instance fails in ~10s instead of hanging for the full
    LLM_TIMEOUT_SECONDS.
@@ -235,8 +241,39 @@ def _ollama_options(settings: Any, preset: StylePreset, max_tokens: int | None) 
     }
 
 
+#: The local model a routed call targets (orchestration's model ladder). A
+#: contextvar rather than a parameter so the transport signatures — which the
+#: check suites replace with fakes — stay exactly as they were.
+_model_override: contextvars.ContextVar[str | None] = contextvars.ContextVar("llm_model_override", default=None)
+
+#: Usage reported by the last Ollama response on this thread:
+#: (prompt_eval_count, eval_count, total_duration_ms).
+_usage = threading.local()
+
+
+def _set_usage(body: Any) -> None:
+    if isinstance(body, dict) and ("eval_count" in body or "prompt_eval_count" in body):
+        _usage.last = (int(body.get("prompt_eval_count") or 0), int(body.get("eval_count") or 0),
+                       int((body.get("total_duration") or 0) / 1_000_000))
+
+
+def _take_usage() -> tuple[int, int, int] | None:
+    last = getattr(_usage, "last", None)
+    _usage.last = None
+    return last
+
+
+@contextmanager
+def _using_model(model: str | None) -> Iterator[None]:
+    token = _model_override.set(model)
+    try:
+        yield
+    finally:
+        _model_override.reset(token)
+
+
 def _ollama_payload(settings: Any, system_prompt: str, user_prompt: str, *, stream: bool, preset: StylePreset, max_tokens: int | None) -> dict[str, Any]:
-    model = settings.ollama_model.strip()
+    model = (_model_override.get() or settings.ollama_model).strip()
     if not model:
         raise RuntimeError("OLLAMA_MODEL is required when using the Ollama provider")
     return {
@@ -308,7 +345,9 @@ def _call_ollama_blocking(settings: Any, system_prompt: str, user_prompt: str, *
         with httpx.Client(timeout=_ollama_timeout(settings)) as client:
             response = client.post(f"{base_url}/api/chat", json=payload)
             response.raise_for_status()
-            return _parse_ollama_response(response.json())
+            body = response.json()
+            _set_usage(body)
+            return _parse_ollama_response(body)
     except httpx.HTTPError:
         log.exception("Ollama /api/chat request failed")
         raise
@@ -336,12 +375,14 @@ def _stream_ollama(settings: Any, system_prompt: str, user_prompt: str, *, prese
                 if token:
                     yield token
                 if isinstance(chunk, dict) and chunk.get("done"):
+                    _set_usage(chunk)
                     break
 
 
 # ---------------------------------------------------------------------------
-# Optional OpenAI-compatible fallback (Groq / Together / Fireworks / etc.)
-# Only used if settings.llm_fallback_provider is configured.
+# OpenAI-compatible external provider (Groq / Together / Fireworks / etc.)
+# Reached only through the orchestration ladder, and only for an organisation
+# whose authorization `llm/governance.py` verifies on every call.
 # ---------------------------------------------------------------------------
 
 def _fallback_configured(settings: Any) -> bool:
@@ -412,99 +453,297 @@ def _stream_fallback(settings: Any, system_prompt: str, user_prompt: str, *, pre
 
 
 # ---------------------------------------------------------------------------
-# Provider dispatch (primary + optional fallback)
+# Provider dispatch — the one place the gate is taken and a model is chosen
 # ---------------------------------------------------------------------------
 
-def _generate_text(system_prompt: str, user_prompt: str, *, style: str, max_tokens: int | None, priority: int = P0) -> str:
-    settings = get_settings()
-    preset = _preset(style)
+def _job():
+    """The orchestration job this call belongs to, if any."""
+    try:
+        from Backend.orchestration.runtime import current
+    except Exception:  # pragma: no cover - orchestration unavailable
+        return None
+    return current()
+
+
+class _Route:
+    __slots__ = ("provider", "model", "dependency", "level")
+
+    def __init__(self, provider: str, model: str, dependency: str, level: int = 1):
+        self.provider = provider
+        self.model = model
+        self.dependency = dependency
+        self.level = level
+
+
+def _routes(settings: Any, ctx: Any) -> list[Any]:
     provider = (settings.llm_provider or "ollama").strip().lower()
     if provider != "ollama":
         raise RuntimeError(f"Unsupported primary LLM provider: {settings.llm_provider}")
+    if ctx is None:
+        # Outside a job (a script, a check): the configured local model, nothing
+        # else. No external provider is ever reachable from here.
+        model = settings.ollama_model.strip()
+        return [_Route("ollama", model, f"model:{model}")]
+    targets = ctx.model_targets()
+    if not targets:
+        from Backend.orchestration.contracts import OrchestrationError
 
-    # One slot for the whole call, fallback included: the scheduler exists so
-    # that nothing reaches the model without going through it.
-    with get_gate().acquire(priority, label=style):
-        try:
-            return _call_ollama_blocking(settings, system_prompt, user_prompt, preset=preset, max_tokens=max_tokens)
-        except Exception as exc:
-            if _fallback_configured(settings):
-                log.warning("Primary LLM provider failed (%s); trying configured fallback provider.", exc)
-                return _call_fallback_blocking(settings, system_prompt, user_prompt, preset=preset, max_tokens=max_tokens)
-            raise
+        raise OrchestrationError(
+            "dependency_unavailable",
+            "No AI model is available right now (the local model is down or unhealthy).",
+            retry_after_s=30.0, data={"dependency": "ollama"},
+        )
+    return targets
 
 
-def _stream_text(system_prompt: str, user_prompt: str, *, style: str, max_tokens: int | None, priority: int = P0) -> Iterator[str]:
+@contextmanager
+def _slot(ctx: Any, priority: int | None, style: str) -> Iterator[None]:
+    """The model gate, ordered by the job's priority, rank and fair-share tags."""
+    gate = get_gate()
+    if ctx is None:
+        with gate.acquire(P0 if priority is None else priority, label=style):
+            yield
+        return
+    from Backend.orchestration import control_plane
+    from Backend.orchestration.fairness import get_fair_share
+
+    tenant = ctx.tenant
+    fair = get_fair_share()
+    tags = fair.tag("gate", organization_id=tenant.organization_id, user_key=tenant.user_key,
+                    cost=ctx.profile.work_units, weight=control_plane.plan_weight(tenant.plan_type))
+    with gate.acquire(ctx.gate_priority, label=f"{ctx.op.name}:{style}", rank=ctx.gate_rank,
+                      fair_tags=(tags.org_tag, tags.user_tag), organization_id=tenant.organization_id):
+        fair.served("gate", tags, organization_id=tenant.organization_id)
+        yield
+
+
+def _breaker(ctx: Any, route: Any):
+    if ctx is None:
+        return None
+    from Backend.orchestration.breakers import get_breaker
+
+    return get_breaker(route.dependency)
+
+
+def _record(ctx: Any, route: Any, started: float, *, provider: str) -> None:
+    usage = _take_usage()
+    if ctx is None:
+        return
+    from Backend.orchestration import cost
+
+    elapsed_ms = int((time.monotonic() - started) * 1000)
+    tokens_in, tokens_out, latency = usage or (0, 0, elapsed_ms)
+    cost.record_call(model=route.model, provider=provider, tokens_in=tokens_in, tokens_out=tokens_out,
+                     latency_ms=latency or elapsed_ms)
+
+
+def _degrade_for(ctx: Any, route: Any, reasons: list[str]) -> None:
+    if ctx is None or int(route.level) <= 1:
+        return
+    ctx.degrade(route.level, "; ".join(reasons) or f"answered by {route.model}")
+
+
+def _guard_runaway(ctx: Any, user_prompt: str) -> None:
+    """§20: stop a loop before it spends the model — the same prompt hammered by one
+    caller, or a session whose prompt keeps growing. Platform work (healing) is
+    exempt: its retries are the queue's business, with backoff."""
+    if ctx is None or ctx.tenant.system:
+        return
+    from Backend.orchestration.breakers import context_growth, repeated_prompts
+
+    repeated_prompts().check_and_record(ctx.tenant.user_key, user_prompt)
+    context_growth().check_and_record(f"{ctx.tenant.user_key}:{ctx.op.name}", len(user_prompt))
+
+
+def _external_prompts(ctx: Any, system_prompt: str, user_prompt: str) -> tuple[str, str]:
+    from Backend.llm import governance
+    from Backend.orchestration.breakers import cost_velocity
+
+    cost_velocity().check(ctx.tenant.organization_id)  # paid calls only
+
+    return governance.prepare_transfer(ctx.tenant, system_prompt, user_prompt, operation=ctx.op.name,
+                                       job_id=ctx.job.get("id"))
+
+
+def _no_model(reasons: list[str]) -> Exception:
+    from Backend.orchestration.contracts import OrchestrationError
+
+    return OrchestrationError("dependency_unavailable", "No AI model is available right now. " + "; ".join(reasons),
+                              retry_after_s=30.0, data={"dependency": "ollama"})
+
+
+def _is_job_control(exc: BaseException) -> bool:
+    """Cancellation and deadlines stop the ladder; they are not model failures."""
+    return type(exc).__name__ == "JobCancelled" or getattr(exc, "code", None) in ("timeout", "cancelled")
+
+
+def _generate_text(system_prompt: str, user_prompt: str, *, style: str, max_tokens: int | None, priority: int | None = None) -> str:
     settings = get_settings()
     preset = _preset(style)
-    provider = (settings.llm_provider or "ollama").strip().lower()
-    if provider != "ollama":
-        raise RuntimeError(f"Unsupported primary LLM provider: {settings.llm_provider}")
+    ctx = _job()
+    routes = _routes(settings, ctx)
+    _guard_runaway(ctx, user_prompt)
+    reasons: list[str] = []
+    last_error: Exception | None = None
+
+    # One slot for the whole ladder: nothing reaches any model without the gate.
+    with _slot(ctx, priority, style):
+        for route in routes:
+            breaker = _breaker(ctx, route)
+            if breaker is not None and not breaker.allow():
+                reasons.append(f"{route.model} skipped: circuit open")
+                continue
+            started = time.monotonic()
+            _take_usage()
+            try:
+                if route.provider == "external":
+                    ext_system, ext_user = _external_prompts(ctx, system_prompt, user_prompt)
+                    text = _call_fallback_blocking(settings, ext_system, ext_user, preset=preset, max_tokens=max_tokens)
+                else:
+                    with _using_model(route.model if ctx is not None else None):
+                        text = _call_ollama_blocking(settings, system_prompt, user_prompt, preset=preset, max_tokens=max_tokens)
+            except PermissionError as exc:
+                reasons.append(str(exc))
+                last_error = exc
+                continue
+            except Exception as exc:
+                if ctx is None or _is_job_control(exc):
+                    raise
+                if breaker is not None:
+                    breaker.record_failure(f"{type(exc).__name__}: {exc}"[:300])
+                reasons.append(f"{route.model} failed: {type(exc).__name__}")
+                last_error = exc
+                log.warning("Model %s failed (%s); trying the next configured model if any.", route.model, exc)
+                continue
+            if breaker is not None:
+                breaker.record_success()
+            _record(ctx, route, started, provider=route.provider)
+            _degrade_for(ctx, route, reasons)
+            return text
+    if last_error is not None and not isinstance(last_error, PermissionError):
+        raise last_error
+    raise _no_model(reasons)
+
+
+def _stream_text(system_prompt: str, user_prompt: str, *, style: str, max_tokens: int | None, priority: int | None = None) -> Iterator[str]:
+    settings = get_settings()
+    preset = _preset(style)
+    ctx = _job()
+    routes = _routes(settings, ctx)
+    _guard_runaway(ctx, user_prompt)
 
     # ⚠️ The slot is held for as long as the stream is open, and released in the
     # context manager's `finally` — which runs when the generator finishes, when
-    # the consumer closes it (an SSE client disconnecting), or when it is
-    # garbage-collected. An abandoned stream therefore cannot pin the model.
-    # Nothing is acquired until the first token is requested, because a
-    # generator body does not start until then.
-    with get_gate().acquire(priority, label=style):
-        yield from _stream_text_unlocked(settings, system_prompt, user_prompt, preset=preset, max_tokens=max_tokens)
+    # the consumer closes it, or when it is garbage-collected. An abandoned stream
+    # therefore cannot pin the model. Nothing is acquired until the first token
+    # is requested, because a generator body does not start until then.
+    with _slot(ctx, priority, style):
+        yield from _stream_routes(settings, ctx, routes, system_prompt, user_prompt, preset=preset, max_tokens=max_tokens)
 
 
-def _stream_text_unlocked(settings: Any, system_prompt: str, user_prompt: str, *, preset: StylePreset, max_tokens: int | None) -> Iterator[str]:
-    yielded_any = False
-    try:
-        for token in _stream_ollama(settings, system_prompt, user_prompt, preset=preset, max_tokens=max_tokens):
-            yielded_any = True
-            yield token
-    except Exception as exc:
-        if yielded_any:
-            # Primary already sent partial output to the caller — don't restart
-            # a fallback stream on top of it (would duplicate content). Surface
-            # the error as a final inline notice instead.
-            log.warning("Primary LLM stream failed mid-stream: %s", exc)
-            yield f"\n\n[generation interrupted: {exc}]"
-            return
-        if _fallback_configured(settings):
-            log.warning("Primary LLM stream failed before first token (%s); trying fallback provider.", exc)
-            yield from _stream_fallback(settings, system_prompt, user_prompt, preset=preset, max_tokens=max_tokens)
-            return
-        raise
+def _stream_routes(settings: Any, ctx: Any, routes: list[Any], system_prompt: str, user_prompt: str, *, preset: StylePreset, max_tokens: int | None) -> Iterator[str]:
+    reasons: list[str] = []
+    last_error: Exception | None = None
+    for route in routes:
+        breaker = _breaker(ctx, route)
+        if breaker is not None and not breaker.allow():
+            reasons.append(f"{route.model} skipped: circuit open")
+            continue
+        started = time.monotonic()
+        _take_usage()
+        yielded_any = False
+        try:
+            if route.provider == "external":
+                ext_system, ext_user = _external_prompts(ctx, system_prompt, user_prompt)
+                source = _stream_fallback(settings, ext_system, ext_user, preset=preset, max_tokens=max_tokens)
+                override = None
+            else:
+                source = _stream_ollama(settings, system_prompt, user_prompt, preset=preset, max_tokens=max_tokens)
+                override = route.model if ctx is not None else None
+            try:
+                while True:
+                    # The override must be in force while the transport runs,
+                    # which for a generator is each time it is resumed.
+                    with _using_model(override):
+                        token = next(source, None)
+                    if token is None:
+                        break
+                    if ctx is not None:
+                        # An explicit cancel stops generation between tokens, and
+                        # closing the stream stops Ollama spending the GPU on it.
+                        ctx.checkpoint(heartbeat_only=True)
+                    if not yielded_any:
+                        yielded_any = True
+                        _degrade_for(ctx, route, reasons)
+                    yield token
+            finally:
+                close = getattr(source, "close", None)
+                if close:
+                    close()
+        except PermissionError as exc:
+            reasons.append(str(exc))
+            last_error = exc
+            continue
+        except Exception as exc:
+            if ctx is not None and _is_job_control(exc):
+                raise
+            if breaker is not None:
+                breaker.record_failure(f"{type(exc).__name__}: {exc}"[:300])
+            if yielded_any:
+                # Output already reached the caller — never restart another model
+                # on top of it (it would duplicate content). Surface it inline.
+                log.warning("LLM stream failed mid-stream: %s", exc)
+                yield f"\n\n[generation interrupted: {exc}]"
+                return
+            if ctx is None:
+                raise
+            reasons.append(f"{route.model} failed: {type(exc).__name__}")
+            last_error = exc
+            log.warning("Model %s failed before its first token (%s); trying the next configured model if any.", route.model, exc)
+            continue
+        if breaker is not None:
+            breaker.record_success()
+        _record(ctx, route, started, provider=route.provider)
+        return
+    if last_error is not None and not isinstance(last_error, PermissionError):
+        raise last_error
+    raise _no_model(reasons)
 
 
 # ---------------------------------------------------------------------------
 # Public API
 # ---------------------------------------------------------------------------
 
-def generate_llm_answer(query: str, evidence: list[dict[str, Any]], *, style: str = "research", priority: int = P0) -> str:
+def generate_llm_answer(query: str, evidence: list[dict[str, Any]], *, style: str = "research", priority: int | None = None) -> str:
     """Evidence-grounded answer generation. Backward-compatible entry point."""
     preset = _preset(style)
     user_prompt = _build_evidence_prompt(query, evidence)
     return _generate_text(preset.system_prompt, user_prompt, style=style, max_tokens=None, priority=priority)
 
 
-def stream_llm_answer(query: str, evidence: list[dict[str, Any]], *, style: str = "research", priority: int = P0) -> Iterator[str]:
+def stream_llm_answer(query: str, evidence: list[dict[str, Any]], *, style: str = "research", priority: int | None = None) -> Iterator[str]:
     """Evidence-grounded answer generation, streamed token-by-token."""
     preset = _preset(style)
     user_prompt = _build_evidence_prompt(query, evidence)
     yield from _stream_text(preset.system_prompt, user_prompt, style=style, max_tokens=None, priority=priority)
 
 
-def generate_llm_completion(prompt: str, *, style: str = "drafting", max_tokens: int | None = None, priority: int = P0) -> str:
+def generate_llm_completion(prompt: str, *, style: str = "drafting", max_tokens: int | None = None, priority: int | None = None) -> str:
     """Raw completion for callers that build their own complete prompt (e.g. drafting).
 
     Unlike generate_llm_answer(), this does NOT re-wrap the prompt in evidence
     formatting or a "Query: ..." template — it sends exactly what you give it,
     under the given style's system prompt.
 
-    `priority` defaults to P0: every existing caller is a person waiting on the
-    answer. Pass a lower one only for work nobody is waiting on.
+    Inside an orchestration job the gate priority is the job's, computed by the
+    platform (§14), and a `priority` passed here is ignored. Outside one it
+    defaults to P0.
     """
     preset = _preset(style)
     return _generate_text(preset.system_prompt, prompt, style=style, max_tokens=max_tokens, priority=priority)
 
 
-def stream_llm_completion(prompt: str, *, style: str = "drafting", max_tokens: int | None = None, priority: int = P0) -> Iterator[str]:
+def stream_llm_completion(prompt: str, *, style: str = "drafting", max_tokens: int | None = None, priority: int | None = None) -> Iterator[str]:
     """Raw completion, streamed token-by-token. See generate_llm_completion()."""
     preset = _preset(style)
     yield from _stream_text(preset.system_prompt, prompt, style=style, max_tokens=max_tokens, priority=priority)
