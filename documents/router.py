@@ -6,6 +6,7 @@ from fastapi import APIRouter, File, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse
 
 from Backend.config import get_settings
+from Backend.orchestration.contracts import OrchestrationError
 from Backend.documents.service import count_documents, get_document, get_document_chunks, list_documents, save_upload
 
 router = APIRouter(prefix="/documents", tags=["Documents"])
@@ -22,7 +23,7 @@ async def upload(request: Request, file: UploadFile = File(...), matter_uid: str
         except ValueError:
             raise HTTPException(status_code=400, detail="Invalid Content-Length header")
     try:
-        return await save_upload(file, matter_uid)
+        return await save_upload(file, matter_uid, idempotency_key=request.headers.get("Idempotency-Key"))
     except LookupError as exc:
         # A matter_uid that does not resolve used to fall through to matter_id
         # NULL and a 200 — so a stale or deleted uid filed the document
@@ -30,6 +31,8 @@ async def upload(request: Request, file: UploadFile = File(...), matter_uid: str
         raise HTTPException(status_code=404, detail=str(exc))
     except ValueError as exc:
         raise HTTPException(status_code=413, detail=str(exc))
+    except OrchestrationError:
+        raise  # quota / capacity: a readable 429 or 503 with Retry-After
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 

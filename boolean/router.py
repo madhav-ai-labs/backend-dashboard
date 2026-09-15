@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import time
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request
 
 from Backend.boolean.executor import boolean_search
 from Backend.models import BooleanSearchRequest
@@ -11,14 +11,28 @@ from Backend.auth.context import get_current_context
 router = APIRouter(prefix="/boolean", tags=["Boolean Search"])
 
 
-@router.post("/search")
-def search_boolean(request: BooleanSearchRequest):
+def perform_boolean_search(request: BooleanSearchRequest) -> dict:
+    """One boolean corpus search plus its learning event. What `search.boolean` runs."""
     start = time.time()
-    try:
-        ctx = get_current_context()
-        payload = boolean_search(request.query, request.filters, request.limit, request.offset)
-        payload["latency_ms"] = round((time.time() - start) * 1000, 2)
-        record_search_event(request.query, "boolean", organization_id=int(ctx["organization_id"]), user_id=int(ctx["user_id"]), metadata={"tsquery": payload.get("tsquery")})
-        return payload
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc))
+    ctx = get_current_context()
+    payload = boolean_search(request.query, request.filters, request.limit, request.offset)
+    payload["latency_ms"] = round((time.time() - start) * 1000, 2)
+    record_search_event(request.query, "boolean", organization_id=int(ctx["organization_id"]), user_id=int(ctx["user_id"]), metadata={"tsquery": payload.get("tsquery")})
+    return payload
+
+
+@router.post("/search")
+def search_boolean(request: BooleanSearchRequest, http_request: Request = None):
+    """Boolean search over the corpus — measured at ~116 s on a broad query, so it
+    runs as a HEAVY job: a heavy database slot, a statement timeout, and admission
+    that refuses before the connection pool is exhausted."""
+    from Backend.orchestration import request_manager as rm
+
+    if not rm.enforced():
+        try:
+            return perform_boolean_search(request)
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=str(exc))
+    _, outcome = rm.run("search.boolean", request.model_dump(mode="json"),
+                        idempotency_key=rm.idempotency_key_from(http_request))
+    return outcome.get("result") if outcome.get("result") is not None else outcome

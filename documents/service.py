@@ -50,7 +50,29 @@ async def _read_upload_limited(file: UploadFile, max_bytes: int) -> bytes:
     return b"".join(chunks)
 
 
-async def save_upload(file: UploadFile, matter_uid: str | None = None) -> dict[str, Any]:
+async def save_upload(file: UploadFile, matter_uid: str | None = None, *, idempotency_key: str | None = None) -> dict[str, Any]:
+    """Store the file and its document row now; extract in the background.
+
+    Storing is fast and synchronous, so the caller gets the document back at
+    once. Text extraction, chunking and the timeline/issue candidates are the
+    `documents.ingest` workflow — HEAVY work that used to hold the upload request
+    open. The response carries `workflow_id` / `job_id` to follow; the document's
+    `extraction_status` is `pending` until the workflow finishes it.
+    """
+    from Backend.orchestration import request_manager as rm
+
+    stored = await _store_upload(file, matter_uid)
+    if not rm.enforced():
+        return _legacy_ingest(stored)
+    handle = rm.submit("documents.ingest", {"document_uid": stored["document_uid"]}, idempotency_key=idempotency_key)
+    result = to_jsonable(stored)
+    result["workflow_id"] = str(handle.workflow["workflow_uid"])
+    result["job_id"] = handle.job_uid
+    result["links"] = handle.accepted()["links"]
+    return result
+
+
+async def _store_upload(file: UploadFile, matter_uid: str | None) -> dict[str, Any]:
     s = get_settings()
     ctx = get_current_context()
     # Resolved first: a bad matter_uid must fail before anything is written to
@@ -66,28 +88,60 @@ async def save_upload(file: UploadFile, matter_uid: str | None = None) -> dict[s
     path = dest_dir / f"{digest[:16]}-{safe_name}"
     path.write_bytes(content)
 
-    try:
-        text = extract_text(path, file.content_type)
-        status = "completed" if text else "empty"
-    except Exception as exc:
-        text = ""
-        status = "failed"
-        parse_error = str(exc)
-    else:
-        parse_error = None
-
-    doc_type = classify_document(safe_name, text)
     rows = execute(
         """
         INSERT INTO workspace_documents(organization_id, matter_id, uploaded_by_user_id, document_type, title, file_name, mime_type, file_size_bytes, storage_path, storage_hash, extracted_text, extraction_status, metadata)
-        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, '', 'pending', %s)
         RETURNING id, document_uid::text, organization_id, matter_id, uploaded_by_user_id, document_type, title, file_name, mime_type, file_size_bytes, storage_path, storage_hash, extraction_status, metadata, created_at, updated_at
         """,
-        [ctx["organization_id"], matter_id, ctx["user_id"], doc_type, safe_name, safe_name, file.content_type, len(content), str(path), digest, text, status, as_jsonb({"parse_error": parse_error} if parse_error else {})],
+        [ctx["organization_id"], matter_id, ctx["user_id"], classify_document(safe_name, ""), safe_name, safe_name,
+         file.content_type, len(content), str(path), digest, as_jsonb({})],
         returning=True,
     )
-    doc = rows[0]
+    return rows[0]
+
+
+# ---------------------------------------------------------------------------
+# The ingest workflow's steps (orchestration/operations/documents.py)
+# ---------------------------------------------------------------------------
+
+def _document_row(document_uid: str) -> dict[str, Any] | None:
+    ctx = get_current_context()
+    return fetch_one(
+        """
+        SELECT id, document_uid::text, organization_id, matter_id, file_name, mime_type, storage_path, extracted_text,
+               extraction_status, document_type, metadata, is_deleted
+        FROM workspace_documents WHERE document_uid = %s AND organization_id = %s
+        """,
+        [document_uid, ctx["organization_id"]],
+    )
+
+
+def extract_document(document_uid: str, *, before_commit=None) -> dict[str, Any]:
+    """Step 1: text, classification and chunks. Returns a small summary, never the text."""
+    doc = _document_row(document_uid)
+    if not doc or doc["is_deleted"]:
+        raise LookupError(f"Document {document_uid} no longer exists")
+    try:
+        text = extract_text(Path(doc["storage_path"]), doc["mime_type"])
+        status = "completed" if text else "empty"
+        parse_error = None
+    except Exception as exc:
+        text, status, parse_error = "", "failed", str(exc)
+
+    doc_type = classify_document(doc["file_name"], text)
     chunks = chunk_text(text)
+    if before_commit is not None:
+        before_commit()
+    metadata = {**(doc.get("metadata") or {}), **({"parse_error": parse_error} if parse_error else {})}
+    execute(
+        """
+        UPDATE workspace_documents SET extracted_text = %s, extraction_status = %s, document_type = %s,
+               metadata = %s, updated_at = NOW()
+        WHERE id = %s
+        """,
+        [text, status, doc_type, as_jsonb(metadata), doc["id"]],
+    )
     for c in chunks:
         execute(
             """
@@ -100,17 +154,55 @@ async def save_upload(file: UploadFile, matter_uid: str | None = None) -> dict[s
                 word_count = EXCLUDED.word_count,
                 metadata = EXCLUDED.metadata
             """,
-            [doc["id"], ctx["organization_id"], matter_id, c["chunk_index"], c["chunk_text"], c["chunk_type"], c["token_count"], c["word_count"], as_jsonb({})],
+            [doc["id"], doc["organization_id"], doc["matter_id"], c["chunk_index"], c["chunk_text"], c["chunk_type"],
+             c["token_count"], c["word_count"], as_jsonb({})],
         )
-    result = to_jsonable(doc)
-    result["chunks_created"] = len(chunks)
-    result["document_intelligence"] = {
-        "timeline_candidates": extract_timeline_candidates(text),
-        "issue_candidates": extract_issue_candidates(text),
-        "text_length": len(text),
+    return {"extraction_status": status, "document_type": doc_type, "chunks_created": len(chunks),
+            "text_length": len(text), "parse_error": parse_error}
+
+
+def timeline_candidates(document_uid: str) -> dict[str, Any]:
+    doc = _document_row(document_uid)
+    return {"timeline_candidates": extract_timeline_candidates((doc or {}).get("extracted_text") or "")}
+
+
+def issue_candidates(document_uid: str) -> dict[str, Any]:
+    doc = _document_row(document_uid)
+    return {"issue_candidates": extract_issue_candidates((doc or {}).get("extracted_text") or "")}
+
+
+def finalise_document(document_uid: str, inputs: dict[str, Any], *, before_commit=None) -> dict[str, Any]:
+    """Fan-in: record the document intelligence and tell the uploader it is ready."""
+    doc = _document_row(document_uid)
+    if not doc or doc["is_deleted"]:
+        raise LookupError(f"Document {document_uid} no longer exists")
+    extract = (inputs.get("extract") or {})
+    intelligence = {
+        "timeline_candidates": (inputs.get("timeline") or {}).get("timeline_candidates", []),
+        "issue_candidates": (inputs.get("issues") or {}).get("issue_candidates", []),
+        "text_length": extract.get("text_length", len(doc.get("extracted_text") or "")),
     }
+    if before_commit is not None:
+        before_commit()
+    metadata = {**(doc.get("metadata") or {}), "document_intelligence": intelligence}
+    execute("UPDATE workspace_documents SET metadata = %s, updated_at = NOW() WHERE id = %s",
+            [as_jsonb(metadata), doc["id"]])
+    result = to_jsonable({**{k: v for k, v in doc.items() if k not in ("extracted_text", "is_deleted")},
+                          "extraction_status": extract.get("extraction_status", doc["extraction_status"]),
+                          "document_type": extract.get("document_type", doc["document_type"]),
+                          "metadata": metadata})
+    result["chunks_created"] = extract.get("chunks_created", 0)
+    result["document_intelligence"] = intelligence
     producers.document_uploaded(result)
     return result
+
+
+def _legacy_ingest(stored: dict[str, Any]) -> dict[str, Any]:
+    """ORCHESTRATION_ENFORCED=false only: the whole ingest inline, as it used to be."""
+    uid = stored["document_uid"]
+    extract = extract_document(uid)
+    return finalise_document(uid, {"extract": extract, "timeline": timeline_candidates(uid),
+                                   "issues": issue_candidates(uid)})
 
 
 def _document_filters(matter_uid: str | None) -> tuple[str, list[Any]]:

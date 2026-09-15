@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import time
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query, Request
 
 from Backend.models import SearchRequest
 from Backend.search.research_search_service import search as run_search
@@ -12,44 +12,61 @@ from Backend.auth.context import get_current_context
 router = APIRouter(prefix="/search", tags=["Search"])
 
 
-@router.post("")
-def search_endpoint(request: SearchRequest):
+def perform_search(request: SearchRequest) -> dict:
+    """One corpus search plus its learning event. What the `search.*` operations run."""
     start = time.time()
-    try:
-        ctx = get_current_context()
-        payload = run_search(
-            request.query,
-            request.filters,
-            mode=request.mode,
-            limit=request.limit,
-            offset=request.offset,
-            include_paragraphs=request.include_paragraphs,
-        )
-        record_search_event(
-            request.query,
-            request.mode,
-            organization_id=int(ctx["organization_id"]),
-            user_id=int(ctx["user_id"]),
-            metadata={"matter_uid": request.matter_uid, "session_uid": request.session_uid},
-        )
-        payload["latency_ms"] = round((time.time() - start) * 1000, 2)
-        return payload
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc))
+    ctx = get_current_context()
+    payload = run_search(
+        request.query,
+        request.filters,
+        mode=request.mode,
+        limit=request.limit,
+        offset=request.offset,
+        include_paragraphs=request.include_paragraphs,
+    )
+    record_search_event(
+        request.query,
+        request.mode,
+        organization_id=int(ctx["organization_id"]),
+        user_id=int(ctx["user_id"]),
+        metadata={"matter_uid": request.matter_uid, "session_uid": request.session_uid},
+    )
+    payload["latency_ms"] = round((time.time() - start) * 1000, 2)
+    return payload
+
+
+def _submit(operation: str, request: SearchRequest, http_request: Request | None):
+    """Corpus search is HEAVY work: it runs as an attached job with a heavy
+    database slot and a statement timeout, through the Request Manager."""
+    from Backend.orchestration import request_manager as rm
+
+    if not rm.enforced():
+        try:
+            return perform_search(request)
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=str(exc))
+    _, outcome = rm.run(operation, request.model_dump(mode="json"),
+                        idempotency_key=rm.idempotency_key_from(http_request))
+    return outcome.get("result") if outcome.get("result") is not None else outcome
+
+
+@router.post("")
+def search_endpoint(request: SearchRequest, http_request: Request = None):
+    return _submit("search.research" if request.mode == "research" else "search.normal", request, http_request)
 
 
 @router.post("/normal")
-def normal_search(request: SearchRequest):
+def normal_search(request: SearchRequest, http_request: Request = None):
     request.mode = "normal"
     request.include_paragraphs = False if request.include_paragraphs is None else request.include_paragraphs
-    return search_endpoint(request)
+    return _submit("search.normal", request, http_request)
 
 
 @router.post("/research")
-def research_search(request: SearchRequest):
+def research_search(request: SearchRequest, http_request: Request = None):
     request.mode = "research"
     request.include_paragraphs = True
-    return search_endpoint(request)
+    return _submit("search.research", request, http_request)
 
 
 @router.get("/suggest")
