@@ -5,7 +5,7 @@ import logging
 import re
 from dataclasses import dataclass
 from typing import Any, Generator, Literal, Optional, Union
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field, field_validator
 
@@ -767,6 +767,11 @@ def _finalise_generate(prep: _GeneratePrep, content: str) -> dict[str, Any]:
     if format_resolution.confidence == format_spec.LOW:
         notes.append(format_spec.NO_COURT_FORMAT_WARNING)
 
+    # The orchestration commit point (a no-op outside a job): a Stop pressed
+    # before this line means no artifact is ever created.
+    from Backend.orchestration.runtime import call_on_job
+
+    call_on_job(lambda ctx: ctx.before_commit())
     artifact = create_artifact(
         payload.title,
         content,
@@ -810,9 +815,51 @@ def _finalise_generate(prep: _GeneratePrep, content: str) -> dict[str, Any]:
     }
 
 
+def _http_error(err) -> HTTPException:
+    """A classified orchestration error, in the `detail: {code, message}` shape the
+    studio's blocking calls already read."""
+    headers = {"Retry-After": str(max(1, int(round(err.retry_after_s))))} if err.retry_after_s else None
+    data = {k: v for k, v in err.data.items() if k != "http_status"}
+    return HTTPException(status_code=int(err.data.get("http_status", err.spec.http_status)), headers=headers,
+                         detail={**data, "code": data.get("code", err.code), "message": err.detail})
+
+
+def _run_blocking(operation: str, payload: dict[str, Any], request: Request | None) -> dict[str, Any]:
+    from Backend.orchestration import request_manager as rm
+    from Backend.orchestration.contracts import OrchestrationError
+
+    try:
+        _, outcome = rm.run(operation, payload, idempotency_key=rm.idempotency_key_from(request))
+    except OrchestrationError as err:
+        raise _http_error(err) from None
+    return outcome.get("result") if outcome.get("result") is not None else outcome
+
+
+def _stream_job(operation: str, payload: dict[str, Any], request: Request | None):
+    """Submit an attached job and answer with a live view of it.
+
+    Closing the response closes the view only: the job runs on and commits, and
+    `GET /jobs/{job_id}/events` reattaches. The first `stage` frame carries the
+    `job_id`; `POST /jobs/{job_id}/cancel` is the Stop button.
+    """
+    from Backend.orchestration import request_manager as rm
+
+    handle = rm.submit(operation, payload, idempotency_key=rm.idempotency_key_from(request))
+    return rm.sse_response(rm.stream(handle))
+
+
 @router.post("/generate")
-def generate_draft(payload: DraftRequest):
+def generate_draft(payload: DraftRequest, request: Request = None):
     """Generate a draft in one shot. The fallback for callers that cannot stream."""
+    from Backend.orchestration import request_manager as rm
+
+    if rm.enforced():
+        return _run_blocking("drafting.generate", {**payload.model_dump(mode="json"), "transport": "blocking"}, request)
+    return _legacy_generate(payload)
+
+
+def _legacy_generate(payload: DraftRequest):
+    """ORCHESTRATION_ENFORCED=false only: the pre-orchestration direct path."""
     prep = _prepare_generate(payload)
     try:
         generated = generate_llm_completion(prep.prompt, style="drafting")
@@ -840,7 +887,27 @@ _INTERRUPTED_MARKER = "[generation interrupted:"
 
 
 @router.post("/generate/stream")
-def generate_draft_stream(payload: DraftRequest):
+def generate_draft_stream(payload: DraftRequest, request: Request = None):
+    """The same generation, streamed token by token, as a durable job.
+
+    Why it exists: a draft takes two to four minutes on a local model, and
+    `POST /generate` returns nothing until it is finished — so the studio sat
+    empty and then filled instantly. Streaming lets the document type itself
+    across the whole wait.
+
+    ⚠️ **Tokens are provisional.** The artifact is created exactly once, after the
+    full buffer has arrived and been checked. **Stop** (`POST /jobs/{id}/cancel`)
+    creates nothing. A dropped connection is not a Stop: the draft is still
+    finished and saved, and the studio can resume watching it.
+    """
+    from Backend.orchestration import request_manager as rm
+
+    if rm.enforced():
+        return _stream_job("drafting.generate", payload.model_dump(mode="json"), request)
+    return _legacy_generate_stream(payload)
+
+
+def _legacy_generate_stream(payload: DraftRequest):
     """The same generation, streamed token by token.
 
     Why it exists: a draft takes two to four minutes on a local model, and
@@ -995,21 +1062,36 @@ def _commit_refine(prep: _RefinePrep, instruction: str, new_content: str,
     )
 
     version_id = new_version_id()
-    from Backend.artifacts.service import update_artifact
+    from Backend.artifacts.service import ArtifactChanged, update_artifact
+    from Backend.orchestration.contracts import OrchestrationError
+    from Backend.orchestration.runtime import call_on_job
 
-    updated = update_artifact(
-        uid,
-        content=new_content,
-        origin="refine",
-        version_id=version_id,
-        metadata={"last_refine": {
-            "instruction": instruction,
-            "version_id": version_id,
-            "rule": rule,
-            "scope": prep.scope.kind,
-            "changed_paragraphs": len(changes),
-        }},
-    )
+    # The commit point: stale check against the admitted version, then
+    # compare-and-set to COMMITTING — a Stop pressed before this wins.
+    call_on_job(lambda ctx: ctx.before_commit())
+    try:
+        updated = update_artifact(
+            uid,
+            content=new_content,
+            origin="refine",
+            version_id=version_id,
+            metadata={"last_refine": {
+                "instruction": instruction,
+                "version_id": version_id,
+                "rule": rule,
+                "scope": prep.scope.kind,
+                "changed_paragraphs": len(changes),
+            }},
+            # Compare-and-set on the text this edit was computed from: an edit the
+            # lawyer made while the model ran is never overwritten.
+            expected_content=previous,
+        )
+    except ArtifactChanged:
+        raise OrchestrationError(
+            "stale_input",
+            "The draft was edited while this refinement was running, so it was not applied over the newer text.",
+            data={"code": "stale_input"},
+        ) from None
     update_artifact_content_json(uid, {"statutory_validation": validation.as_dict()})
 
     return {
@@ -1027,8 +1109,17 @@ def _commit_refine(prep: _RefinePrep, instruction: str, new_content: str,
 
 
 @router.post("/refine")
-def refine_draft(payload: RefineRequest):
+def refine_draft(payload: RefineRequest, request: Request = None):
     """Apply an instruction to a draft and report exactly what changed."""
+    from Backend.orchestration import request_manager as rm
+
+    if rm.enforced():
+        return _run_blocking("drafting.refine", {**payload.model_dump(mode="json"), "transport": "blocking"}, request)
+    return _legacy_refine(payload)
+
+
+def _legacy_refine(payload: RefineRequest):
+    """ORCHESTRATION_ENFORCED=false only."""
     prep = _prepare_refine(payload)
 
     # A recognisable directive is applied verbatim: instant, free, and incapable
@@ -1050,7 +1141,23 @@ def refine_draft(payload: RefineRequest):
 
 
 @router.post("/refine/stream")
-def refine_draft_stream(payload: RefineRequest):
+def refine_draft_stream(payload: RefineRequest, request: Request = None):
+    """The same refinement, streamed, as a durable job.
+
+    ⚠️ **Tokens are provisional**: shown as progress, never written to the draft.
+    The artifact is touched exactly once, after the full output has arrived and
+    been measured, and only if its text is still the text the edit was computed
+    from. **Stop** leaves the document untouched; a dropped connection does not
+    stop the job. The `done` event carries the same result as `POST /refine`.
+    """
+    from Backend.orchestration import request_manager as rm
+
+    if rm.enforced():
+        return _stream_job("drafting.refine", payload.model_dump(mode="json"), request)
+    return _legacy_refine_stream(payload)
+
+
+def _legacy_refine_stream(payload: RefineRequest):
     """The same refinement, streamed.
 
     ⚠️ **Tokens are provisional.** They are accumulated in memory and shown to
@@ -1129,7 +1236,26 @@ def refine_draft_stream(payload: RefineRequest):
 
 
 @router.post("/export-pdf")
-def export_pdf(payload: ExportPdfRequest):
+def export_pdf(payload: ExportPdfRequest, request: Request = None):
+    """Render a draft to PDF — HEAVY work, run as an attached job."""
+    from Backend.orchestration import request_manager as rm
+
+    result = (_run_blocking("drafting.export_pdf", payload.model_dump(mode="json"), request) if rm.enforced()
+              else render_pdf(payload))
+    if result["status"] == "ok":
+        return FileResponse(
+            path=result["path"],
+            filename=result["filename"],
+            media_type="application/pdf",
+            headers={"Content-Disposition": f'attachment; filename="{result["filename"]}"'},
+        )
+    if result["status"] == "fallback":
+        return result
+    raise HTTPException(status_code=500, detail=result.get("message", "PDF generation failed."))
+
+
+def render_pdf(payload: ExportPdfRequest) -> dict[str, Any]:
+    """Resolve the draft and its format profile, and render. What `drafting.export_pdf` runs."""
     draft_text = payload.draft
     title = payload.title
     party_name = payload.party_name or ""
@@ -1157,17 +1283,7 @@ def export_pdf(payload: ExportPdfRequest):
         title=title, draft_text=draft_text, party_name=party_name,
         opposite_party=opposite_party, court=court, spec=format_resolution,
     )
-
-    if result["status"] == "ok":
-        return FileResponse(
-            path=result["path"],
-            filename=result["filename"],
-            media_type="application/pdf",
-            headers={"Content-Disposition": f'attachment; filename="{result["filename"]}"'},
-        )
-    if result["status"] == "fallback":
-        return result
-    raise HTTPException(status_code=500, detail=result.get("message", "PDF generation failed."))
+    return {**result, "path": str(result["path"]) if result.get("path") else result.get("path")}
 
 
 @router.post("/analyze")
@@ -1257,7 +1373,21 @@ class ReviewRequest(BaseModel):
 
 
 @router.post("/review/stream")
-def review_draft_stream(payload: ReviewRequest):
+def review_draft_stream(payload: ReviewRequest, request: Request = None):
+    """Stream an LLM review of a saved draft, as a durable job at background (P1) priority.
+
+    Deliberately its own endpoint, opened by the client AFTER the draft is
+    saved -- never chained onto generation. Findings are emitted as they parse,
+    persisted when the review completes, and keyed to the text they reviewed.
+    """
+    from Backend.orchestration import request_manager as rm
+
+    if rm.enforced():
+        return _stream_job("drafting.review", payload.model_dump(mode="json"), request)
+    return _legacy_review_stream(payload)
+
+
+def _legacy_review_stream(payload: ReviewRequest):
     """Stream an LLM review of a saved draft.
 
     Deliberately its own endpoint, opened by the client AFTER the draft is

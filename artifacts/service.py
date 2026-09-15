@@ -27,6 +27,10 @@ AUTOSAVE_KEEP = 25
 RESTORE_KEEP = 15
 
 
+class ArtifactChanged(Exception):
+    """The artifact's text is no longer what the caller last read (compare-and-set lost)."""
+
+
 def new_version_id() -> str:
     return secrets.token_hex(8)
 
@@ -200,6 +204,7 @@ def update_artifact(
     metadata: dict[str, Any] | None = None,
     origin: str = AUTOSAVE_ORIGIN,
     version_id: str | None = None,
+    expected_content: str | None = None,
 ) -> dict[str, Any] | None:
     """Write an artifact, snapshotting the state it is replacing.
 
@@ -207,10 +212,17 @@ def update_artifact(
     "refine" or "revert" for an edit the lawyer must be able to undo. The
     caller may supply `version_id` so it can quote the restore point back in its
     own response without re-reading the row.
+
+    `expected_content` makes the write a compare-and-set: it happens only if the
+    stored text is still exactly that, else `ArtifactChanged`. A refinement
+    passes the text it was computed from, so it can never overwrite an edit the
+    lawyer made while it ran.
     """
     current = get_artifact(artifact_uid)
     if not current:
         return None
+    if expected_content is not None and (current.get("content") or "") != expected_content:
+        raise ArtifactChanged(artifact_uid)
     # The column holds canonical HTML. Normalised here rather than trusted from
     # the caller, so there is no route by which markdown gets back in -- the
     # editor already sends HTML, and this catches anything else.
@@ -229,12 +241,14 @@ def update_artifact(
         """
         UPDATE workspace_artifacts
         SET title = COALESCE(%s, title), content = COALESCE(%s, content), status = COALESCE(%s, status), metadata = %s, updated_at = NOW()
-        WHERE artifact_uid = %s
+        WHERE artifact_uid = %s AND (%s::text IS NULL OR COALESCE(content, '') = %s)
         RETURNING id, artifact_uid::text, artifact_type, title, content, content_json, status, metadata, created_at, updated_at
         """,
-        [title, content, status, as_jsonb(meta), artifact_uid],
+        [title, content, status, as_jsonb(meta), artifact_uid, expected_content, expected_content],
         returning=True,
     )
+    if not rows and expected_content is not None:
+        raise ArtifactChanged(artifact_uid)
     return to_jsonable(rows[0]) if rows else None
 
 
