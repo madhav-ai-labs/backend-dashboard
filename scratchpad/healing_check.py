@@ -9,9 +9,12 @@ The properties the review brief made non-negotiable, each asserted:
     fields are still never auto-applied, and conflicts never are;
   * approving changes what readers see and **never writes `legal_cases`**;
   * revert restores the previous value; every action leaves an immutable audit row;
-  * the queue dedupes per source version, retries with backoff, reclaims dead
-    leases, refunds yields, and requeues on request;
-  * the worker never takes a job while user work holds or has just used the model.
+  * healing jobs go through the Request Manager (request orchestration v3): they
+    dedupe per source version, are promoted by a more urgent request, retry with
+    backoff, are reclaimed from dead leases, refund yields and outages, and requeue
+    on request;
+  * the AI pool never takes a healing job while user work holds or has just used
+    the model, or while the model is known to be down.
 
 Runs against one real case from the corpus. The model is faked, and so is the
 evidence window where a test needs exact passages. Self-cleaning.
@@ -28,7 +31,7 @@ from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
 
-os.environ["HEALING_WORKER_ENABLED"] = "false"
+os.environ["ORCHESTRATION_WORKERS_ENABLED"] = "false"
 
 _BACKEND_DIR = Path(__file__).resolve().parents[1]
 _PROJECT_ROOT = _BACKEND_DIR.parent
@@ -43,7 +46,12 @@ from Backend.db import db_cursor, execute, fetch_all, fetch_one, init_pool  # no
 from Backend.healing import corrections, detector, policy, queue, worker as W  # noqa: E402
 from Backend.healing import fields as F  # noqa: E402
 from Backend.llm.adapter import ModelYielded  # noqa: E402
-from Backend.llm.scheduler import P0, P1, P2, P3, ModelGate  # noqa: E402
+from Backend.llm.scheduler import P0, P1, P2, P3, ModelGate, set_gate  # noqa: E402
+from Backend.config import get_settings  # noqa: E402
+from Backend.orchestration import outbox, runtime, store, workers  # noqa: E402
+from Backend.orchestration.contracts import DependencyState, QueueClass  # noqa: E402
+from Backend.orchestration.health import get_health  # noqa: E402
+from Backend.orchestration.queues import get_queue  # noqa: E402
 from Backend.research import archive, source_version  # noqa: E402
 
 PASS = 0
@@ -78,7 +86,7 @@ CASE = fetch_one(
     WHERE c.case_title IS NOT NULL AND c.court_name IS NOT NULL
       AND EXISTS (SELECT 1 FROM legal_paragraphs p WHERE p.case_uid = c.case_uid)
       AND NOT EXISTS (SELECT 1 FROM metadata_correction_candidates m WHERE m.case_uid = c.case_uid)
-      AND NOT EXISTS (SELECT 1 FROM model_jobs j WHERE j.case_uid = c.case_uid)
+      AND NOT EXISTS (SELECT 1 FROM orch_jobs j WHERE j.case_uid = c.case_uid)
       AND NOT EXISTS (SELECT 1 FROM research_analyses r WHERE r.case_uid = c.case_uid)
     ORDER BY c.id LIMIT 1
     """
@@ -87,13 +95,33 @@ UID, CASE_ID = CASE["case_uid"], CASE["id"]
 RAW = source_version.load_raw_case(UID)
 
 
+AUDIT_MARK = fetch_one("SELECT COALESCE(max(id), 0) AS m FROM audit_events")["m"]
+
+
+def delete_jobs() -> None:
+    """Every orchestration row a healing job for this case left: jobs, their
+    workflows and requests, events, provenance, and this run's audit tail."""
+    with db_cursor(commit=True) as cur:
+        cur.execute("SELECT id, request_id, workflow_id FROM orch_jobs WHERE case_uid = %s", [UID])
+        rows = cur.fetchall()
+        jobs = [r["id"] for r in rows]
+        requests = sorted({r["request_id"] for r in rows if r["request_id"]})
+        cur.execute("DELETE FROM ai_provenance WHERE job_id = ANY(%s)", [jobs])
+        cur.execute("UPDATE orch_requests SET workflow_id = NULL WHERE id = ANY(%s)", [requests])
+        cur.execute("DELETE FROM orch_jobs WHERE id = ANY(%s)", [jobs])
+        cur.execute("DELETE FROM orch_workflows WHERE request_id = ANY(%s)", [requests])
+        cur.execute("DELETE FROM orch_requests WHERE id = ANY(%s)", [requests])
+
+
 def cleanup() -> None:
+    delete_jobs()
     with db_cursor(commit=True) as cur:
         cur.execute("SET LOCAL madhav.audit_maintenance = 'on'")
         cur.execute("DELETE FROM metadata_application_log WHERE case_uid = %s", [UID])
         cur.execute("DELETE FROM metadata_correction_candidates WHERE case_uid = %s", [UID])
-        cur.execute("DELETE FROM model_jobs WHERE case_uid = %s", [UID])
         cur.execute("DELETE FROM case_source_versions WHERE case_uid = %s", [UID])
+        cur.execute("DELETE FROM audit_events WHERE id > %s", [AUDIT_MARK])
+        cur.execute("DELETE FROM dependency_health_events WHERE detail LIKE %s", ["%healing check%"])
 
 
 def fingerprint() -> str:
@@ -407,48 +435,85 @@ try:
     check("an identity correction after an analysis makes it critical", level == archive.CRITICAL, level)
 
     # =======================================================================
-    print("\n[9] The queue")
-    execute("DELETE FROM model_jobs WHERE case_uid = %s", [UID])
+    print("\n[9] The queue — healing is an orchestration operation now")
+    delete_jobs()
     job = queue.enqueue_heal(UID, source, priority=P2)
-    check("a heal is queued", job["status"] == "queued" and job["priority"] == P2)
+    check("a heal is queued", job["status"] == "queued" and job["priority"] == P2 and job["operation"] == "metadata.heal")
     again = queue.enqueue_heal(UID, source, priority=P3)
     check("the same version is one job", again["id"] == job["id"] and again["priority"] == P2)
     promoted = queue.enqueue_heal(UID, source, priority=P1)
-    check("a more urgent request promotes it", promoted["priority"] == P1)
+    check("a more urgent request promotes it", promoted["id"] == job["id"] and promoted["priority"] == P1)
     check("P0 is refused — nobody waits on a queued job", raises(ValueError, queue.enqueue_heal, UID, source, priority=P0))
     changed = {**source, "metadata_hash": "a-different-raw-row"}
     check("a changed source is a new key, so the case is eligible again",
           queue.heal_dedupe_key(UID, changed) != queue.heal_dedupe_key(UID, source))
+    audit_row = fetch_one("SELECT count(*) AS n FROM audit_events WHERE job_id IS NULL AND request_id = %s "
+                          "AND event_type = 'AI_ANALYSIS_REQUESTED'", [fetch_one(
+                              "SELECT request_id FROM orch_jobs WHERE id = %s", [job["id"]])["request_id"]])
+    check("queuing it went through the Request Manager (audited, versioned)", audit_row["n"] == 1
+          and bool((fetch_one("SELECT version_snapshot FROM orch_jobs WHERE id = %s", [job["id"]])["version_snapshot"] or {}).get("inputs", {}).get("case")))
 
-    claimed = queue.claim("check-worker")
-    check("claim takes it and counts an attempt", claimed["id"] == job["id"] and claimed["attempts"] == 1)
-    check("a second worker cannot take the same job", queue.claim("other-worker") is None)
-    check("a failure is retryable with backoff", queue.fail(claimed, "boom") == "retryable")
-    check("and not claimable until the backoff passes", queue.claim("check-worker") is None)
-    check("backoff grows", queue.backoff_seconds(1) < queue.backoff_seconds(2) < queue.backoff_seconds(3))
+    outbox.deliver_batch()
+    item = get_queue().pop("ai", max_gate_priority=3)
+    check("the relay puts it on the AI queue", item is not None and item.job_id == job["id"],
+          f"{item} vs {job['id']} status={fetch_one('SELECT status FROM orch_jobs WHERE id = %s', [job['id']])}")
+    claimed = store.claim(job["id"], "check-worker", 60, deadline_s=None)
+    check("claim takes it and counts an attempt", claimed and claimed["attempts"] == 1)
+    check("a second worker cannot take the same job", store.claim(job["id"], "other-worker", 60, deadline_s=None) is None)
+    execute("UPDATE orch_jobs SET status = 'queued', locked_by = NULL, attempts = 0 WHERE id = %s", [job["id"]])
 
-    execute("UPDATE model_jobs SET next_attempt_at = NOW() WHERE id = %s", [job["id"]])
-    c2 = queue.claim("check-worker")
-    queue.release(c2, yielded=True)
-    row = fetch_one("SELECT status, attempts, yields FROM model_jobs WHERE id = %s", [job["id"]])
-    check("yielding refunds the attempt", row == {"status": "queued", "attempts": 1, "yields": 1}, str(row))
+    real_run = W.run_heal_job
 
-    c3 = queue.claim("check-worker")
-    execute("UPDATE model_jobs SET locked_until = NOW() - INTERVAL '1 minute' WHERE id = %s", [job["id"]])
-    c4 = queue.claim("rescuer")
-    check("an expired lease is reclaimed by another worker", c4 and c4["id"] == job["id"] and c4["locked_by"] == "rescuer")
-    execute("UPDATE model_jobs SET locked_until = NOW() - INTERVAL '1 minute' WHERE id = %s", [job["id"]])
-    queue.claim("rescuer-2")
-    final = fetch_one("SELECT status, last_error FROM model_jobs WHERE id = %s", [job["id"]])
+    def run_with(runner):
+        W.run_heal_job = runner
+        try:
+            return runtime.execute_job(job["id"], "check-worker")
+        finally:
+            W.run_heal_job = real_run
+
+    def boom(*a, **k):
+        raise RuntimeError("boom")
+
+    check("a failure is retried with backoff", run_with(boom) == "retrying"
+          and queue.latest_for_case(UID)["status"] == "retryable")
+    delivered_now = outbox.deliver_batch()
+    check("and not claimable until the backoff passes", delivered_now == 0 and not get_queue().contains(job["id"]),
+          f"delivered {delivered_now}")
+    check("backoff grows", runtime._backoff_s(1) < runtime._backoff_s(3) * 0.34 * 3 + 1e-9
+          and runtime.BACKOFF_BASE_S * 0.5 <= runtime._backoff_s(1) <= runtime.BACKOFF_BASE_S * 1.5)
+
+    def yielded(*a, **k):
+        raise ModelYielded("user arrived")
+
+    attempts_before = fetch_one("SELECT attempts FROM orch_jobs WHERE id = %s", [job["id"]])["attempts"]
+    check("yielding hands the job back", run_with(yielded) == "yielded")
+    row = fetch_one("SELECT status, attempts FROM orch_jobs WHERE id = %s", [job["id"]])
+    check("and refunds the attempt", row == {"status": "queued", "attempts": attempts_before}, str(row))
+
+    def down(*a, **k):
+        raise W.ModelUnavailable("model unreachable: refused")
+
+    check("an outage defers the job", run_with(down) == "deferred")
+    row = fetch_one("SELECT attempts, next_attempt_at > NOW() + INTERVAL '60 seconds' AS later FROM orch_jobs WHERE id = %s",
+                    [job["id"]])
+    check("without spending an attempt, and not for a while", row["attempts"] == attempts_before and row["later"], str(row))
+
+    execute("UPDATE orch_jobs SET attempts = max_attempts - 1 WHERE id = %s", [job["id"]])
+    store.claim(job["id"], "dead-worker", 60, deadline_s=None)
+    execute("UPDATE orch_jobs SET locked_until = NOW() - INTERVAL '1 minute' WHERE id = %s", [job["id"]])
+    workers.watchdog_pass()
+    final = queue.latest_for_case(UID)
     check("a lease that expires on the final attempt ends the job, not loops it",
-          final["status"] == "permanently_failed" and "lease expired" in (final["last_error"] or ""), str(final))
+          final["status"] == "permanently_failed" and final["orchestration_status"] == "dead_letter", str(final["status"]))
 
     check("requeue refuses to requeue everything", raises(ValueError, queue.requeue))
     back = queue.requeue(status="permanently_failed", case_uid=UID)
     check("requeue brings a failed job back with attempts reset",
           len(back) == 1 and back[0]["status"] == "queued" and back[0]["attempts"] == 0)
-    c5 = queue.claim("check-worker")
-    queue.complete(c5, status="completed", result={"outcome": "no_discrepancy"})
+
+    check("a completed check is recorded as completed",
+          run_with(lambda *a, **k: ("completed", {"outcome": "no_discrepancy"})) == "succeeded"
+          and queue.latest_for_case(UID)["status"] == "completed")
     cached = queue.enqueue_heal(UID, source, priority=P2)
     check("a completed job is the cached answer — not re-run", cached["status"] == "completed")
     check("unless a user asks", queue.enqueue_heal(UID, source, priority=P1, requeue_finished=True)["status"] == "queued")
@@ -457,7 +522,7 @@ try:
 
     # =======================================================================
     print("\n[10] The job, for real")
-    execute("DELETE FROM model_jobs WHERE case_uid = %s", [UID])
+    delete_jobs()
     detector.evidence_window = lambda _uid: window(f"IN THE HIGH COURT ... {proposed_title} ... Petitioner", CLOSING)
     real_current = W._current_values
     W._current_values = lambda _uid: {**{f: None for f in F.HEALABLE_FIELDS}, "case_title": "Fixture Holdings Pvt vs Testland"}
@@ -466,14 +531,14 @@ try:
              + '", "confidence": 0.91, "reason": "The cause title reads so."}]}')
     try:
         job = queue.enqueue_heal(UID, source, priority=P2)
-        claimed = queue.claim("check-worker")
-        status, result = W.run_heal_job(claimed, generate=Model(reply))
+        job_like = {"case_uid": UID, "dedupe_key": job["dedupe_key"], "priority": P2, "job_uid": job["job_uid"]}
+        status, result = W.run_heal_job(job_like, generate=Model(reply))
         check("a discrepancy the judgment supports is proposed", status == "completed" and result["outcome"] == "proposals",
               str(result.get("outcome")))
         created = result["corrections"]
         check("as a pending correction", created and created[0]["status"] == "pending", str(created))
 
-        stale_job = {**claimed, "dedupe_key": "heal:" + UID + ":old:old"}
+        stale_job = {**job_like, "dedupe_key": "heal:" + UID + ":old:old"}
         status, result = W.run_heal_job(stale_job, generate=Model(reply))
         check("a job for a version that no longer exists is skipped",
               status == "skipped" and result["outcome"] == "superseded_by_new_version")
@@ -481,74 +546,84 @@ try:
         m = Model()
         m.raise_with = httpx.ConnectError("Connection refused")
         check("an unreachable model is 'unavailable', not a failure",
-              raises(W.ModelUnavailable, W.run_heal_job, claimed, generate=m))
+              raises(W.ModelUnavailable, W.run_heal_job, job_like, generate=m))
+
+        # End to end through the executor: the proposal is audited with provenance.
+        execute("DELETE FROM metadata_correction_candidates WHERE case_uid = %s AND status = 'pending'", [UID])
+        import Backend.llm.adapter as adapter_module
+
+        real_bg = adapter_module.generate_background_completion
+        adapter_module.generate_background_completion = Model(reply)
+        try:
+            ended = runtime.execute_job(job["id"], "check-worker")
+        finally:
+            adapter_module.generate_background_completion = real_bg
+        check("the metadata.heal job succeeds through the runtime", ended == "succeeded", ended)
+        check("its result names the proposal", (queue.latest_for_case(UID)["result"] or {}).get("outcome") == "proposals")
+        check("and an AI provenance row links the job to its evidence", fetch_one(
+            "SELECT count(*) AS n FROM ai_provenance WHERE job_id = %s AND result_type = 'heal_check'", [job["id"]])["n"] == 1)
     finally:
         W._current_values = real_current
         detector.evidence_window = real_window
 
     # =======================================================================
-    print("\n[11] The worker takes only what the model can spare")
-    execute("DELETE FROM model_jobs WHERE case_uid = %s", [UID])
+    print("\n[11] The AI pool takes healing work only when the model can spare it")
+    delete_jobs()
     gate = ModelGate(1)
-    outcomes: list[str] = []
+    set_gate(gate)
+    settings = get_settings()
+    real_cooldown = settings.model_idle_cooldown_seconds
+    settings.model_idle_cooldown_seconds = 0.4
+    pool = workers.Pool(SimpleNamespace(stop_event=threading.Event()), QueueClass.AI, 1, max_size=1)
+    try:
+        heal = queue.enqueue_heal(UID, source, priority=P2)
+        outbox.deliver_batch()
 
-    def runner_ok(job):
-        outcomes.append("ran")
-        return "completed", {"outcome": "no_discrepancy"}
+        holding = threading.Event()
+        release_it = threading.Event()
 
-    wk = W.HealingWorker(gate=gate, runner=runner_ok, poll_seconds=0.05, cooldown_seconds=0.4, worker_id="check")
-    queue.enqueue_heal(UID, source, priority=P2)
+        def user_request():
+            with gate.acquire(P0):
+                holding.set()
+                release_it.wait(3)
 
-    holding = threading.Event()
-    release_it = threading.Event()
+        t = threading.Thread(target=user_request)
+        t.start()
+        holding.wait(2)
+        check("while a user generation runs, the pool takes no P2 work", pool._pop(None) is None)
+        release_it.set()
+        t.join()
+        check("nor in the cooldown just after it", pool._pop(None) is None)
+        health = get_health()
+        time.sleep(0.45)
+        health.set("ollama", DependencyState.UNAVAILABLE, "healing check")
+        check("nor while the model is known to be down", pool._pop(None) is None)
+        health.set("ollama", DependencyState.AVAILABLE, "restored by healing check")
+        taken = pool._pop(None)
+        check("once the model has been idle, it takes the job", taken is not None and taken.job_id == heal["id"],
+              f"{taken} vs {heal['id']} {heal['status']}")
 
-    def user_request():
-        with gate.acquire(P0):
-            holding.set()
-            release_it.wait(3)
+        def slow(job_like, **kw):
+            for _ in range(60):
+                time.sleep(0.05)
+                runtime.current().checkpoint()
+            return "completed", {}
 
-    t = threading.Thread(target=user_request)
-    t.start()
-    holding.wait(2)
-    check("while a user generation runs, the worker takes nothing", wk.tick() == "model_busy" and not outcomes)
-    release_it.set()
-    t.join()
-    check("nor in the cooldown just after it", wk.tick() == "model_busy" and not outcomes)
-    time.sleep(0.45)
-    check("once the model has been idle, it works", wk.tick() == "completed" and outcomes == ["ran"])
-
-    def runner_yield(job):
-        raise ModelYielded("user arrived")
-
-    queue.requeue(case_uid=UID, status="completed")
-    wk.runner = runner_yield
-    time.sleep(0.45)
-    check("a yielded job goes back in the queue", wk.tick() == "yielded"
-          and fetch_one("SELECT status, attempts FROM model_jobs WHERE case_uid = %s", [UID]) == {"status": "queued", "attempts": 0})
-
-    def runner_down(job):
-        raise W.ModelUnavailable("model unreachable: refused")
-
-    wk.runner = runner_down
-    check("an outage defers without spending an attempt", wk.tick() == "deferred"
-          and fetch_one("SELECT attempts FROM model_jobs WHERE case_uid = %s", [UID])["attempts"] == 0)
-    check("and pauses the worker", wk.tick() == "paused")
-    wk.paused_until = 0
-
-    def runner_slow(job):
-        time.sleep(1.2)
-        return "completed", {}
-
-    execute("UPDATE model_jobs SET next_attempt_at = NOW() WHERE case_uid = %s", [UID])
-    wk.runner = runner_slow
-    thread = threading.Thread(target=wk.tick)
-    time.sleep(0.45)
-    thread.start()
-    time.sleep(0.3)
-    wk.stop(timeout=0.1)
-    thread.join()
-    row = fetch_one("SELECT status FROM model_jobs WHERE case_uid = %s", [UID])
-    check("a job still running at shutdown is handed back, not completed late", row["status"] == "queued", str(row))
+        W.run_heal_job = slow
+        runner = threading.Thread(target=runtime.execute_job, args=(heal["id"], "check-worker"))
+        runner.start()
+        time.sleep(0.4)
+        runtime.shutdown_in_process("check shutdown")
+        runner.join(10)
+        W.run_heal_job = real_run
+        row = fetch_one("SELECT status, attempts FROM orch_jobs WHERE id = %s", [heal["id"]])
+        check("a job still running at shutdown is handed back, not completed late",
+              row["status"] == "queued" and row["attempts"] == 0, str(row))
+    finally:
+        W.run_heal_job = real_run
+        settings.model_idle_cooldown_seconds = real_cooldown
+        set_gate(None)
+        get_queue().clear()
 
     # =======================================================================
     print("\n[12] The review API")

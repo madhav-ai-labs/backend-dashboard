@@ -25,6 +25,10 @@ for candidate in (_PROJECT_ROOT, _BACKEND_DIR):
     if str(candidate) not in sys.path:
         sys.path.insert(0, str(candidate))
 
+from orchestration_fixture import clean_on_exit  # noqa: E402
+
+clean_on_exit()  # the jobs this suite's requests become are removed at exit
+
 from Backend.drafting import format_spec, statutory  # noqa: E402
 from Backend.drafting.analyzer import analyze_draft  # noqa: E402
 from Backend.drafting.drafting_router import (  # noqa: E402

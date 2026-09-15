@@ -38,6 +38,10 @@ for candidate in (_PROJECT_ROOT, _BACKEND_DIR):
     if str(candidate) not in sys.path:
         sys.path.insert(0, str(candidate))
 
+from orchestration_fixture import clean_on_exit  # noqa: E402
+
+clean_on_exit()  # the jobs this suite's requests become are removed at exit
+
 from Backend.db import as_jsonb, db_cursor, execute, fetch_all, fetch_one, init_pool  # noqa: E402
 from Backend.llm.scheduler import P0, P1  # noqa: E402
 from Backend.research import archive, service, source_version  # noqa: E402
@@ -332,7 +336,12 @@ try:
     check("an unknown case is a 404", client.get("/research/archive/no-such-case/key-points/versions").status_code == 404)
     r = client.post("/research", json={"query": "Key Points", "case_uid": CASE, "preset": "key-points",
                                        "priority": "urgent"})
-    check("a client cannot invent a priority", r.status_code == 422, f"HTTP {r.status_code}")
+    # Priority is computed by the platform (orchestration §14): the field no longer
+    # exists, so a client sending one is ignored rather than obeyed.
+    job = fetch_one("SELECT priority_class, gate_rank FROM orch_jobs WHERE job_uid::text = %s",
+                    [r.json().get("job_id")]) if r.status_code == 200 else None
+    check("a client cannot invent a priority", job is not None and job["priority_class"] != "urgent",
+          f"HTTP {r.status_code}, {job}")
 
     print("\n[13] Cost, and the original judgment")
     t0 = time.perf_counter()
