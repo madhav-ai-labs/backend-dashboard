@@ -27,6 +27,10 @@ for candidate in (_PROJECT_ROOT, _BACKEND_DIR):
     if str(candidate) not in sys.path:
         sys.path.insert(0, str(candidate))
 
+from orchestration_fixture import clean_on_exit  # noqa: E402
+
+clean_on_exit()  # the jobs this suite's requests become are removed at exit
+
 from fastapi.testclient import TestClient  # noqa: E402
 
 from Backend.artifacts import service as artifacts  # noqa: E402
@@ -162,11 +166,12 @@ def start_live_server() -> LiveServer:
     return LiveServer()
 
 
-def abort_after(live: LiveServer, uid: str, instruction: str, *, want_tokens: int) -> dict:
-    """Stream until `want_tokens` have arrived, then drop the connection."""
+def abort_after(live: LiveServer, uid: str, instruction: str, *, want_tokens: int, cancel: bool = False) -> dict:
+    """Stream until `want_tokens` have arrived, then drop the connection — or,
+    with `cancel`, press Stop (`POST /jobs/{id}/cancel`) and read on to the end."""
     import httpx
 
-    seen = {"tokens": 0, "done": False}
+    seen = {"tokens": 0, "done": False, "job_id": None, "error": None}
     name: str | None = None
     try:
         with httpx.Client(timeout=30.0) as http:
@@ -176,14 +181,24 @@ def abort_after(live: LiveServer, uid: str, instruction: str, *, want_tokens: in
                     if line.startswith("event: "):
                         name = line[7:].strip()
                     elif line.startswith("data: "):
+                        data = json.loads(line[6:])
+                        if name == "stage" and data.get("job_id"):
+                            seen["job_id"] = data["job_id"]
                         if name == "token":
                             seen["tokens"] += 1
                         if name == "done":
                             seen["done"] = True
-                        if seen["tokens"] >= want_tokens:
-                            # Hard close: this is the disconnect under test.
-                            response.close()
-                            break
+                        if name == "error":
+                            seen["error"] = data
+                        if seen["tokens"] >= want_tokens and not seen.get("stopped"):
+                            if cancel and seen["job_id"]:
+                                http.post(f"{live.base}/jobs/{seen['job_id']}/cancel")
+                                seen["stopped"] = True
+                                continue
+                            if not cancel:
+                                # Hard close: this is the disconnect under test.
+                                response.close()
+                                break
     except Exception:
         # A torn-down read is the expected outcome here, not a failure.
         pass
@@ -267,41 +282,57 @@ try:
 
     # ── Cancellation needs a real socket ────────────────────────────────
     #
-    # `TestClient` runs the app in a portal thread and `response.close()` only
-    # stops the client reading -- the generator runs happily to completion and
-    # commits. That is an artifact of the test harness, not of the product: a
-    # real ASGI server closes the generator when the peer goes away, which is
-    # what raises GeneratorExit at the `yield` and skips the commit.
-    #
-    # So these two cases run against a real uvicorn on a loopback port, in this
-    # same process, so the scripted model is still in effect. Testing them
-    # through TestClient would have proved nothing about deployment.
-    print("\n[6] Client cancellation mid-stream persists NOTHING")
+    # These run against a real uvicorn on a loopback port, in this same process
+    # (so the scripted model is still in effect): `TestClient` cannot model a
+    # peer going away.
+    print("\n[6] Stop mid-stream persists NOTHING")
     live = start_live_server()
     try:
         uid = new_draft()
         drafting_router.stream_llm_completion = scripted(REFINED, delay=0.05)
-        seen = abort_after(live, uid, "Add that the applicant is a local resident",
-                           want_tokens=2)
+        seen = abort_after(live, uid, "Add that the applicant is a local resident", want_tokens=2, cancel=True)
         check("tokens had begun to arrive", seen["tokens"] >= 1, f"{seen['tokens']} tokens")
-        check("the client hung up before the end", not seen["done"])
-        time.sleep(0.8)  # let the server-side generator unwind
+        check("the stream ends with a cancelled error, not done",
+              not seen["done"] and (seen["error"] or {}).get("code") == "cancelled", str(seen["error"]))
+        time.sleep(0.5)
         stored = artifacts.get_artifact(uid)
-        check("the draft is byte-identical to before the refinement",
-              stored["content"] == DRAFT)
-        check("no partial revision was saved",
-              not ((stored.get("metadata") or {}).get("versions") or []))
-        check("and no half-written sentence leaked in",
-              "resident of this district" not in stored["content"])
+        check("the draft is byte-identical to before the refinement", stored["content"] == DRAFT)
+        check("no partial revision was saved", not ((stored.get("metadata") or {}).get("versions") or []))
+        check("and no half-written sentence leaked in", "resident of this district" not in stored["content"])
 
-        print("\n[7] Disconnecting at the very first event is equally safe")
+        print("\n[7] A dropped connection is NOT a Stop: the refinement still lands, once")
         uid = new_draft()
-        drafting_router.stream_llm_completion = scripted(REFINED, delay=0.05)
-        abort_after(live, uid, "Add that the applicant is a local resident", want_tokens=0)
-        time.sleep(0.8)
+        drafting_router.stream_llm_completion = scripted(REFINED, delay=0.02)
+        seen = abort_after(live, uid, "Add that the applicant is a local resident", want_tokens=1)
+        check("the client hung up before the end", not seen["done"])
+        deadline = time.monotonic() + 20
         stored = artifacts.get_artifact(uid)
-        check("nothing was written", stored["content"] == DRAFT)
-        check("no version exists", not ((stored.get("metadata") or {}).get("versions") or []))
+        while stored["content"] == DRAFT and time.monotonic() < deadline:
+            time.sleep(0.2)
+            stored = artifacts.get_artifact(uid)
+        check("the job ran on and committed the refinement", stored["content"] != DRAFT)
+        versions = [v for v in ((stored.get("metadata") or {}).get("versions") or []) if v.get("origin") == "refine"]
+        check("exactly one restore point was recorded", len(versions) == 1, str(len(versions)))
+
+        print("\n[7b] A refinement never overwrites an edit made while it ran")
+        uid = new_draft()
+        drafting_router.stream_llm_completion = scripted(REFINED, delay=0.08)
+        edited = DRAFT + "\n\nThe lawyer's own later paragraph."
+        import threading
+
+        def edit_midway():
+            time.sleep(0.6)
+            artifacts.update_artifact(uid, content=edited)
+
+        editor = threading.Thread(target=edit_midway)
+        editor.start()
+        seen = abort_after(live, uid, "Add that the applicant is a local resident", want_tokens=10_000)
+        editor.join()
+        stored = artifacts.get_artifact(uid)
+        check("the stream reports the draft changed, not done",
+              not seen["done"] and (seen["error"] or {}).get("code") == "stale_input", str(seen["error"]))
+        check("the lawyer's edit is what the draft holds", "later paragraph" in stored["content"]
+              and "resident of this district" not in stored["content"])
     finally:
         live.stop()
 

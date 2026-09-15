@@ -6,9 +6,12 @@ then filling at once. That makes two things matter here:
 
 * **Tokens arrive incrementally.** A stream that buffers and emits once is
   indistinguishable from the endpoint it replaces, and the typing never happens.
-* **The artifact is created exactly once, after the whole buffer arrives.** A
-  cancelled or dropped stream must leave **no orphan row** — half a pleading
-  saved under a real uid is worse than no pleading at all.
+* **The artifact is created exactly once, after the whole buffer arrives.** An
+  explicit Stop must leave **no orphan row** — half a pleading saved under a real
+  uid is worse than no pleading at all.
+* **A dropped connection is not a Stop** (request orchestration v3). The stream
+  is a view of a durable job: navigating away lets the draft finish and be saved
+  once, and a returning studio reattaches to it.
 
 Plus two failure modes the blocking endpoint never had to think about: an empty
 stream, and `llm/adapter._stream_text` reporting a mid-stream provider failure by
@@ -32,6 +35,10 @@ _PROJECT_ROOT = _BACKEND_DIR.parent
 for candidate in (_PROJECT_ROOT, _BACKEND_DIR):
     if str(candidate) not in sys.path:
         sys.path.insert(0, str(candidate))
+
+from orchestration_fixture import clean_on_exit  # noqa: E402
+
+clean_on_exit()  # the jobs this suite's requests become are removed at exit
 
 from fastapi.testclient import TestClient  # noqa: E402
 
@@ -181,10 +188,12 @@ class LiveServer:
             time.sleep(0.1)
         raise RuntimeError("live server did not start")
 
-    def abort_after(self, *, want_tokens: int) -> dict:
+    def abort_after(self, *, want_tokens: int, cancel: bool = False) -> dict:
+        """Read until `want_tokens` tokens, then drop the connection — or, with
+        `cancel`, press Stop (`POST /jobs/{id}/cancel`) and read on to the end."""
         import httpx
 
-        seen = {"tokens": 0, "done": False}
+        seen = {"tokens": 0, "done": False, "job_id": None, "error": None}
         name: str | None = None
         try:
             with httpx.Client(timeout=30.0) as http:
@@ -194,13 +203,23 @@ class LiveServer:
                         if line.startswith("event: "):
                             name = line[7:].strip()
                         elif line.startswith("data: "):
+                            data = json.loads(line[6:])
+                            if name == "stage" and data.get("job_id"):
+                                seen["job_id"] = data["job_id"]
                             if name == "token":
                                 seen["tokens"] += 1
                             if name == "done":
                                 seen["done"] = True
-                            if seen["tokens"] >= want_tokens:
-                                response.close()
-                                break
+                            if name == "error":
+                                seen["error"] = data
+                            if seen["tokens"] >= want_tokens and not seen.get("stopped"):
+                                if cancel and seen["job_id"]:
+                                    http.post(f"http://127.0.0.1:{self.port}/jobs/{seen['job_id']}/cancel")
+                                    seen["stopped"] = True
+                                    continue
+                                if not cancel:
+                                    response.close()
+                                    break
         except Exception:
             pass  # a torn-down read is the expected outcome here
         return seen
@@ -208,6 +227,16 @@ class LiveServer:
     def stop(self) -> None:
         self._server.should_exit = True
         self._thread.join(timeout=10)
+
+
+def wait_for(predicate, timeout_s: float):
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        value = predicate()
+        if value:
+            return value
+        time.sleep(0.2)
+    return predicate()
 
 
 real_stream = drafting_router.stream_llm_completion
@@ -306,21 +335,36 @@ try:
     check("it 400s rather than opening a stream", res.status_code == 400, str(res.status_code))
     check("and no artifact row was created", not created_rows())
 
-    print("\n[8] Cancelling mid-stream creates NOTHING")
+    print("\n[8] Stop mid-stream creates NOTHING")
     live = LiveServer()
     try:
         drafting_router.stream_llm_completion = scripted(DRAFT, delay=0.08)
-        seen = live.abort_after(want_tokens=2)
+        seen = live.abort_after(want_tokens=2, cancel=True)
         check("tokens had begun to arrive", seen["tokens"] >= 1, f"{seen['tokens']} tokens")
-        check("the client hung up before the end", not seen["done"])
-        time.sleep(1.0)  # let the server-side generator unwind
+        check("the first stage frame carried the job id", bool(seen["job_id"]))
+        check("the stream ends with a cancelled error, not done",
+              not seen["done"] and (seen["error"] or {}).get("code") == "cancelled", str(seen["error"]))
+        time.sleep(0.5)
         check("no artifact row exists", not created_rows(), str(len(created_rows())))
 
-        print("\n[9] Disconnecting before the first token is equally safe")
-        drafting_router.stream_llm_completion = scripted(DRAFT, delay=0.08)
-        live.abort_after(want_tokens=0)
-        time.sleep(1.0)
-        check("still no artifact row", not created_rows())
+        print("\n[9] A dropped connection is NOT a Stop: the draft still finishes, once")
+        drafting_router.stream_llm_completion = scripted(DRAFT, delay=0.02)
+        seen = live.abort_after(want_tokens=2)
+        check("the client hung up before the end", not seen["done"])
+        rows = wait_for(lambda: created_rows(), 20)
+        check("the job ran on and created exactly one artifact", len(rows or []) == 1, str(len(rows or [])))
+        check("holding the full draft", bool(rows) and artifacts.get_artifact(rows[0]["u"])["content"] == DRAFT.strip())
+        import httpx
+
+        replay = httpx.get(f"http://127.0.0.1:{live.port}/jobs/{seen['job_id']}/events", timeout=10).text
+        check("reattaching to the job replays it to done", "event: done" in replay)
+        cleanup()
+
+        drafting_router.stream_llm_completion = scripted(DRAFT, delay=0.02)
+        seen = live.abort_after(want_tokens=0)
+        rows = wait_for(lambda: created_rows(), 20)
+        check("disconnecting before the first token is not a Stop either", len(rows or []) == 1)
+        cleanup()
     finally:
         live.stop()
 

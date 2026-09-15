@@ -30,6 +30,10 @@ for candidate in (_PROJECT_ROOT, _BACKEND_DIR):
     if str(candidate) not in sys.path:
         sys.path.insert(0, str(candidate))
 
+from orchestration_fixture import clean_on_exit  # noqa: E402
+
+clean_on_exit()  # the jobs this suite's requests become are removed at exit
+
 from fastapi.testclient import TestClient  # noqa: E402
 
 from Backend.artifacts import service as artifacts  # noqa: E402
@@ -171,20 +175,34 @@ class LiveServer:
             time.sleep(0.1)
         raise RuntimeError("live server did not start")
 
-    def abort_after(self, uid: str, *, want_events: int) -> int:
+    def abort_after(self, uid: str, *, want_events: int, cancel: bool = False) -> dict:
+        """Read `want_events` frames, then drop the connection — or, with
+        `cancel`, press Stop (`POST /jobs/{id}/cancel`) and read on to the end."""
         import httpx
 
-        seen = 0
+        seen = {"events": 0, "job_id": None, "last": None, "stopped": False}
+        name = None
         try:
             with httpx.Client(timeout=30.0) as http:
                 with http.stream("POST", f"http://127.0.0.1:{self.port}/drafting/review/stream",
                                  json={"artifact_uid": uid}) as response:
                     for line in response.iter_lines():
+                        if line.startswith("event: "):
+                            name = line[7:].strip()
                         if line.startswith("data: "):
-                            seen += 1
-                            if seen >= want_events:
-                                response.close()
-                                break
+                            data = json.loads(line[6:])
+                            seen["events"] += 1
+                            seen["last"] = (name, data)
+                            if name == "stage" and data.get("job_id"):
+                                seen["job_id"] = data["job_id"]
+                            if seen["events"] >= want_events and not seen["stopped"]:
+                                if cancel and seen["job_id"]:
+                                    http.post(f"http://127.0.0.1:{self.port}/jobs/{seen['job_id']}/cancel")
+                                    seen["stopped"] = True
+                                    continue
+                                if not cancel:
+                                    response.close()
+                                    break
         except Exception:
             pass  # a torn-down read is the expected outcome here
         return seen
@@ -309,17 +327,32 @@ try:
     finally:
         object.__setattr__(settings, "enable_llm", original_flag)
 
-    print("\n[8] A cancelled review persists nothing")
+    print("\n[8] A stopped review persists nothing; a dropped connection is not a Stop")
     uid3 = new_draft()
     drafting_router.stream_llm_completion = scripted(PacedChunks(jsonl(
         {"kind": "brief", "text": "A brief that will never be committed."}, GOOD_SUGGESTION,
     )))
     live = LiveServer()
     try:
-        live.abort_after(uid3, want_events=2)
-        time.sleep(1.0)  # let the server-side generator unwind
+        seen = live.abort_after(uid3, want_events=2, cancel=True)
+        time.sleep(0.5)
         stored3 = (artifacts.get_artifact(uid3).get("content_json") or {}).get("ai_review")
-        check("nothing was written for an interrupted review", not stored3, str(stored3)[:70])
+        check("the stream ends with a cancelled error", seen["last"] and seen["last"][0] == "error"
+              and seen["last"][1].get("code") == "cancelled", str(seen["last"]))
+        check("nothing was written for a stopped review", not stored3, str(stored3)[:70])
+
+        uid4 = new_draft()
+        drafting_router.stream_llm_completion = scripted(PacedChunks(jsonl(
+            {"kind": "brief", "text": "A brief that still lands."}, GOOD_SUGGESTION,
+        )))
+        live.abort_after(uid4, want_events=2)
+        deadline = time.monotonic() + 15
+        stored4 = None
+        while not stored4 and time.monotonic() < deadline:
+            time.sleep(0.2)
+            stored4 = (artifacts.get_artifact(uid4).get("content_json") or {}).get("ai_review")
+        check("a review whose tab was closed still completes and is persisted",
+              bool(stored4) and stored4.get("brief") == "A brief that still lands.", str(stored4)[:70])
     finally:
         live.stop()
 
