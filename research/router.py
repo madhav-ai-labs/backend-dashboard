@@ -110,18 +110,67 @@ def _legacy_research(payload: ResearchRequest):
         )
 
 
-@router.post("/refresh", status_code=202)
-def refresh_stale(payload: RefreshRequest, request: Request):
-    """Refresh-all: regenerate stale presets as a background workflow.
+def _loader():
+    """The loader, or a 404 when orchestration is switched off.
 
-    202 Accepted with the workflow id; follow `GET /workflows/{id}/events`. Each
-    preset is its own detached job, so a lawyer can close the tab and the
-    analyses still land in the archive.
+    `ORCHESTRATION_ENFORCED=false` is the rollback switch: with it off there are
+    no jobs, so there is nothing for the loader to report. A 404 is what the
+    Research screen falls back on — one blocking request per tab, as before.
     """
     from Backend.orchestration import request_manager as rm
+    from Backend.research import loader
 
-    handle = rm.submit("research.refresh_stale", payload.model_dump(), idempotency_key=rm.idempotency_key_from(request))
-    return rm.accepted_response(handle)
+    if not rm.enforced():
+        raise HTTPException(status_code=404, detail="The Research loader is not enabled on this backend.")
+    return loader
+
+
+@router.post("/refresh", status_code=202)
+def refresh_stale(payload: RefreshRequest):
+    """Refresh-all: regenerate stale presets at user priority, through the loader.
+
+    202 Accepted with what each preset turned into (created · promoted ·
+    attached · ready) and the case's loading status. Each preset is its own
+    background job, so the lawyer can close the tab and the analyses still land;
+    the Research screen follows them by polling `GET /research/status`.
+    """
+    return _loader().refresh_stale(payload.case_uid, payload.presets)
+
+
+# --- The Progressive Loader --------------------------------------------------
+
+class PresetRequest(BaseModel):
+    #: click · refresh · refresh_all · retry — see `loader.request_preset`.
+    reason: str = "click"
+
+
+@router.post("/cases/{case_uid}/open")
+def open_case(case_uid: str):
+    """The judgment was opened: queue its missing presets in the background, tiered.
+
+    Idempotent. Returns the same body as `GET /research/status`; when `pending`
+    is non-zero the screen polls it. Archived presets come from
+    `GET /research/archive/{case_uid}` — nothing here calls a model.
+    """
+    return _loader().open_case(case_uid)
+
+
+@router.get("/status")
+def research_status(case_uid: str):
+    """Every preset's loading state for one judgment. Cheap; safe to poll.
+
+    Carries no job ids, priorities, users or organisations: the archive is
+    shared, and whose work a generation is stays private. Authentication is
+    enforced by the middleware (401 without a session); an unknown case is 404.
+    """
+    return _loader().status(case_uid)
+
+
+@router.post("/cases/{case_uid}/presets/{preset_id}/request")
+def request_preset(case_uid: str, preset_id: str, payload: PresetRequest | None = None):
+    """A lawyer asked for this preset: promote its queued job, attach to the
+    running one, or create one at user priority. Never a second generation."""
+    return _loader().request_preset(case_uid, preset_id, (payload or PresetRequest()).reason)
 
 
 @router.get("/archive/{case_uid}")
@@ -135,6 +184,19 @@ def archive_summary(case_uid: str, include_content: bool = True):
     if source is None:
         raise HTTPException(status_code=404, detail="Case not found.")
     return archive.summary(case_uid, source, include_content=include_content)
+
+
+@router.get("/archive/{case_uid}/{preset_id}")
+def archive_current(case_uid: str, preset_id: str):
+    """One preset's current analysis — what the screen fetches when a preset turns ready."""
+    preset = _preset_or_404(preset_id)
+    source = source_version.current_source_version(case_uid)
+    if source is None:
+        raise HTTPException(status_code=404, detail="Case not found.")
+    row = archive.get_current(case_uid, preset.id)
+    if not row:
+        raise HTTPException(status_code=404, detail="This analysis has not been generated yet.")
+    return _analysis_payload(row, source)
 
 
 def _analysis_payload(row: dict, source: dict) -> dict:

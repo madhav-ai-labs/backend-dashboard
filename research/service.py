@@ -30,7 +30,7 @@ import re
 from typing import Any
 
 from Backend.config import get_settings
-from Backend.llm.adapter import generate_llm_completion
+from Backend.llm.adapter import generate_background_completion, generate_llm_completion
 from Backend.llm.scheduler import P0, P2
 from Backend.rag.context_builder import _load_case_context
 from Backend.rag.hallucination_guard import guard_answer
@@ -121,19 +121,62 @@ def load_case_context(case_uid: str) -> dict[str, Any]:
 # Generation (unchanged pipeline, now priority-aware)
 # ---------------------------------------------------------------------------
 
+def _is_control(exc: BaseException) -> bool:
+    """Not a model failure: the scheduler or the job asked this generation to stop.
+
+    A yield to a lawyer's request, a cancel, a deadline or a shutdown must reach
+    the job runtime as themselves — swallowed here they would read as "the model
+    is unavailable" and the job would end as if it had run.
+    """
+    from Backend.llm.adapter import ModelYielded
+
+    return (isinstance(exc, ModelYielded) or type(exc).__name__ in ("JobCancelled", "JobDeferred")
+            or getattr(exc, "code", None) in ("timeout", "cancelled"))
+
+
+_INTERRUPTED = "[generation interrupted:"
+
+
 def _generate(prompt: str, preset: Preset | None, priority: int) -> tuple[str, str | None]:
-    """Run the model. Returns (answer, error) -- an unreachable model is not fatal."""
+    """Run the model. Returns (answer, error) -- an unreachable model is not fatal.
+
+    Inside a job that nobody is waiting on (gate priority above P0 -- a preset
+    prefetched in the background) the generation streams and yields between
+    tokens, so a lawyer's request never waits behind it for longer than one
+    token. The job's priority is re-read at every token: a lawyer who clicks
+    the preset while it generates promotes it, and it stops yielding.
+    """
     settings = get_settings()
     if not settings.enable_llm:
         return ("", "llm_disabled")
+    from Backend.orchestration.runtime import current
+
+    ctx = current()
     try:
         # A raw completion: the prompt is already the full evidence package, so
         # re-wrapping it in generate_llm_answer's "Query: ... Evidence: ..."
         # template would duplicate the evidence and dilute the preset rules.
-        return (generate_llm_completion(prompt, style="research_preset", priority=priority), None)
+        if ctx is not None and ctx.gate_priority > P0:
+            text = generate_background_completion(prompt, style="research_preset", priority=lambda: ctx.gate_priority)
+        else:
+            text = generate_llm_completion(prompt, style="research_preset", priority=priority)
     except Exception as exc:
+        if _is_control(exc):
+            raise
         log.warning("Research generation failed: %s", exc)
         return ("", str(exc))
+    if _INTERRUPTED in text[-400:]:
+        # A stream that failed mid-way reports it inline; that is not an analysis.
+        log.warning("Research generation was interrupted mid-stream")
+        return ("", text[text.rfind(_INTERRUPTED):].strip("[] \n"))
+    return (text, None)
+
+
+def _stage(name: str) -> None:
+    """Report a pipeline stage to the job running this, if any (the loader shows it)."""
+    from Backend.orchestration.runtime import call_on_job
+
+    call_on_job(lambda ctx: ctx.stage(name))
 
 
 def _research_fresh(
@@ -148,6 +191,7 @@ def _research_fresh(
     if not case_context:
         return _insufficient_internal("The selected case could not be resolved.", case_uid)
 
+    _stage("retrieving")
     retrieved = retrieve_evidence(case_uid, query, preset, limit=limit)
     passages = retrieved["passages"]
     diagnostics = retrieved["diagnostics"]
@@ -162,6 +206,7 @@ def _research_fresh(
     evidence = context_builder.build_evidence(case_uid, passages, case_context)
     prompt = context_builder.build_prompt(query, preset, evidence, case_context)
 
+    _stage("generating")
     answer, error = _generate(prompt, preset, priority)
     if not answer.strip():
         # Rule 12: an unavailable model is an explicit insufficiency, never an
@@ -176,6 +221,7 @@ def _research_fresh(
             diagnostics={**diagnostics, "llm_error": error},
         )
 
+    _stage("validating")
     guarded = guard_answer(answer, evidence, expected_case_uid=case_uid)
     report = build_verification_report(guarded["answer"], evidence, expected_case_uid=case_uid)
     return {
@@ -205,6 +251,25 @@ def _insufficient_internal(
         },
         "diagnostics": diagnostics or {"case_uid": case_uid, "reason": reason},
     }
+
+
+def failure_cause(internal: dict[str, Any]) -> str:
+    """Why a run produced no analysis — the Research loader's retry decision rests on it.
+
+    model_unavailable  the model could not be reached (wait it out, retry)
+    llm_disabled       generation is switched off on this backend
+    no_evidence        retrieval found nothing for this preset in this judgment
+    rejected           the model answered and the guard refused it
+    """
+    diagnostics = internal.get("diagnostics") or {}
+    error = diagnostics.get("llm_error")
+    if error == "llm_disabled":
+        return "llm_disabled"
+    if error:
+        return "model_unavailable"
+    if not internal.get("evidence"):
+        return "no_evidence"
+    return "rejected"
 
 
 def _present(query: str, preset: Preset | None, internal: dict[str, Any], **extra: Any) -> dict[str, Any]:
@@ -345,17 +410,23 @@ def _archived_research(
         if claimed is None:
             return _present(query, preset, _insufficient_internal(
                 "This analysis is already being generated. Try again in a moment.", case_uid
-            ))
+            ), cause="busy")
 
     # 3. Generate. A failure never touches the previous current analysis.
     try:
         internal = _research_fresh(query, case_uid, preset, limit, priority)
-    except Exception as exc:
-        archive.fail(claimed, f"{type(exc).__name__}: {exc}")
+    except BaseException as exc:
+        if isinstance(exc, Exception) and not _is_control(exc):
+            archive.fail(claimed, f"{type(exc).__name__}: {exc}")
+        else:
+            # Yielded, cancelled or shut down: nothing was generated, so there is
+            # nothing to keep, and the preset must be claimable when it resumes.
+            archive.release(claimed)
         raise
 
     if internal["status"] != "ok":
         archive.release(claimed)
+        cause = failure_cause(internal)
         previous = archive.get_current(case_uid, preset.id) if refresh else None
         if previous:
             # The lawyer asked for a refresh and it produced nothing usable.
@@ -366,9 +437,10 @@ def _archived_research(
                 "status": "failed",
                 "reason": " ".join((internal.get("verification") or {}).get("unsupported_claims") or [])
                 or "The refresh did not produce a supported analysis.",
+                "cause": cause,
             }
             return response
-        return _present(query, preset, internal)
+        return _present(query, preset, internal, cause=cause)
 
     # The orchestration commit point: stale check, then compare-and-set to
     # COMMITTING — after this the job cannot be cancelled, only finished.
