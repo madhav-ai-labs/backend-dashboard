@@ -6,7 +6,7 @@ import logging
 import threading
 import time
 from contextlib import contextmanager
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
 import httpx
 
@@ -512,7 +512,8 @@ def _slot(ctx: Any, priority: int | None, style: str) -> Iterator[None]:
     tags = fair.tag("gate", organization_id=tenant.organization_id, user_key=tenant.user_key,
                     cost=ctx.profile.work_units, weight=control_plane.plan_weight(tenant.plan_type))
     with gate.acquire(ctx.gate_priority, label=f"{ctx.op.name}:{style}", rank=ctx.gate_rank,
-                      fair_tags=(tags.org_tag, tags.user_tag), organization_id=tenant.organization_id):
+                      fair_tags=(tags.org_tag, tags.user_tag), organization_id=tenant.organization_id,
+                      owner=ctx.job_uid):
         fair.served("gate", tags, organization_id=tenant.organization_id)
         yield
 
@@ -758,7 +759,8 @@ class ModelYielded(RuntimeError):
     """
 
 
-def generate_background_completion(prompt: str, *, style: str, priority: int, max_tokens: int | None = None) -> str:
+def generate_background_completion(prompt: str, *, style: str, priority: int | Callable[[], int],
+                                   max_tokens: int | None = None) -> str:
     """A complete answer for work nobody is waiting on — one that gets out of the way.
 
     Ollama cannot be pre-empted mid-generation, so this streams and checks the
@@ -768,15 +770,20 @@ def generate_background_completion(prompt: str, *, style: str, priority: int, ma
     at the very start, until the model has read the prompt), never for a whole
     generation.
 
+    `priority` may be a callable, read at every token: background work a lawyer
+    has since asked for is promoted while it runs, and from then on it no longer
+    yields to the requests it now outranks.
+
     Partial output is discarded, never returned: half a verification verdict is
     worse than none.
     """
     gate = get_gate()
-    stream = stream_llm_completion(prompt, style=style, max_tokens=max_tokens, priority=priority)
+    current = priority if callable(priority) else (lambda: priority)
+    stream = stream_llm_completion(prompt, style=style, max_tokens=max_tokens, priority=current())
     parts: list[str] = []
     try:
         for token in stream:
-            if gate.should_yield(priority):
+            if gate.should_yield(current()):
                 raise ModelYielded(f"yielded to a higher-priority request after {len(parts)} tokens")
             parts.append(token)
     finally:

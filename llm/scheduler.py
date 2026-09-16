@@ -79,6 +79,8 @@ class _Ticket:
     label: str = field(compare=False, default="")
     since: float = field(compare=False, default=0.0)
     organization_id: int | None = field(compare=False, default=None)
+    #: Who is waiting — a job uid — so a queued request can be promoted in place.
+    owner: str | None = field(compare=False, default=None)
 
 
 class ModelGate:
@@ -107,6 +109,7 @@ class ModelGate:
     def acquire(
         self, priority: int = P0, *, timeout: float | None = None, label: str = "",
         rank: int = 0, fair_tags: tuple[float, float] | None = None, organization_id: int | None = None,
+        owner: str | None = None,
     ) -> Iterator[_Ticket]:
         """Hold one generation slot for the duration of the block."""
         if priority not in PRIORITY_NAMES:
@@ -116,7 +119,7 @@ class ModelGate:
         with self._cond:
             org_tag, user_tag = fair_tags if fair_tags is not None else (self._vtime, self._vtime)
             ticket = _Ticket(priority, int(rank), float(org_tag), float(user_tag), next(self._seq), label,
-                             self._clock(), organization_id)
+                             self._clock(), organization_id, owner)
             heapq.heappush(self._waiting, ticket)
             if priority in USER_PRIORITIES:
                 self._last_user_activity = self._clock()
@@ -143,6 +146,29 @@ class ModelGate:
                 if priority in USER_PRIORITIES:
                     self._last_user_activity = self._clock()
                 self._cond.notify_all()
+
+    def promote(self, owner: str, priority: int, rank: int = 0) -> bool:
+        """Move a waiting ticket up to `priority`/`rank` — never down.
+
+        A lawyer clicking a preset that is already queued as background work
+        promotes that work rather than starting a second generation. Returns
+        True when a waiting ticket was re-ranked. A ticket already holding a slot
+        is not a waiter; its job's yield checks read the new priority instead.
+        """
+        if priority not in PRIORITY_NAMES:
+            raise ValueError(f"unknown priority {priority!r}")
+        with self._cond:
+            changed = False
+            for t in self._waiting:
+                if t.owner == owner and (priority, rank) < (t.priority, t.rank):
+                    t.priority, t.rank = priority, int(rank)
+                    changed = True
+            if changed:
+                heapq.heapify(self._waiting)
+                if priority in USER_PRIORITIES:
+                    self._last_user_activity = self._clock()
+                self._cond.notify_all()
+            return changed
 
     def _may_start(self, ticket: _Ticket) -> bool:
         return len(self._active) < self._capacity and bool(self._waiting) and self._waiting[0] is ticket

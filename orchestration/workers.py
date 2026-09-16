@@ -10,10 +10,11 @@ second API process or a separate worker process is additive.
 
     Pool          claims from     notes
     FAST          queue:fast      small bounded work
-    AI            queue:ai        P0/P1 work at once; P2/P3 (healing, bulk) only
-                                  once the model gate has been idle for the
-                                  cooldown — background work consumes capacity no
-                                  lawyer is using
+    AI            queue:ai        P0 work at once, always — one worker is kept
+                                  free for it; P1 background next; P2/P3 (healing,
+                                  bulk, late research tiers) only once the model
+                                  gate has been idle for the cooldown — background
+                                  work consumes capacity no lawyer is using
     HEAVY         queue:heavy     corpus search, extraction, export — also
                                   bounded by the Resource Manager's slots
 
@@ -82,6 +83,8 @@ class Pool:
         self._lock = threading.Lock()
         self._n = 0
         self.busy = 0
+        #: AI pool: workers running P1+ work. Capped at size - 1 (see `_pop`).
+        self.background_busy = 0
 
     def _spawn(self, reserved_for: int | None = None) -> None:
         self._n += 1
@@ -125,9 +128,16 @@ class Pool:
         backend = get_queue()
         if self.queue_class is not QueueClass.AI:
             return backend.pop(self.queue_class.value, reserved_for=reserved_for)
-        item = backend.pop(self.queue_class.value, max_gate_priority=1, reserved_for=reserved_for)
+        # P0 — a person asked for this — is always taken first.
+        item = backend.pop(self.queue_class.value, max_gate_priority=0, reserved_for=reserved_for)
         if item is not None:
             return item
+        with self._lock:
+            size, background = len(self._threads), self.background_busy
+        if size > 1 and background >= size - 1:
+            # One AI worker always stays free for P0 work, so a lawyer's click
+            # never waits for a background job to finish before it can start.
+            return None
         from Backend.llm.scheduler import get_gate
         from Backend.orchestration.contracts import DependencyState
         from Backend.orchestration.health import get_health
@@ -136,6 +146,9 @@ class Pool:
             # Background model work waits out an outage instead of burning
             # through its retries against a model that is not there.
             return None
+        item = backend.pop(self.queue_class.value, max_gate_priority=1, reserved_for=reserved_for)
+        if item is not None:
+            return item
         if get_gate().idle_for(get_settings().model_idle_cooldown_seconds):
             return backend.pop(self.queue_class.value, max_gate_priority=3, reserved_for=reserved_for)
         return None
@@ -155,8 +168,10 @@ class Pool:
                     return
                 _sleep(IDLE_POLL_S, stop)
                 continue
+            background = self.queue_class is QueueClass.AI and item.gate_priority > 0
             with self._lock:
                 self.busy += 1
+                self.background_busy += int(background)
             try:
                 runtime.execute_job(item.job_id, worker_id)
             except Exception:
@@ -164,6 +179,7 @@ class Pool:
             finally:
                 with self._lock:
                     self.busy -= 1
+                    self.background_busy -= int(background)
 
 
 def runtime_worker_prefix() -> str:
@@ -272,7 +288,7 @@ class Supervisor:
         return {
             "started": self.started,
             "pools": {k.value: {"size": p.size(), "target": p.target, "base": p.base_size, "max": p.max_size,
-                                "busy": p.busy} for k, p in self.pools.items()},
+                                "busy": p.busy, "background_busy": p.background_busy} for k, p in self.pools.items()},
             "watchdog": self.last_watchdog,
         }
 
@@ -299,6 +315,7 @@ def _renew_in_process() -> int:
         if beat is None:
             continue
         renewed += 1
+        ctx.adopt_priority(beat)
         if beat.get("cancel_requested") and not ctx.cancel.is_set():
             ctx.cancel.set(beat.get("cancel_reason") or "cancelled")
         deadline = beat.get("deadline_at")
