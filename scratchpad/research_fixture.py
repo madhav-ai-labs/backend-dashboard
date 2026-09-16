@@ -14,6 +14,15 @@ it verified was untouched), and `cleanup` removes precisely those.
     python Backend/scratchpad/research_fixture.py resolved <case_uid> <field>
     python Backend/scratchpad/research_fixture.py fingerprint <case_uid>
     python Backend/scratchpad/research_fixture.py cleanup <case_uid>
+
+Progressive Loader (research-loader-check.mjs) — jobs are driven by hand, so a
+browser suite can watch every state without a model or a worker:
+
+    python Backend/scratchpad/research_fixture.py archive-full          # 9 current presets
+    python Backend/scratchpad/research_fixture.py loader-jobs <case_uid>
+    python Backend/scratchpad/research_fixture.py loader-run <case_uid> <preset> <stage>
+    python Backend/scratchpad/research_fixture.py loader-complete <case_uid> <preset>
+    python Backend/scratchpad/research_fixture.py loader-fail <case_uid> <preset>
 """
 from __future__ import annotations
 
@@ -54,6 +63,18 @@ def pick_case() -> dict:
 def cleanup(case_uid: str) -> None:
     with db_cursor(commit=True) as cur:
         cur.execute("SET LOCAL madhav.audit_maintenance = 'on'")
+        # The loader's jobs for this case (prefetch and clicks), with their
+        # requests and workflows, and what opening it recorded.
+        cur.execute("SELECT id, request_id, workflow_id FROM orch_jobs WHERE case_uid = %s", [case_uid])
+        jobs = [dict(r) for r in cur.fetchall()]
+        ids = [j["id"] for j in jobs]
+        cur.execute("DELETE FROM orch_queue_items WHERE job_id = ANY(%s)", [ids])
+        cur.execute("DELETE FROM ai_provenance WHERE job_id = ANY(%s)", [ids])
+        cur.execute("UPDATE orch_requests SET workflow_id = NULL WHERE id = ANY(%s)", [[j["request_id"] for j in jobs]])
+        cur.execute("DELETE FROM orch_jobs WHERE id = ANY(%s)", [ids])
+        cur.execute("DELETE FROM orch_workflows WHERE id = ANY(%s)", [[j["workflow_id"] for j in jobs]])
+        cur.execute("DELETE FROM orch_requests WHERE id = ANY(%s)", [[j["request_id"] for j in jobs]])
+        cur.execute("DELETE FROM research_load_events WHERE case_uid = %s", [case_uid])
         cur.execute("DELETE FROM metadata_application_log WHERE case_uid = %s", [case_uid])
         cur.execute("DELETE FROM metadata_correction_candidates WHERE case_uid = %s", [case_uid])
         cur.execute("UPDATE research_analyses SET superseded_by = NULL WHERE case_uid = %s", [case_uid])
@@ -146,6 +167,97 @@ def seed_archive() -> dict:
             "first_paragraph_uid": paras[0]["paragraph_uid"] if paras else None}
 
 
+def seed_archive_full() -> dict:
+    """A case with all nine presets current: opening it has nothing to prepare."""
+    from Backend.research.presets import PRESET_IDS
+    from Backend.research.source_version import current_source_version
+
+    case = pick_case()
+    source = current_source_version(case["case_uid"])
+    with db_cursor(commit=True) as cur:
+        for preset in PRESET_IDS:
+            _analysis(cur, case, source, preset, 1, "current", f"- FIXTURE full {preset}: the court allowed the appeal.", [])
+    return {"case_uid": case["case_uid"]}
+
+
+_ACTIVE = "('created', 'queued', 'running', 'committing', 'retrying')"
+
+
+def _active_job(case_uid: str, preset: str) -> dict | None:
+    return fetch_one(
+        f"SELECT id, workflow_id FROM orch_jobs WHERE case_uid = %s AND operation = 'research.generate' "
+        f"AND payload->>'preset' = %s AND status IN {_ACTIVE} ORDER BY id DESC LIMIT 1",
+        [case_uid, preset],
+    )
+
+
+def loader_jobs(case_uid: str) -> list[dict]:
+    rows = fetch_all(
+        "SELECT payload->>'preset' AS preset, status, gate_priority, gate_rank, user_id, job_uid::text AS job_uid, "
+        "payload->>'origin' AS origin FROM orch_jobs WHERE case_uid = %s AND operation = 'research.generate' ORDER BY id",
+        [case_uid],
+    )
+    return [dict(r) for r in rows]
+
+
+def loader_run(case_uid: str, preset: str, stage: str) -> dict:
+    job = _active_job(case_uid, preset)
+    if not job:
+        return {"error": "no active job"}
+    with db_cursor(commit=True) as cur:
+        cur.execute("UPDATE orch_jobs SET status = 'running', started_at = NOW(), attempts = attempts + 1, "
+                    "locked_by = 'research-fixture', locked_until = NOW() + INTERVAL '10 minutes', updated_at = NOW() "
+                    "WHERE id = %s", [job["id"]])
+        cur.execute("DELETE FROM orch_queue_items WHERE job_id = %s", [job["id"]])
+        cur.execute("SELECT COALESCE(max(seq), 0) + 1 AS seq FROM orch_job_events WHERE job_id = %s", [job["id"]])
+        seq = cur.fetchone()["seq"]
+        cur.execute("INSERT INTO orch_job_events (job_id, workflow_id, seq, event, data) VALUES (%s, %s, %s, 'stage', %s)",
+                    [job["id"], job["workflow_id"], seq, as_jsonb({"stage": stage})])
+    return {"running": preset, "stage": stage}
+
+
+def loader_complete(case_uid: str, preset: str) -> dict:
+    """What a successful generation leaves behind: a new current analysis, the job succeeded."""
+    from Backend.research.source_version import current_source_version
+
+    case = fetch_one("SELECT id, case_uid FROM legal_cases WHERE case_uid = %s", [case_uid])
+    source = current_source_version(case_uid)
+    job = _active_job(case_uid, preset)
+    with db_cursor(commit=True) as cur:
+        cur.execute("SELECT COALESCE(max(analysis_version), 0) + 1 AS v FROM research_analyses "
+                    "WHERE case_uid = %s AND preset = %s", [case_uid, preset])
+        version = cur.fetchone()["v"]
+        cur.execute("SELECT id FROM research_analyses WHERE case_uid = %s AND preset = %s AND status = 'current'",
+                    [case_uid, preset])
+        old = cur.fetchone()
+        new_id = None
+        if old:
+            cur.execute("UPDATE research_analyses SET status = 'historical' WHERE id = %s", [old["id"]])
+        new_id = _analysis(cur, case, source, preset, version, "current",
+                           f"- FIXTURE loader analysis of {preset}, version {version}: the appeal was allowed.", [],
+                           generated_ago="0 seconds")
+        if old:
+            cur.execute("UPDATE research_analyses SET superseded_by = %s WHERE id = %s", [new_id, old["id"]])
+        if job:
+            cur.execute("UPDATE orch_jobs SET status = 'succeeded', finished_at = NOW(), locked_by = NULL, "
+                        "locked_until = NULL, result = %s, updated_at = NOW() WHERE id = %s",
+                        [as_jsonb({"outcome": "committed", "preset": preset, "analysis_version": version}), job["id"]])
+            cur.execute("DELETE FROM orch_queue_items WHERE job_id = %s", [job["id"]])
+    return {"completed": preset, "analysis_version": version, "job": bool(job)}
+
+
+def loader_fail(case_uid: str, preset: str) -> dict:
+    job = _active_job(case_uid, preset)
+    if not job:
+        return {"error": "no active job"}
+    with db_cursor(commit=True) as cur:
+        cur.execute("UPDATE orch_jobs SET status = 'failed', error_code = 'internal', error_detail = 'fixture failure', "
+                    "finished_at = NOW(), locked_by = NULL, locked_until = NULL, updated_at = NOW() WHERE id = %s",
+                    [job["id"]])
+        cur.execute("DELETE FROM orch_queue_items WHERE job_id = %s", [job["id"]])
+    return {"failed": preset}
+
+
 def seed_review() -> dict:
     from Backend.healing import corrections
     from Backend.healing.detector import Passage, Proposal
@@ -208,6 +320,16 @@ def main() -> int:
     elif command == "fingerprint":
         row = fetch_one("SELECT md5(row_to_json(c)::text) AS h FROM legal_cases c WHERE case_uid = %s", [sys.argv[2]])
         print(json.dumps({"fingerprint": row["h"]}))
+    elif command == "archive-full":
+        print(json.dumps(seed_archive_full()))
+    elif command == "loader-jobs":
+        print(json.dumps(loader_jobs(sys.argv[2])))
+    elif command == "loader-run":
+        print(json.dumps(loader_run(sys.argv[2], sys.argv[3], sys.argv[4])))
+    elif command == "loader-complete":
+        print(json.dumps(loader_complete(sys.argv[2], sys.argv[3])))
+    elif command == "loader-fail":
+        print(json.dumps(loader_fail(sys.argv[2], sys.argv[3])))
     elif command == "cleanup":
         cleanup(sys.argv[2])
         print(json.dumps({"cleaned": sys.argv[2]}))

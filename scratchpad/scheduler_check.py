@@ -275,6 +275,55 @@ for t in threads:
 check("capacity 2 does run two at once — the seam for more concurrency later",
       model.peak == 2, f"peak {model.peak}")
 
+print("\n[10] Promotion: a waiting request moves up in place")
+gate = ModelGate(1)
+order: list[str] = []
+
+
+def waiter(name: str, priority: int) -> None:
+    with gate.acquire(priority, owner=name):
+        order.append(name)
+
+
+with gate.acquire(P0, label="running"):
+    background = threading.Thread(target=waiter, args=("background-job", P2), daemon=True)
+    other = threading.Thread(target=waiter, args=("other-user", P1), daemon=True)
+    background.start()
+    wait_until(lambda: gate.stats()["waiting"]["healing"] == 1)
+    other.start()
+    wait_until(lambda: gate.stats()["waiting"]["user_background"] == 1)
+    check("promote re-ranks the waiting ticket", gate.promote("background-job", P0))
+    check("it now counts as user work", gate.stats()["waiting"]["user"] == 1 and gate.stats()["waiting"]["healing"] == 0)
+    check("promote never demotes", not gate.promote("background-job", P3))
+    check("an unknown owner changes nothing", not gate.promote("nobody", P0))
+background.join(2)
+other.join(2)
+check("the promoted request is served before the P1 waiting beside it", order == ["background-job", "other-user"], order)
+
+print("\n[11] A background generation promoted mid-stream stops yielding")
+level = [P2]
+model = FakeModel(tokens=40, delay=0.02)
+gate = install(model)
+result: dict = {}
+
+
+def background_run() -> None:
+    try:
+        result["text"] = adapter.generate_background_completion("bg", style="brief", priority=lambda: level[0])
+    except adapter.ModelYielded as exc:
+        result["yielded"] = str(exc)
+
+
+bg = threading.Thread(target=background_run, daemon=True)
+bg.start()
+wait_until(lambda: bool(gate.stats()["active"]))
+level[0] = P0  # the lawyer clicked it
+blocker = threading.Thread(target=lambda: gate.acquire(P1).__enter__(), daemon=True)
+blocker.start()
+wait_until(lambda: gate.stats()["waiting"]["user_background"] == 1)
+bg.join(5)
+check("promoted to P0, it no longer yields to a waiting P1", "text" in result and "yielded" not in result, list(result))
+
 set_gate(None)
 print("\n" + ("ALL PASS" if FAIL == 0 else f"{FAIL} FAILED") + f" ({PASS} passed)")
 sys.exit(0 if FAIL == 0 else 1)

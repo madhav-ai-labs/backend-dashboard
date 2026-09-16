@@ -250,7 +250,7 @@ try:
                     [j["operation"] for j in created])
         doc_uid = r.json().get("document_uid") if r.status_code == 200 else None
 
-        expect("POST /research/refresh", "post", "/research/refresh", "research.refresh", "ai", "detached",
+        expect("POST /research/refresh", "post", "/research/refresh", "research.generate", "ai", "detached",
                json={"case_uid": fingerprint_case, "presets": ["key-points"]})
 
         # ------------------------------------------------------------------
@@ -287,6 +287,8 @@ try:
         execute("UPDATE research_analyses SET superseded_by = NULL WHERE case_uid = %s AND created_at > NOW() - INTERVAL '30 minutes'",
                 [fingerprint_case])
         execute("DELETE FROM research_analyses WHERE case_uid = %s AND created_at > NOW() - INTERVAL '30 minutes'",
+                [fingerprint_case])
+        execute("DELETE FROM research_load_events WHERE case_uid = %s AND created_at > NOW() - INTERVAL '30 minutes'",
                 [fingerprint_case])
 
 except Exception as exc:  # noqa: BLE001

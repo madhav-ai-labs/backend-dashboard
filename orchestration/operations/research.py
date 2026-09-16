@@ -1,8 +1,8 @@
 """Research Mode and RAG as orchestration operations.
 
     research.preset          POST /research — one judgment, one preset, archived
-    research.refresh_stale   the Refresh-all workflow: one detached job per stale preset
-    research.refresh         (internal) one preset regenerated in the background
+    research.generate        the Research loader's job: one preset generated in the
+                             background (tiered prefetch, a click, a refresh)
     rag.answer               POST /rag/answer — case-scoped (delegates to Research
                              Mode, never archived) or corpus-wide
     rag.answer_stream        POST /rag/answer/stream — sectioned, streamed
@@ -29,7 +29,7 @@ from Backend.orchestration.contracts import (
     SLOClass,
     StalePolicy,
 )
-from Backend.orchestration.registry import Operation, WorkflowStep
+from Backend.orchestration.registry import Operation
 from Backend.orchestration.runtime import ExecutorResult, JobContext
 
 _AI_PROFILE = ResourceProfile(cpu=0.5, gpu=1, vram_gb=5.5, llm_tokens_est=2500, db_connections=2,
@@ -105,56 +105,98 @@ registry.register(Operation(
 ))
 
 
-# --- Refresh-all: a background workflow, not a client-side loop -------------
+# --- The Research loader: one preset, generated in the background -----------
 
-def _refresh_payload(payload: dict[str, Any], tenant) -> dict[str, Any]:
-    return payload  # the rerun reads the case as it is now
+def _validate_generate(payload: dict[str, Any], tenant) -> dict[str, Any]:
+    from Backend.research.presets import resolve as resolve_preset
+
+    preset = resolve_preset(payload.get("preset"))
+    if not preset or not payload.get("case_uid"):
+        raise OrchestrationError("invalid_input", "research.generate needs a case_uid and a known preset.")
+    return {**payload, "preset": preset.id}
+
+
+def generate_dedupe_key(case_uid: str, preset: str) -> str:
+    return f"research:{case_uid}:{preset}"
+
+
+#: How long a background generation waits before trying a model that was unreachable.
+MODEL_OUTAGE_RETRY_S = 60.0
+
+
+def _generate_preset(ctx: JobContext) -> ExecutorResult:
+    """One preset of one judgment, through the unchanged Research pipeline.
+
+    resolver → preset query → retrieval with the hard case_uid filter → LLM →
+    guard → archive commit. The archive row is the artifact; the job's result is
+    only the outcome, so the analysis is never stored twice.
+    """
+    from Backend.orchestration.runtime import JobDeferred
+    from Backend.research.presets import PRESETS
+    from Backend.research.service import run_research
+
+    p = ctx.payload
+    preset = PRESETS[p["preset"]]
+    case_uid = p["case_uid"]
+    from Backend.llm.adapter import ModelYielded
+
+    ctx.stage("preparing", preset=preset.id)
+    try:
+        result = run_research(
+            preset.label, case_uid=case_uid, preset_id=preset.id, refresh=bool(p.get("refresh")),
+            priority=ctx.gate_priority, user_id=p.get("requested_by") or ctx.tenant.user_id,
+        )
+    except ModelYielded as exc:
+        # A lawyer's request needed the model. Back to the queue, attempt refunded;
+        # the archive claim was already released, so nothing half-done remains.
+        raise JobDeferred(str(exc), yielded=True) from None
+    how = (result.get("diagnostics") or {}).get("archive")
+    archived = result.get("archive") or {}
+    base = {"preset": preset.id, "case_uid": case_uid, "job_id": ctx.job_uid}
+
+    if result.get("status") == "ok" and how == "generated":
+        executed = _grounded_result(ctx, result, case_uid=case_uid)
+        executed.result = {**base, "outcome": "committed", "analysis_version": archived.get("analysis_version")}
+        return executed
+    if result.get("status") == "ok" and how in ("hit", "waited"):
+        # Someone else's generation landed first (a blocking request holding the
+        # claim). Nothing to do, and nothing was spent.
+        return ExecutorResult(status=JobStatus.SUCCEEDED, validation_status=validation.VERIFIED,
+                              result={**base, "outcome": "already_current",
+                                      "analysis_version": archived.get("analysis_version")})
+
+    cause = (result.get("refresh") or {}).get("cause") or result.get("cause") or "rejected"
+    background = ctx.gate_priority > 0
+    if cause == "busy":
+        raise JobDeferred("another generation of this preset holds the claim", delay_s=5.0)
+    if cause == "model_unavailable":
+        if background:
+            # Wait the outage out rather than spend retries against a model that is not there.
+            raise JobDeferred("the model is unavailable", delay_s=MODEL_OUTAGE_RETRY_S)
+        raise OrchestrationError("dependency_unavailable", "The analysis model is unavailable.", retry_after_s=30.0)
+    if cause == "llm_disabled":
+        raise OrchestrationError("dependency_unavailable", "Answer generation is disabled on this backend.")
+    if cause == "no_evidence":
+        # An honest answer: this judgment has no material for this preset.
+        return ExecutorResult(status=JobStatus.SUCCEEDED, validation_status=validation.INSUFFICIENT,
+                              result={**base, "outcome": "no_evidence"})
+    return ExecutorResult(status=JobStatus.VALIDATION_FAILED, validation_status=validation.REJECTED,
+                          result={**base, "outcome": "rejected",
+                                  "message": "The analysis could not be supported by the judgment's text."})
 
 
 registry.register(Operation(
-    name="research.refresh", feature="research", queue_class=QueueClass.AI, mode=ExecutionMode.DETACHED,
+    name="research.generate", feature="research", queue_class=QueueClass.AI, mode=ExecutionMode.DETACHED,
     slo_class=SLOClass.BACKGROUND, priority_class=PriorityClass.BACKGROUND, grounding=GroundingKind.EVIDENCE_GROUNDED,
-    stale_policy=StalePolicy.REQUEUE, version_inputs=("case",), refresh_payload=_refresh_payload,
-    resource_profile=_AI_PROFILE, timeout_s=600.0, max_attempts=2, internal=True,
+    # The archive labels derived staleness itself (see research.preset).
+    stale_policy=StalePolicy.SNAPSHOT, version_inputs=("case",),
+    resource_profile=_AI_PROFILE, timeout_s=900.0, max_attempts=2, queue_ttl_s=6 * 3600.0,
     soft_requires=("ollama", "pgvector"), ladder=_LADDER,
-    executor=_research, retrieval_method="preset_hybrid",
-))
-
-
-def _stale_presets(payload: dict[str, Any], tenant) -> list[WorkflowStep]:
-    from Backend.research import archive, source_version
-    from Backend.research.presets import PRESETS, PRESET_IDS
-
-    case_uid = payload.get("case_uid")
-    if not case_uid:
-        raise OrchestrationError("invalid_input", "case_uid is required.")
-    requested = payload.get("presets")
-    if requested:
-        unknown = [p for p in requested if p not in PRESET_IDS]
-        if unknown:
-            raise OrchestrationError("invalid_input", f"Unknown presets: {', '.join(unknown)}")
-        presets = [p for p in PRESET_IDS if p in requested]
-    else:
-        source = source_version.current_source_version(case_uid)
-        if source is None:
-            raise OrchestrationError("not_found", "Case not found.")
-        summary = archive.summary(case_uid, source)
-        presets = [e["preset"] for e in summary["presets"] if e.get("state") in ("stale", "critical")]
-    if not presets:
-        raise OrchestrationError("invalid_input", "Nothing to refresh: every archived analysis is current.")
-    # All roots: they queue side by side and the model gate serialises them, so
-    # one preset failing never holds up the others.
-    return [
-        WorkflowStep(key=pid, operation="research.refresh",
-                     payload={"query": PRESETS[pid].label, "case_uid": case_uid, "preset": pid, "refresh": True})
-        for pid in presets
-    ]
-
-
-registry.register(Operation(
-    name="research.refresh_stale", feature="research", queue_class=QueueClass.AI, mode=ExecutionMode.DETACHED,
-    slo_class=SLOClass.BACKGROUND, priority_class=PriorityClass.BACKGROUND, grounding=GroundingKind.EVIDENCE_GROUNDED,
-    resource_profile=_AI_PROFILE, timeout_s=600.0, max_attempts=1, workflow=_stale_presets,
+    validate=_validate_generate, executor=_generate_preset, retrieval_method="preset_hybrid",
+    # One active generation per (case, preset); once it finishes the preset may be
+    # generated again — a refresh, or a retry after a failure.
+    dedupe_key=lambda payload, tenant: generate_dedupe_key(payload["case_uid"], payload["preset"]),
+    dedupe_scope="active",
 ))
 
 

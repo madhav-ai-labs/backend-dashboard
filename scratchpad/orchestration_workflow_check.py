@@ -10,8 +10,9 @@
   * `documents.ingest` end to end: the upload returns at once, extraction runs in
     the background, the document ends `completed` with its intelligence recorded —
     and a document deleted while waiting cancels its extraction (stale CANCEL);
-  * `research.refresh_stale` (Refresh-all) runs one detached job per preset and
-    the analyses land in the archive.
+  * Refresh-all (`POST /research/refresh`, through the Research loader) runs one
+    detached `research.generate` job per preset at user priority and the analyses
+    land in the archive.
 
 Real worker pools in this process. Model generation is a counting fake.
 Self-cleaning.
@@ -154,7 +155,7 @@ try:
                 wf["status"])
 
     # ------------------------------------------------------------------
-    suite.section("[6] research.refresh_stale — Refresh-all as a background workflow")
+    suite.section("[6] Refresh-all — one background research.generate job per preset")
     from Backend.research import service
 
     calls: list[str] = []
@@ -174,13 +175,21 @@ try:
     )["case_uid"]
     try:
         r = client.post("/research/refresh", json={"case_uid": case, "presets": ["key-points", "legal-test"]})
-        suite.check("Refresh-all answers 202 Accepted with a workflow", r.status_code == 202 and r.json().get("workflow_id"),
-                    r.text[:120])
-        wf = workflow_done(store.get_workflow(uid=r.json()["workflow_id"])["id"], 90)
-        steps = jobs_by_step(wf["id"])
-        suite.check("one detached BACKGROUND job per preset", set(steps) == {"key-points", "legal-test"}
-                    and all(j["execution_mode"] == "detached" and j["priority_class"] == "background" for j in steps.values()))
-        suite.check("the workflow finished", wf["status"] in ("succeeded", "partially_failed"), wf["status"])
+        body = r.json()
+        suite.check("Refresh-all answers 202 Accepted with what each preset became",
+                    r.status_code == 202 and body.get("requested") == {"key-points": "created", "legal-test": "created"},
+                    r.text[:160])
+        jobs = fetch_all("SELECT * FROM orch_jobs WHERE operation = 'research.generate' AND case_uid = %s ORDER BY id",
+                         [case])
+        suite.check("one detached job per preset, at Refresh-all's user priority (P0 rank 1)",
+                    len(jobs) == 2 and all(j["execution_mode"] == "detached" and (j["gate_priority"], j["gate_rank"]) == (0, 1)
+                                           for j in jobs),
+                    [(j["execution_mode"], j["gate_priority"], j["gate_rank"]) for j in jobs])
+        suite.check("the response carries no job ids", "job_id" not in r.text, r.text[:80])
+        done = suite.wait_until(lambda: all(store.get_job(j["id"])["status"] in ("succeeded", "degraded", "failed",
+                                                                                  "validation_failed")
+                                            for j in jobs), 90)
+        suite.check("both jobs finished", bool(done), [store.get_job(j["id"])["status"] for j in jobs])
         archived = fetch_all("SELECT preset FROM research_analyses WHERE case_uid = %s AND status = 'current'", [case])
         suite.check("both analyses landed in the archive", {a["preset"] for a in archived} >= {"key-points", "legal-test"},
                     [a["preset"] for a in archived])
@@ -192,6 +201,7 @@ try:
             cur.execute("UPDATE research_analyses SET superseded_by = NULL WHERE case_uid = %s AND id > %s", [case, analysis_mark])
             cur.execute("DELETE FROM research_analyses WHERE case_uid = %s AND id > %s", [case, analysis_mark])
             cur.execute("DELETE FROM case_source_versions WHERE case_uid = %s AND id > %s", [case, version_mark])
+            cur.execute("DELETE FROM research_load_events WHERE case_uid = %s", [case])
 
 except Exception as exc:  # noqa: BLE001
     import traceback
