@@ -134,14 +134,25 @@ def _replay_handle(op: registry.Operation, request_row: dict[str, Any]) -> Handl
     return Handle(request, workflow, jobs, op.name, mode, replayed=True)
 
 
-def _existing_dedupe(cur, dedupe_key: str) -> dict[str, Any] | None:
-    cur.execute("SELECT request_id FROM orch_jobs WHERE dedupe_key = %s LIMIT 1", [dedupe_key])
+def _existing_dedupe(cur, dedupe_key: str, *, active_only: bool = False) -> dict[str, Any] | None:
+    # The partial unique index guards active jobs; "forever" operations also
+    # treat a finished job as the answer, which only this lookup enforces.
+    active = " AND status IN ('created', 'queued', 'running', 'committing', 'retrying')" if active_only else ""
+    cur.execute(f"SELECT request_id FROM orch_jobs WHERE dedupe_key = %s{active} ORDER BY id DESC LIMIT 1",
+                [dedupe_key])
     row = cur.fetchone()
     return dict(row) if row else None
 
 
 def submit(operation: str, payload: dict[str, Any] | None = None, tenant: TenantContext | None = None, *,
-           idempotency_key: str | None = None, start: bool = True) -> Handle:
+           idempotency_key: str | None = None, start: bool = True,
+           gate: tuple[int, int] | None = None) -> Handle:
+    """Admit one request. See the module docstring for the order of checks.
+
+    `gate` is a platform-chosen (priority, rank) on the model gate, for server
+    code that schedules work itself — the Research loader's tiers. It is never
+    taken from a client.
+    """
     op = registry.get(operation)
     payload = dict(payload or {})
     if op.internal:
@@ -168,7 +179,7 @@ def submit(operation: str, payload: dict[str, Any] | None = None, tenant: Tenant
                 handle_row = None
             if handle_row is None and op.dedupe_key:
                 key = op.dedupe_key(payload, tenant)
-                existing = _existing_dedupe(cur, key) if key else None
+                existing = _existing_dedupe(cur, key, active_only=op.dedupe_scope == "active") if key else None
                 if existing:
                     handle_row = {"id": existing["request_id"]}
             if handle_row is not None:
@@ -184,6 +195,8 @@ def submit(operation: str, payload: dict[str, Any] | None = None, tenant: Tenant
             checked = quotas.check(cur, tenant, queue_class=op.queue_class, profile=profile,
                                    model=models[0] if models else None)
             decision = priority_mod.compute(cur, tenant, op, payload)
+            if gate is not None:
+                decision.pin_gate(*gate)
             admitted = admission.admit(cur, op, decision, profile)
 
             steps = workflow_engine.steps_for(op, payload, tenant)

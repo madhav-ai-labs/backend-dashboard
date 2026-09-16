@@ -209,12 +209,21 @@ class JobContext:
         beat = store.heartbeat(self.job["id"], self.worker_id, LEASE_S)
         if beat is None:
             raise JobCancelled("this worker no longer holds the job")
+        self.adopt_priority(beat)
         if beat.get("cancel_requested"):
             self.cancel.set(beat.get("cancel_reason") or "cancelled")
             raise JobCancelled(self.cancel.reason or "cancelled")
         deadline = beat.get("deadline_at")
         if deadline and deadline < datetime.now(timezone.utc):
             raise OrchestrationError("timeout", f"{self.op.name} exceeded its {self.op.timeout_s:.0f}s limit.")
+
+    def adopt_priority(self, beat: dict[str, Any]) -> None:
+        """A promotion made by another process reaches this job at its next heartbeat."""
+        if beat.get("gate_priority") is None:
+            return
+        new = (int(beat["gate_priority"]), int(beat.get("gate_rank") or 0))
+        if new < (self.gate_priority, self.gate_rank):
+            self.job["gate_priority"], self.job["gate_rank"] = new
 
     def degrade(self, level: DegradationLevel, reason: str) -> None:
         """Record that the result came from a lower rung of the ladder (§23)."""
@@ -293,6 +302,23 @@ def cancel_in_process(job_id: int, reason: str) -> bool:
         ctx.cancel.set(reason)
         return True
     return False
+
+
+def promote_in_process(job_id: int, gate_priority: int, gate_rank: int = 0) -> bool:
+    """A job running here was promoted: its gate ticket and yield checks follow."""
+    with _registry_lock:
+        ctx = _running.get(job_id)
+    if ctx is None:
+        return False
+    if (gate_priority, gate_rank) < (ctx.gate_priority, ctx.gate_rank):
+        ctx.job["gate_priority"], ctx.job["gate_rank"] = gate_priority, gate_rank
+    try:
+        from Backend.llm.scheduler import get_gate
+
+        get_gate().promote(ctx.job_uid, gate_priority, gate_rank)
+    except Exception:  # promotion is an improvement, never a failure
+        log.debug("gate promotion failed for job %s", job_id, exc_info=True)
+    return True
 
 
 def running_job_ids() -> list[int]:
@@ -422,6 +448,12 @@ def _requeue_stale(ctx: JobContext, claimed: dict[str, Any], decision, reason: s
     new_key = None
     if ctx.op.dedupe_key and decision.new_payload is not None:
         new_key = ctx.op.dedupe_key(decision.new_payload, ctx.tenant)
+    if new_key and ctx.op.dedupe_scope == "forever":
+        from Backend.db import fetch_one
+
+        if fetch_one("SELECT 1 AS x FROM orch_jobs WHERE dedupe_key = %s AND id <> %s LIMIT 1", [new_key, claimed["id"]]):
+            return _finish_failure(ctx, OrchestrationError("stale_input", "Superseded: a job for the new version already exists."),
+                                   cancelled=True, wait_ms=0.0, exec_ms=0.0)
     try:
         with db_cursor(commit=True) as cur:
             store.requeue(cur, claimed, reset_attempt=True, version_snapshot=decision.new_snapshot,

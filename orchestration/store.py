@@ -179,7 +179,7 @@ def heartbeat(job_id: int, worker_id: str, lease_s: float) -> dict[str, Any] | N
         """
         UPDATE orch_jobs SET locked_until = NOW() + make_interval(secs => %s), updated_at = NOW()
         WHERE id = %s AND locked_by = %s AND status IN ('running', 'committing')
-        RETURNING cancel_requested, cancel_reason, status, deadline_at
+        RETURNING cancel_requested, cancel_reason, status, deadline_at, gate_priority, gate_rank
         """,
         [lease_s, job_id, worker_id],
     )
@@ -292,6 +292,41 @@ def requeue(cur, job: dict[str, Any], *, reset_attempt: bool, version_snapshot: 
          as_jsonb(to_jsonable(payload)) if payload is not None else None, dedupe_key, reason, job["id"]],
     )
     insert_outbox(cur, job_id=job["id"], queue_class=job["queue_class"], delay_s=delay_s)
+
+
+def promote(job_id: int, gate_priority: int, gate_rank: int = 0) -> dict[str, Any] | None:
+    """Raise an active job's place on the model gate — never lower it.
+
+    Updates the job and, when it is waiting, its queue entry, in one transaction.
+    Returns the job's (status, gate_priority, gate_rank) after the update, or
+    None when the job is no longer active. A running job's new priority reaches
+    its executor through `runtime.promote_in_process`.
+    """
+    with db_cursor(commit=True) as cur:
+        cur.execute(
+            """
+            UPDATE orch_jobs
+            SET gate_priority = %s, gate_rank = %s,
+                priority_class = CASE WHEN %s = 0 AND priority_class IN ('background', 'bulk')
+                                      THEN 'normal' ELSE priority_class END,
+                updated_at = NOW()
+            WHERE id = %s AND status IN ('created', 'queued', 'running', 'committing', 'retrying')
+              AND (gate_priority, gate_rank) > (%s, %s)
+            """,
+            [gate_priority, gate_rank, gate_priority, job_id, gate_priority, gate_rank],
+        )
+        cur.execute(
+            "UPDATE orch_queue_items SET gate_priority = %s, gate_rank = %s "
+            "WHERE job_id = %s AND (gate_priority, gate_rank) > (%s, %s)",
+            [gate_priority, gate_rank, job_id, gate_priority, gate_rank],
+        )
+        cur.execute(
+            "SELECT status, gate_priority, gate_rank FROM orch_jobs WHERE id = %s "
+            "AND status IN ('created', 'queued', 'running', 'committing', 'retrying')",
+            [job_id],
+        )
+        row = cur.fetchone()
+    return dict(row) if row else None
 
 
 def record_cost(job_id: int, *, model: str | None, tokens_in: int, tokens_out: int, latency_ms: int,

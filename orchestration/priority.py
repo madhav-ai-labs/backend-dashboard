@@ -32,8 +32,19 @@ class PriorityDecision:
     priority_class: PriorityClass
     gate_rank: int
     reasons: list[str] = field(default_factory=list)
+    #: Set by server code that places work on the gate itself (`pin_gate`).
+    gate_priority: int | None = None
+
+    def pin_gate(self, gate_priority: int, gate_rank: int) -> None:
+        """The platform's own scheduling decision — e.g. a Research loader tier."""
+        self.gate_priority, self.gate_rank = int(gate_priority), int(gate_rank)
+        if self.gate_priority == 0 and self.priority_class in (PriorityClass.BACKGROUND, PriorityClass.BULK):
+            self.priority_class = PriorityClass.NORMAL
+        self.reasons.append(f"scheduled by the platform at P{self.gate_priority} rank {self.gate_rank}")
 
     def gate_priority_for(self, op: Operation) -> int:
+        if self.gate_priority is not None:
+            return self.gate_priority
         if op.gate_priority_override is not None:
             return op.gate_priority_override
         return GATE_MAPPING[self.priority_class][0]
