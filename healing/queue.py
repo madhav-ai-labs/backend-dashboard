@@ -81,7 +81,7 @@ def _shape(row: dict[str, Any] | None) -> dict[str, Any] | None:
 
 
 def _by_key(key: str) -> dict[str, Any] | None:
-    return fetch_one(f"SELECT {_COLUMNS} FROM orch_jobs WHERE dedupe_key = %s", [key])
+    return fetch_one(f"SELECT {_COLUMNS} FROM orch_jobs WHERE dedupe_key = %s ORDER BY id DESC LIMIT 1", [key])
 
 
 # ---------------------------------------------------------------------------
@@ -133,11 +133,9 @@ def enqueue_heal(
 
 
 def _promote(job: dict[str, Any], priority: int) -> None:
-    with db_cursor(commit=True) as cur:
-        cur.execute("UPDATE orch_jobs SET gate_priority = %s, updated_at = NOW() WHERE id = %s AND gate_priority > %s",
-                    [priority, job["id"], priority])
-        cur.execute("UPDATE orch_queue_items SET gate_priority = %s WHERE job_id = %s AND gate_priority > %s",
-                    [priority, job["id"], priority])
+    from Backend.orchestration import store
+
+    store.promote(job["id"], priority, 0)
 
 
 # ---------------------------------------------------------------------------

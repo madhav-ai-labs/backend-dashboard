@@ -76,6 +76,11 @@ class Operation:
     workflow: Callable[[dict[str, Any], TenantContext], list[WorkflowStep]] | None = None
     #: Operation-level exactly-once key (e.g. heal one case once per version).
     dedupe_key: Callable[[dict[str, Any], TenantContext], str | None] | None = None
+    #: "forever": a finished job with the key IS the answer (healing, per source
+    #: version). "active": the key only blocks a duplicate while a job with it is
+    #: still queued or running — a later request may run the work again (a
+    #: research preset regenerated after its source changed).
+    dedupe_scope: str = "forever"
     #: A workflow step, never submitted on its own.
     internal: bool = False
     #: Restricted to organisation owners/admins (drills, operator tooling).

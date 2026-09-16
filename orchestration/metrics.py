@@ -13,6 +13,9 @@ operation, user and model.
     slo               attainment per SLO class: started within its max queue wait
     workflows         running, and stalled (no job progress for 15 minutes)
     dependencies      the health registry's current view
+    research_loading  the Progressive Loader: archive hit/partial/miss on open,
+                      background vs interactive generations, queue and generation
+                      time, failures, retries, duplicates prevented
 """
 from __future__ import annotations
 
@@ -118,6 +121,7 @@ def snapshot(organization_id: int, *, window_minutes: int = 60) -> dict[str, Any
     except Exception:
         dependencies = []
     total = int(requests.get("n") or 0)
+    research_loading = _research_loading(organization_id, window_minutes)
     return {
         "window_minutes": window_minutes,
         "requests": total,
@@ -129,4 +133,52 @@ def snapshot(organization_id: int, *, window_minutes: int = 60) -> dict[str, Any
         "slo": slo,
         "workflows": workflows,
         "dependencies": dependencies,
+        "research_loading": research_loading,
+    }
+
+
+def _research_loading(organization_id: int, window_minutes: int) -> dict[str, Any]:
+    """The Research loader's view. Prefetch runs as the platform, so its jobs are
+    attributed to the organisation whose reader opened the case (`requested_org`)."""
+    try:
+        opens = fetch_all(
+            """
+            SELECT kind, outcome, count(*) AS n, COALESCE(SUM(enqueued_count), 0) AS enqueued
+            FROM research_load_events
+            WHERE organization_id = %s AND created_at > NOW() - make_interval(mins => %s)
+            GROUP BY kind, outcome
+            """,
+            [organization_id, window_minutes],
+        )
+        jobs = fetch_all(
+            """
+            SELECT CASE WHEN payload->>'origin' = 'prefetch' THEN 'background' ELSE 'interactive' END AS origin,
+                   count(*) AS jobs,
+                   count(*) FILTER (WHERE status IN ('queued', 'retrying', 'created')) AS queued,
+                   count(*) FILTER (WHERE status IN ('running', 'committing')) AS running,
+                   count(*) FILTER (WHERE result->>'outcome' IN ('committed', 'already_current')) AS generated,
+                   count(*) FILTER (WHERE result->>'outcome' = 'no_evidence') AS no_evidence,
+                   count(*) FILTER (WHERE status IN ('failed', 'validation_failed', 'dead_letter', 'expired')) AS failed,
+                   count(*) FILTER (WHERE attempts > 1) AS retried,
+                   AVG(EXTRACT(EPOCH FROM (started_at - COALESCE(queued_at, created_at))))
+                       FILTER (WHERE started_at IS NOT NULL) AS avg_queue_s,
+                   AVG(EXTRACT(EPOCH FROM (finished_at - started_at)))
+                       FILTER (WHERE finished_at IS NOT NULL AND started_at IS NOT NULL) AS avg_generation_s
+            FROM orch_jobs
+            WHERE operation = 'research.generate' AND created_at > NOW() - make_interval(mins => %s)
+              AND (organization_id = %s OR payload->>'requested_org' = %s)
+            GROUP BY 1
+            """,
+            [window_minutes, organization_id, str(organization_id)],
+        )
+    except Exception:  # the table may not exist on a backend that predates the loader
+        return {}
+    by = {(r["kind"], r["outcome"]): int(r["n"]) for r in opens}
+    return {
+        "opens": {k: by.get(("open", k), 0) for k in ("full_hit", "partial", "miss")},
+        "prefetched": sum(int(r["enqueued"]) for r in opens if r["kind"] == "open"),
+        "requests": {k: by.get(("request", k), 0) for k in ("ready", "attached", "promoted", "created", "refused")},
+        # A click that found the preset already queued or generating: work not done twice.
+        "duplicates_prevented": by.get(("request", "attached"), 0) + by.get(("request", "promoted"), 0),
+        "jobs": jobs,
     }

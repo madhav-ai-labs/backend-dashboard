@@ -129,7 +129,10 @@ CREATE TABLE IF NOT EXISTS orch_jobs (
     llm_latency_ms      INTEGER NOT NULL DEFAULT 0,
 
     -- Operation-level exactly-once key, e.g. heal:{case}:{source}:{metadata}.
-    dedupe_key          TEXT UNIQUE,
+    -- Unique among ACTIVE jobs only (index below): an operation with "forever"
+    -- dedupe also treats a finished job as the answer, which the Request Manager
+    -- enforces by lookup; a research preset may be generated again later.
+    dedupe_key          TEXT,
     worker_id           TEXT,
     created_at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     queued_at           TIMESTAMPTZ,
@@ -143,6 +146,11 @@ CREATE INDEX IF NOT EXISTS idx_orch_jobs_tenant_active ON orch_jobs (organizatio
     WHERE status IN ('created', 'queued', 'running', 'committing', 'retrying');
 CREATE INDEX IF NOT EXISTS idx_orch_jobs_case_active ON orch_jobs (case_uid, status)
     WHERE status IN ('created', 'queued', 'running', 'committing', 'retrying');
+-- Before the Research loader the key was unique across all jobs, forever.
+ALTER TABLE orch_jobs DROP CONSTRAINT IF EXISTS orch_jobs_dedupe_key_key;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_orch_jobs_dedupe_active ON orch_jobs (dedupe_key)
+    WHERE dedupe_key IS NOT NULL AND status IN ('created', 'queued', 'running', 'committing', 'retrying');
+CREATE INDEX IF NOT EXISTS idx_orch_jobs_dedupe ON orch_jobs (dedupe_key, id DESC) WHERE dedupe_key IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_orch_jobs_lease ON orch_jobs (locked_until) WHERE status IN ('running', 'committing');
 CREATE INDEX IF NOT EXISTS idx_orch_jobs_operation ON orch_jobs (operation, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_orch_jobs_org_day ON orch_jobs (organization_id, created_at);
