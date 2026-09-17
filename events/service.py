@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from Backend.authz import guard
 from Backend.db import as_jsonb, execute, fetch_all, fetch_one, rows_to_jsonable, to_jsonable
 from Backend.notifications import producers
 from Backend.services.audit import audit_event
@@ -23,6 +24,7 @@ _SELECT = """
     e.assignees,
     e.notes,
     e.metadata,
+    e.classification,
     e.created_at,
     e.updated_at,
     m.matter_uid::text,
@@ -30,25 +32,20 @@ _SELECT = """
 """
 
 
-def _matter_id(matter_uid: str | None, org_id: int) -> int | None:
-    if not matter_uid:
-        return None
-    row = fetch_one(
-        "SELECT id FROM workspace_matters WHERE matter_uid = %s AND organization_id = %s",
-        [matter_uid, org_id],
-    )
-    return row["id"] if row else None
+def _matter_id(matter_uid: str | None) -> int | None:
+    """The matter an event may be filed under: one the caller may add calendar entries to."""
+    matter = guard.create_in("event", matter_uid, feature="calendar")
+    return matter.id if matter else None
 
 
 def _event_filters(
     matter_uid: str | None, start: str | None, end: str | None
 ) -> tuple[str, list[Any]]:
     """The WHERE shared by the list and the count, so the two cannot disagree."""
-    ctx = get_current_context()
-    params: list[Any] = [ctx["organization_id"]]
-    where = "e.organization_id = %s"
+    where, scope_params = guard.scope("event", "view", "e")
+    params: list[Any] = list(scope_params)
     if matter_uid:
-        where += " AND m.matter_uid = %s"
+        where += " AND m.matter_uid::text = %s"
         params.append(matter_uid)
     if start:
         where += " AND e.starts_at >= %s"
@@ -111,14 +108,15 @@ def list_events(
     return rows_to_jsonable(rows)
 
 
-def get_event(event_uid: str) -> dict[str, Any] | None:
+def get_event(event_uid: str, verb: str = "view") -> dict[str, Any] | None:
+    guard.event_or_404(event_uid, verb)
     ctx = get_current_context()
     row = fetch_one(
         f"""
         SELECT {_SELECT}
         FROM workspace_events e
         LEFT JOIN workspace_matters m ON m.id = e.matter_id
-        WHERE e.event_uid = %s AND e.organization_id = %s
+        WHERE e.event_uid::text = %s AND e.organization_id = %s
         """,
         [event_uid, ctx["organization_id"]],
     )
@@ -140,6 +138,7 @@ def create_event(
     metadata: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     ctx = get_current_context()
+    matter_id = _matter_id(matter_uid)
     rows = execute(
         """
         INSERT INTO workspace_events(
@@ -150,7 +149,7 @@ def create_event(
         """,
         [
             ctx["organization_id"],
-            _matter_id(matter_uid, int(ctx["organization_id"])),
+            matter_id,
             ctx["user_id"],
             title,
             event_type,
@@ -181,8 +180,13 @@ def create_event(
 
 
 def update_event(event_uid: str, patch: dict[str, Any]) -> dict[str, Any] | None:
-    """Update only the fields supplied. `matter_uid` is resolved to `matter_id`."""
+    """Update only the fields supplied. `matter_uid` is resolved to `matter_id`.
+
+    Moving an event to another matter (or out of one) needs the right to add a
+    calendar entry there as well as the right to edit this one.
+    """
     ctx = get_current_context()
+    guard.event_or_404(event_uid, "edit")
     columns = {
         "title": patch.get("title"),
         "event_type": patch.get("event_type"),
@@ -208,7 +212,7 @@ def update_event(event_uid: str, patch: dict[str, Any]) -> dict[str, Any] | None
     # Passing matter_uid explicitly as null detaches the event from its matter.
     if "matter_uid" in patch:
         sets.append("matter_id = %s")
-        params.append(_matter_id(patch["matter_uid"], int(ctx["organization_id"])))
+        params.append(_matter_id(patch["matter_uid"]))
 
     if not sets:
         return get_event(event_uid)
@@ -218,7 +222,7 @@ def update_event(event_uid: str, patch: dict[str, Any]) -> dict[str, Any] | None
         f"""
         UPDATE workspace_events
         SET {", ".join(sets)}, updated_at = NOW()
-        WHERE event_uid = %s AND organization_id = %s
+        WHERE event_uid::text = %s AND organization_id = %s
         RETURNING event_uid::text
         """,
         params,
@@ -230,11 +234,12 @@ def update_event(event_uid: str, patch: dict[str, Any]) -> dict[str, Any] | None
 
 
 def delete_event(event_uid: str) -> bool:
+    guard.event_or_404(event_uid, "delete")
     ctx = get_current_context()
     rows = execute(
         """
         DELETE FROM workspace_events
-        WHERE event_uid = %s AND organization_id = %s
+        WHERE event_uid::text = %s AND organization_id = %s
         RETURNING id, title
         """,
         [event_uid, ctx["organization_id"]],

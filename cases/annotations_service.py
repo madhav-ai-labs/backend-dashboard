@@ -25,16 +25,19 @@ def _client_id(payload: dict[str, Any]) -> str | None:
 
 
 def list_annotations(case_uid: str) -> list[dict[str, Any]]:
-    """Every mark on a case, both engines, oldest first."""
+    """The caller's own marks on a case, both engines, oldest first.
+
+    A highlight is its author's working note: nobody else in the context sees it.
+    """
     ctx = get_current_context()
     rows = fetch_all(
         """
         SELECT payload
         FROM case_annotations
-        WHERE organization_id = %s AND case_uid = %s
+        WHERE organization_id = %s AND user_id = %s AND case_uid = %s
         ORDER BY created_at ASC
         """,
-        [ctx["organization_id"], case_uid],
+        [ctx["organization_id"], ctx["user_id"], case_uid],
     )
     # The stored payload IS the frontend's `StoredAnnotation`, so hand it back
     # unchanged rather than reassembling it.
@@ -60,6 +63,8 @@ def save_annotation(case_uid: str, payload: dict[str, Any]) -> dict[str, Any]:
         VALUES (%s, %s, %s, %s, %s, %s)
         ON CONFLICT (organization_id, case_uid, client_id)
         DO UPDATE SET payload = EXCLUDED.payload, engine = EXCLUDED.engine, updated_at = NOW()
+        -- Never another member's mark, even on an id collision.
+        WHERE case_annotations.user_id = EXCLUDED.user_id
         """,
         [ctx["organization_id"], ctx["user_id"], case_uid, engine, client_id, as_jsonb(payload)],
     )
@@ -71,10 +76,10 @@ def delete_annotation(case_uid: str, annotation_id: str) -> bool:
     rows = execute(
         """
         DELETE FROM case_annotations
-        WHERE organization_id = %s AND case_uid = %s AND client_id = %s
+        WHERE organization_id = %s AND user_id = %s AND case_uid = %s AND client_id = %s
         RETURNING id
         """,
-        [ctx["organization_id"], case_uid, annotation_id],
+        [ctx["organization_id"], ctx["user_id"], case_uid, annotation_id],
         returning=True,
     )
     return bool(rows)

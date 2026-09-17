@@ -4,7 +4,8 @@ from typing import Any, Optional
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
 
-from Backend.workspaces.service import add_section_item, create_workspace, delete_workspace, get_workspace, get_workspace_detail, count_workspaces, get_workspace_sections, list_practice_items, list_practice_tasks, list_workspaces, update_workspace_fields, update_workspace_metadata
+from Backend.authz import guard, registry, resources as res
+from Backend.workspaces.service import add_section_item, create_workspace, delete_workspace, get_workspace_detail, count_workspaces, get_workspace_sections, list_practice_items, list_practice_tasks, list_workspaces, readable_workspace, update_workspace_fields, update_workspace_metadata
 from Backend.workspaces import practice
 from Backend.workspaces.worklist import (
     WorklistError,
@@ -18,6 +19,9 @@ from Backend.workspaces.worklist import (
 
 router = APIRouter(prefix="/workspaces", tags=["Workspaces"])
 
+#: Matter statuses that take it out of active work.
+_ARCHIVE_STATUSES = frozenset({"archived", "closed"})
+
 
 class WorkspaceCreate(BaseModel):
     title: str
@@ -25,6 +29,7 @@ class WorkspaceCreate(BaseModel):
     court_name: Optional[str] = None
     case_number: Optional[str] = None
     client_name: Optional[str] = None
+    classification: Optional[str] = None
     metadata: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -40,6 +45,7 @@ class WorkspacePatch(BaseModel):
     case_number: Optional[str] = None
     client_name: Optional[str] = None
     status: Optional[str] = None
+    classification: Optional[str] = None
 
 
 class SectionItem(BaseModel):
@@ -52,9 +58,24 @@ class SectionItems(BaseModel):
     items: list[Any] = Field(default_factory=list)
 
 
+def _matter(matter_uid: str, verb: str = "view") -> res.Resource:
+    return guard.matter_or_404(matter_uid, verb)
+
+
+def _section(matter_uid: str, section: str, verb: str) -> res.Resource:
+    """A section of a matter the caller may `verb`. Sections are governed by
+    their own feature (tasks, notes, timeline, evidence, ...)."""
+    matter = _matter(matter_uid)
+    return guard.require(f"section.{verb}", res.section(matter, section))
+
+
 @router.post("")
 def create(payload: WorkspaceCreate):
-    return create_workspace(payload.title, payload.description, payload.court_name, payload.case_number, payload.client_name, payload.metadata)
+    try:
+        return create_workspace(payload.title, payload.description, payload.court_name, payload.case_number,
+                                payload.client_name, payload.metadata, payload.classification)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
 
 
 @router.get("")
@@ -65,7 +86,7 @@ def list_(
     count_only: bool = Query(False, description="Return only {'count': n}, with no rows and no limit"),
 ):
     """
-    Matters for this organization.
+    Matters the caller may open in this context.
 
     `count_only` exists because a nav badge needs a number, not rows: the list is
     capped at 100, so counting the rows gave a floor rather than a count, and it
@@ -82,8 +103,9 @@ def practice_tasks(
     limit: int = Query(100, ge=1, le=500),
 ):
     """
-    Outstanding tasks across every matter — what the Dashboard's Tasks panel
-    shows. Declared BEFORE `/{matter_uid}` so "tasks" is not matched as a uid.
+    Outstanding tasks across every matter the caller can read — what the
+    Dashboard's Tasks panel shows. Declared BEFORE `/{matter_uid}` so "tasks"
+    is not matched as a uid.
     """
     return {"results": list_practice_tasks(status, limit)}
 
@@ -91,24 +113,19 @@ def practice_tasks(
 @router.get("/notes")
 def practice_notes(limit: int = Query(200, ge=1, le=500)):
     """
-    Every matter's notes, flattened — the practice-wide Notes screen.
-
-    The mirror of `/tasks`. Without it the screen had to fan out one request per
-    matter and merge in the browser, which is fine at one matter and linear in
-    the caseload after that. Also declared BEFORE `/{matter_uid}`, or "notes" is
-    matched as a matter uid.
+    Notes from every matter the caller can read, flattened — the practice-wide
+    Notes screen. Also declared BEFORE `/{matter_uid}`.
 
     No `status` filter: unlike a task, a note is never done.
     """
     return {"results": list_practice_items("notes", limit=limit)}
 
 
-# ── The practice's own worklist ────────────────────────────────────────────
+# ── The caller's own practice worklist ────────────────────────────────────
 #
 # Distinct from `/tasks` and `/notes` above, and the distinction is the point.
-# Those roll UP across matters: every case's tasks, tagged with the case they
-# belong to. These are items that belong to no case at all -- "renew the bar
-# council registration" -- and live in their own table.
+# Those roll UP across matters. These are items that belong to no case at all
+# -- "renew the bar council registration" -- and to their author alone.
 #
 # Declared before `/{matter_uid}`, or "practice" is matched as a matter uid.
 
@@ -119,7 +136,7 @@ def practice_worklist(
     status: str = Query("all", pattern="^(open|done|all)$"),
     count_only: bool = Query(False, description="Return only {'count': n}"),
 ):
-    """One section of the practice's own worklist. `section` is tasks | notes."""
+    """One section of the caller's own worklist. `section` is tasks | notes."""
     try:
         if count_only:
             return {"count": practice.count_items(section, status=status)}
@@ -163,18 +180,37 @@ def delete_practice_item(section: str, item_id: str):
 
 @router.get("/{matter_uid}")
 def get(matter_uid: str):
-    ws = get_workspace(matter_uid)
+    _matter(matter_uid)
+    ws = readable_workspace(matter_uid)
     if not ws:
-        raise HTTPException(status_code=404, detail="Workspace not found")
+        raise HTTPException(status_code=404, detail="Not found.")
     return ws
 
 
 @router.patch("/{matter_uid}")
 def patch(matter_uid: str, payload: WorkspacePatch):
-    ws = get_workspace(matter_uid)
-    if not ws:
-        raise HTTPException(status_code=404, detail="Workspace not found")
+    matter = _matter(matter_uid)
+    # Every part of the patch is authorized for what it touches.
+    if payload.metadata is not None:
+        for section in payload.metadata:
+            guard.require("section.edit", res.section(matter, section), not_found=False)
+    if any(v is not None for v in (payload.title, payload.description, payload.court_name,
+                                   payload.case_number, payload.client_name)):
+        guard.require("matter.edit", matter, not_found=False)
+    if payload.status is not None:
+        verb = "archive" if payload.status in _ARCHIVE_STATUSES else (
+            "restore" if matter.state.get("matter_status") in _ARCHIVE_STATUSES else "edit")
+        guard.require(f"matter.{verb}", matter, not_found=False)
+    if payload.classification is not None:
+        if payload.classification not in registry.CLASSIFICATIONS:
+            raise HTTPException(status_code=422, detail="Unknown classification.")
+        guard.require("matter.classify", matter, not_found=False)
+        p = guard.principal()
+        if not p.personal_owner and not registry.at_most(payload.classification,
+                                                         p.snapshot.rules.get("clearance")):
+            raise HTTPException(status_code=422, detail="You can't classify a matter above your own clearance.")
 
+    ws = None
     if payload.metadata is not None:
         ws = update_workspace_metadata(matter_uid, payload.metadata)
     if any(
@@ -186,6 +222,7 @@ def patch(matter_uid: str, payload: WorkspacePatch):
             payload.case_number,
             payload.client_name,
             payload.status,
+            payload.classification,
         )
     ):
         ws = update_workspace_fields(
@@ -196,10 +233,13 @@ def patch(matter_uid: str, payload: WorkspacePatch):
             case_number=payload.case_number,
             client_name=payload.client_name,
             status=payload.status,
+            classification=payload.classification,
         )
+    if ws is None:
+        ws = readable_workspace(matter_uid)
     if not ws:
-        raise HTTPException(status_code=404, detail="Workspace not found")
-    return ws
+        raise HTTPException(status_code=404, detail="Not found.")
+    return readable_workspace(matter_uid)
 
 
 @router.delete("/{matter_uid}")
@@ -210,25 +250,25 @@ def delete(matter_uid: str):
     Its documents, sessions and artifacts are preserved — those foreign keys are
     ON DELETE SET NULL, so the work survives, detached from any matter.
     """
+    matter = _matter(matter_uid)
+    guard.require("matter.delete", matter, not_found=False)
     if not delete_workspace(matter_uid):
-        raise HTTPException(status_code=404, detail="Workspace not found")
+        raise HTTPException(status_code=404, detail="Not found.")
     return {"deleted": True, "matter_uid": matter_uid}
 
 
 @router.get("/{matter_uid}/detail")
 def detail(matter_uid: str):
-    """Everything the Matter Cabin renders, in one round trip (raw domain data)."""
+    """Everything the Matter Cabin renders that the caller may see, in one round trip."""
     payload = get_workspace_detail(matter_uid)
     if not payload:
-        raise HTTPException(status_code=404, detail="Workspace not found")
+        raise HTTPException(status_code=404, detail="Not found.")
     return payload
 
 
 @router.get("/{matter_uid}/sections")
 def sections(matter_uid: str):
-    ws = get_workspace(matter_uid)
-    if not ws:
-        raise HTTPException(status_code=404, detail="Workspace not found")
+    _matter(matter_uid)
     return get_workspace_sections(matter_uid)
 
 
@@ -237,10 +277,11 @@ def add_item(matter_uid: str, section: str, payload: SectionItem):
     allowed = {"notes", "timeline", "issues", "evidence_map", "contradictions", "hearing_prep", "saved_cases", "saved_paragraphs"}
     if section not in allowed:
         raise HTTPException(status_code=400, detail=f"Unsupported section: {section}")
+    _section(matter_uid, section, "edit")
     ws = add_section_item(matter_uid, section, payload.item)
     if not ws:
-        raise HTTPException(status_code=404, detail="Workspace not found")
-    return ws
+        raise HTTPException(status_code=404, detail="Not found.")
+    return readable_workspace(matter_uid)
 
 
 @router.put("/{matter_uid}/sections/{section}")
@@ -252,12 +293,13 @@ def replace_section(matter_uid: str, section: str, payload: SectionItems):
     changes should use the item routes below, which merge server-side and so
     cannot lose a concurrent edit.
     """
+    _section(matter_uid, section, "edit")
     try:
         items = replace_items(matter_uid, section, payload.items)
     except WorklistError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     if items is None:
-        raise HTTPException(status_code=404, detail="Workspace not found")
+        raise HTTPException(status_code=404, detail="Not found.")
     return {"items": items}
 
 
@@ -270,6 +312,7 @@ def upsert_section_item(matter_uid: str, section: str, item_id: str, payload: Se
     different items of the same list keep both changes — the whole-array PATCH
     this replaces would silently drop one.
     """
+    _section(matter_uid, section, "edit")
     try:
         item = validate_item(section, payload.item)
     except WorklistError as exc:
@@ -277,7 +320,7 @@ def upsert_section_item(matter_uid: str, section: str, item_id: str, payload: Se
 
     items = upsert_item(matter_uid, section, item_id, item)
     if items is None:
-        raise HTTPException(status_code=404, detail="Workspace not found")
+        raise HTTPException(status_code=404, detail="Not found.")
     return {"items": items}
 
 
@@ -289,10 +332,11 @@ def delete_section_item(matter_uid: str, section: str, item_id: str):
     Deleting the event here rather than trusting the client means a failed
     browser request cannot leave a reminder for a task that no longer exists.
     """
+    _section(matter_uid, section, "edit")
     existing = find_item(matter_uid, section, item_id)
     items = delete_item(matter_uid, section, item_id)
     if items is None:
-        raise HTTPException(status_code=404, detail="Workspace not found")
+        raise HTTPException(status_code=404, detail="Not found.")
     if existing:
-        delete_mirrored_event(existing.get("eventUid"))
+        delete_mirrored_event(existing.get("eventUid"), matter_uid=matter_uid)
     return {"items": items}

@@ -95,7 +95,7 @@ def get_items(matter_uid: str, section: str) -> list[dict[str, Any]] | None:
         """
         SELECT COALESCE(metadata -> %s, '[]'::jsonb) AS items
         FROM workspace_matters
-        WHERE matter_uid = %s AND organization_id = %s
+        WHERE matter_uid::text = %s AND organization_id = %s
         """,
         [section, matter_uid, ctx["organization_id"]],
     )
@@ -130,7 +130,7 @@ def upsert_item(
         WITH cur AS (
             SELECT id, COALESCE(metadata -> %(key)s, '[]'::jsonb) AS arr
             FROM workspace_matters
-            WHERE matter_uid = %(uid)s AND organization_id = %(org)s
+            WHERE matter_uid::text = %(uid)s AND organization_id = %(org)s
             FOR UPDATE
         ), merged AS (
             SELECT
@@ -181,7 +181,7 @@ def delete_item(matter_uid: str, section: str, item_id: str) -> list[dict[str, A
         WITH cur AS (
             SELECT id, COALESCE(metadata -> %(key)s, '[]'::jsonb) AS arr
             FROM workspace_matters
-            WHERE matter_uid = %(uid)s AND organization_id = %(org)s
+            WHERE matter_uid::text = %(uid)s AND organization_id = %(org)s
             FOR UPDATE
         ), merged AS (
             SELECT
@@ -234,7 +234,7 @@ def replace_items(
         UPDATE workspace_matters
         SET metadata = jsonb_set(COALESCE(metadata, '{}'::jsonb), ARRAY[%s], %s::jsonb),
             updated_at = NOW()
-        WHERE matter_uid = %s AND organization_id = %s
+        WHERE matter_uid::text = %s AND organization_id = %s
         RETURNING metadata -> %s AS items
         """,
         [section, as_jsonb(validated), matter_uid, ctx["organization_id"], section],
@@ -246,18 +246,34 @@ def replace_items(
     return result if isinstance(result, list) else []
 
 
-def delete_mirrored_event(event_uid: str | None) -> None:
+def delete_mirrored_event(event_uid: str | None, *, matter_uid: str | None = None) -> None:
     """
     Remove the calendar event a task/note mirrored into.
 
     Called server-side on item delete so a stray reminder cannot outlive its
     task. The client also tries this, but its attempt is best-effort and a failed
     request would otherwise orphan the event permanently.
+
+    The uid comes from the stored item, so it is bounded to where that item
+    lives: a matter item's event must belong to the same matter, a practice
+    item's event must be the caller's own matterless event. An item cannot be
+    used to delete somebody else's calendar entry.
     """
     if not event_uid:
         return
     ctx = get_current_context()
-    execute(
-        "DELETE FROM workspace_events WHERE event_uid = %s AND organization_id = %s",
-        [event_uid, ctx["organization_id"]],
-    )
+    if matter_uid:
+        execute(
+            """
+            DELETE FROM workspace_events e USING workspace_matters m
+            WHERE e.event_uid::text = %s AND e.organization_id = %s
+              AND m.id = e.matter_id AND m.matter_uid::text = %s AND m.organization_id = %s
+            """,
+            [event_uid, ctx["organization_id"], matter_uid, ctx["organization_id"]],
+        )
+    else:
+        execute(
+            "DELETE FROM workspace_events WHERE event_uid::text = %s AND organization_id = %s "
+            "AND matter_id IS NULL AND created_by_user_id = %s",
+            [event_uid, ctx["organization_id"], ctx["user_id"]],
+        )

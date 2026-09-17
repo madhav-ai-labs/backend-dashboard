@@ -2,24 +2,26 @@ from __future__ import annotations
 
 from typing import Any
 
+from Backend.authz import guard
 from Backend.db import execute, fetch_all, fetch_one, rows_to_jsonable, to_jsonable, as_jsonb
 from Backend.auth.context import get_current_context
 from Backend.sessions.memory_bridge import send_message_to_memory
 
+# A research session belongs to its context. Inside a matter it follows the
+# matter's research access; outside one it is its author's own history.
+
 
 def create_session(title: str, session_type: str = "research", matter_uid: str | None = None, metadata: dict[str, Any] | None = None) -> dict[str, Any]:
     ctx = get_current_context()
-    matter_id = None
-    if matter_uid:
-        m = fetch_one("SELECT id FROM workspace_matters WHERE matter_uid = %s AND organization_id = %s", [matter_uid, ctx["organization_id"]])
-        matter_id = m["id"] if m else None
+    matter = guard.create_in("session", matter_uid, feature="research")
     rows = execute(
         """
         INSERT INTO workspace_sessions(organization_id, matter_id, user_id, title, session_type, status, metadata)
         VALUES (%s, %s, %s, %s, %s, 'active', %s)
-        RETURNING id, session_uid::text, organization_id, matter_id, user_id, title, session_type, status, metadata, created_at, updated_at
+        RETURNING id, session_uid::text, organization_id, matter_id, user_id, title, session_type, status, classification, metadata, created_at, updated_at
         """,
-        [ctx["organization_id"], matter_id, ctx["user_id"], title, session_type, as_jsonb(metadata or {})],
+        [ctx["organization_id"], matter.id if matter else None, ctx["user_id"], title, session_type,
+         as_jsonb(metadata or {})],
         returning=True,
     )
     return to_jsonable(rows[0])
@@ -27,13 +29,12 @@ def create_session(title: str, session_type: str = "research", matter_uid: str |
 
 def _session_filters(matter_uid: str | None) -> tuple[str, list[Any]]:
     """The WHERE shared by the list and the count, so the two cannot disagree."""
-    ctx = get_current_context()
-    params: list[Any] = [ctx["organization_id"]]
-    where = "s.organization_id = %s"
+    scope_sql, params = guard.scope("session", "view", "s")
+    where = scope_sql
     if matter_uid:
-        where += " AND m.matter_uid = %s"
-        params.append(matter_uid)
-    return where, params
+        where += " AND m.matter_uid::text = %s"
+        params = [*params, matter_uid]
+    return where, list(params)
 
 
 def count_sessions(matter_uid: str | None = None) -> int:
@@ -56,8 +57,8 @@ def list_sessions(matter_uid: str | None = None, limit: int = 50, offset: int = 
     params.extend([limit, offset])
     rows = fetch_all(
         f"""
-        SELECT s.id, s.session_uid::text, s.title, s.session_type, s.status, s.metadata, s.created_at, s.updated_at,
-               m.matter_uid::text, m.title AS matter_title
+        SELECT s.id, s.session_uid::text, s.title, s.session_type, s.status, s.classification, s.metadata,
+               s.created_at, s.updated_at, m.matter_uid::text, m.title AS matter_title
         FROM workspace_sessions s
         LEFT JOIN workspace_matters m ON m.id = s.matter_id
         WHERE {where}
@@ -69,15 +70,18 @@ def list_sessions(matter_uid: str | None = None, limit: int = 50, offset: int = 
     return rows_to_jsonable(rows)
 
 
-def get_session(session_uid: str) -> dict[str, Any] | None:
+def get_session(session_uid: str, verb: str = "view") -> dict[str, Any] | None:
+    """The session, if the caller may `verb` it (otherwise AccessDenied → 404)."""
+    guard.session_or_404(session_uid, verb)
     ctx = get_current_context()
     row = fetch_one(
         """
-        SELECT s.id, s.session_uid::text, s.organization_id, s.matter_id, s.user_id, s.title, s.session_type, s.status, s.metadata, s.created_at, s.updated_at,
+        SELECT s.id, s.session_uid::text, s.organization_id, s.matter_id, s.user_id, s.title, s.session_type,
+               s.status, s.classification, s.metadata, s.created_at, s.updated_at,
                m.matter_uid::text, m.title AS matter_title
         FROM workspace_sessions s
         LEFT JOIN workspace_matters m ON m.id = s.matter_id
-        WHERE s.session_uid = %s AND s.organization_id = %s
+        WHERE s.session_uid::text = %s AND s.organization_id = %s
         """,
         [session_uid, ctx["organization_id"]],
     )
@@ -86,7 +90,7 @@ def get_session(session_uid: str) -> dict[str, Any] | None:
 
 def add_message(session_uid: str, role: str, content: str, evidence: list[dict[str, Any]] | None = None, metadata: dict[str, Any] | None = None, *, send_to_memory_now: bool = False) -> dict[str, Any] | None:
     ctx = get_current_context()
-    session = get_session(session_uid)
+    session = get_session(session_uid, "edit")
     if not session:
         return None
     rows = execute(
@@ -115,11 +119,11 @@ def get_messages(session_uid: str, limit: int = 100, offset: int = 0) -> list[di
         """
         SELECT id, role, content, evidence, metadata, created_at
         FROM workspace_messages
-        WHERE session_id = %s
+        WHERE session_id = %s AND organization_id = %s
         ORDER BY created_at ASC, id ASC
         LIMIT %s OFFSET %s
         """,
-        [session["id"], limit, offset],
+        [session["id"], session["organization_id"], limit, offset],
     )
     return rows_to_jsonable(rows)
 
@@ -130,4 +134,6 @@ def branch_session(session_uid: str, title: str | None = None) -> dict[str, Any]
         return None
     meta = original.get("metadata") or {}
     meta = {**meta, "branched_from": session_uid}
+    # A branch is a new session where the original lives; creating it there is
+    # authorized in its own right.
     return create_session(title or f"Branch of {original['title']}", original.get("session_type") or "research", original.get("matter_uid"), meta)

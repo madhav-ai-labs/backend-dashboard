@@ -10,6 +10,10 @@ These items belong to the practice instead. They live in
 `workspace_practice_items` (see `schema/workspace_practice_items.sql`) and carry
 no matter at all, so deleting a matter cannot touch them.
 
+They are their author's own: inside an organization, one member's practice
+reminders are nobody else's business, so every read and write is filtered by
+the author as well as the context.
+
 Two things are deliberately shared with the matter store rather than reimplemented:
 
 * `validate_item` — one validator for both, so a practice task and a matter task
@@ -90,10 +94,10 @@ def list_items(section: str) -> list[dict[str, Any]]:
         f"""
         SELECT section, item_id, done, pinned, event_uid::text AS event_uid, payload
         FROM workspace_practice_items
-        WHERE organization_id = %s AND section = %s
+        WHERE organization_id = %s AND created_by_user_id = %s AND section = %s
         ORDER BY {_order_by(section)}
         """,
-        [ctx["organization_id"], section],
+        [ctx["organization_id"], ctx["user_id"], section],
     )
     return [_payload(row) for row in rows]
 
@@ -106,9 +110,9 @@ def find_item(section: str, item_id: str) -> dict[str, Any] | None:
         """
         SELECT section, item_id, done, pinned, event_uid::text AS event_uid, payload
         FROM workspace_practice_items
-        WHERE organization_id = %s AND section = %s AND item_id = %s
+        WHERE organization_id = %s AND created_by_user_id = %s AND section = %s AND item_id = %s
         """,
-        [ctx["organization_id"], section, item_id],
+        [ctx["organization_id"], ctx["user_id"], section, item_id],
     )
     return _payload(row) if row else None
 
@@ -134,6 +138,8 @@ def upsert_item(section: str, item_id: str, item: dict[str, Any]) -> list[dict[s
             event_uid  = EXCLUDED.event_uid,
             payload    = EXCLUDED.payload,
             updated_at = NOW()
+        -- Never another member's item, even on an id collision.
+        WHERE workspace_practice_items.created_by_user_id = EXCLUDED.created_by_user_id
         """,
         [
             ctx["organization_id"],
@@ -156,9 +162,9 @@ def delete_item(section: str, item_id: str) -> list[dict[str, Any]]:
     execute(
         """
         DELETE FROM workspace_practice_items
-        WHERE organization_id = %s AND section = %s AND item_id = %s
+        WHERE organization_id = %s AND created_by_user_id = %s AND section = %s AND item_id = %s
         """,
-        [ctx["organization_id"], section, item_id],
+        [ctx["organization_id"], ctx["user_id"], section, item_id],
     )
     return list_items(section)
 
@@ -175,9 +181,9 @@ def count_items(section: str, *, status: str = "all") -> int:
     sql = """
         SELECT COUNT(*) AS count
         FROM workspace_practice_items
-        WHERE organization_id = %s AND section = %s
+        WHERE organization_id = %s AND created_by_user_id = %s AND section = %s
     """
-    params: list[Any] = [ctx["organization_id"], section]
+    params: list[Any] = [ctx["organization_id"], ctx["user_id"], section]
     if section == "tasks" and status in ("open", "done"):
         sql += " AND done = %s"
         params.append(status == "done")
