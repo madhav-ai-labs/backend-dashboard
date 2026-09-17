@@ -231,15 +231,34 @@ class JobContext:
             self.degradation = {"level": int(level), "name": level.name.lower(), "reason": reason}
             self.emit("degradation", self.degradation)
 
+    def reauthorize(self) -> None:
+        """Re-check, from the database, that the job's user may still do this.
+
+        Run at the start and again at the commit point: a membership suspended,
+        an assignment ended or a grant revoked while the job ran stops the write.
+        The refreshed principal replaces the one the executor's service calls use.
+        """
+        from Backend.authz.principal import replace_current
+        from Backend.orchestration import control_plane
+
+        principal = control_plane.principal_for(self.tenant)
+        if principal.kind == "anonymous":
+            raise OrchestrationError("permission_denied", "Access to this workspace has ended.")
+        replace_current(principal)
+        if self.op.authorize:
+            self.op.authorize(self.tenant, self.payload)
+
     def before_commit(self) -> None:
         """The last moment a job can be stopped. Call immediately before any write.
 
-        Checks cancellation, re-checks the inputs' versions against the snapshot
-        (§25) and moves the job to COMMITTING by compare-and-set. After this a
-        cancel is refused — and if the process dies here the job is dead-lettered
-        for review rather than retried, because it may already have written.
+        Checks cancellation, re-authorizes the job's user, re-checks the inputs'
+        versions against the snapshot (§25) and moves the job to COMMITTING by
+        compare-and-set. After this a cancel is refused — and if the process dies
+        here the job is dead-lettered for review rather than retried, because it
+        may already have written.
         """
         self.checkpoint()
+        self.reauthorize()
         from Backend.orchestration import versions
 
         decision = versions.check(self.op, self.job, self.tenant, phase="commit")
@@ -356,13 +375,22 @@ def execute_job(job_id: int, worker_id: str) -> str:
     from Backend.orchestration import control_plane
 
     identity_token = None
+    principal_scope = None
     try:
         identity_token = set_context(control_plane.identity_for(ctx.tenant))
+        # The job runs as the user who asked for it (or as the platform, for
+        # platform work) — re-validated now, not trusted from admission.
+        from Backend.authz.principal import acting_as
+
+        principal_scope = acting_as(control_plane.principal_for(ctx.tenant))
+        principal_scope.__enter__()
         audit.record(AuditEventType.JOB_STARTED, organization_id=ctx.tenant.organization_id,
                      actor_id=ctx.tenant.user_id, resource_type="job", resource_id=ctx.job_uid,
                      job_id=job_id, request_id=claimed.get("request_id"),
                      metadata={"operation": op.name, "attempt": claimed["attempts"], "worker": worker_id})
-        if op.authorize:
+        if not ctx.tenant.system:
+            ctx.reauthorize()
+        elif op.authorize:
             op.authorize(ctx.tenant, ctx.payload)
 
         from Backend.orchestration import versions
@@ -434,6 +462,8 @@ def execute_job(job_id: int, worker_id: str) -> str:
     finally:
         with _registry_lock:
             _running.pop(job_id, None)
+        if principal_scope is not None:
+            principal_scope.__exit__(None, None, None)
         if identity_token is not None:
             reset_context(identity_token)
         emitter.close()

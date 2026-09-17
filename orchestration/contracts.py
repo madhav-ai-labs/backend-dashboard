@@ -326,6 +326,12 @@ def classify_exception(exc: BaseException) -> OrchestrationError:
         return OrchestrationError("dependency_unavailable", text)
     if name in {"ReadTimeout", "TimeoutError", "QueryCanceled"} or "statement timeout" in lowered:
         return OrchestrationError("timeout", text)
+    if name == "AccessDenied":
+        # Authorization refused inside a job: never retried, and worded exactly
+        # like the API's refusal (the reason stays in the audit stream).
+        not_found = getattr(exc, "not_found", True)
+        return OrchestrationError("not_found" if not_found else "permission_denied",
+                                  getattr(exc, "public_detail", "Not found."))
     if name == "HTTPException":
         status = getattr(exc, "status_code", 500)
         detail = getattr(exc, "detail", text)

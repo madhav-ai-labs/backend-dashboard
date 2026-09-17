@@ -29,14 +29,17 @@ def plan_for(organization_id: int) -> str:
 
 
 def role_for(organization_id: int, user_id: int | None) -> str | None:
+    """The member's role key, for display and telemetry only. Every decision
+    goes through `authz` (see `principal_for` / `require_admin`)."""
     if user_id is None:
         return None
 
     def load() -> str | None:
         row = fetch_one(
             """
-            SELECT role FROM organization_members
-            WHERE organization_id = %s AND user_id = %s AND COALESCE(status, 'active') = 'active'
+            SELECT COALESCE(r.key, m.role) AS role FROM organization_members m
+            LEFT JOIN authz_roles r ON r.id = m.role_id
+            WHERE m.organization_id = %s AND m.user_id = %s AND m.status = 'active'
             """,
             [organization_id, user_id],
         )
@@ -63,11 +66,13 @@ def tenant_from_request(*, matter_id: int | None = None, case_uid: str | None = 
 
 
 def system_tenant(*, case_uid: str | None = None) -> TenantContext:
-    """The platform acting for itself — healing, drills. Uses the dev/system org."""
-    from Backend.services.dev_context import get_dev_context
+    """The platform acting for itself — healing, research prefetch, drills.
 
-    ctx = get_dev_context()
-    org = int(ctx["organization_id"])
+    Recorded against the Madhav.ai platform context, which has no members, so
+    platform work never lands in anyone's workspace or job list."""
+    from Backend.authz.contexts import platform_context_id
+
+    org = platform_context_id()
     return TenantContext(organization_id=org, user_id=None, plan_type=plan_for(org), role="system",
                          case_uid=case_uid, system=True)
 
@@ -89,23 +94,40 @@ def identity_for(tenant: TenantContext) -> dict[str, Any]:
             user = fetch_one("SELECT user_uid::text AS user_uid, email FROM app_users WHERE id = %s",
                              [tenant.user_id]) or {}
             identity.update(user_uid=user.get("user_uid"), user_email=user.get("email"))
-        elif tenant.system:
-            from Backend.services.dev_context import get_dev_context
-
-            dev = get_dev_context()
-            if int(dev["organization_id"]) == tenant.organization_id:
-                identity = dict(dev)
         return identity
 
     return dict(cache.cached(cache.key("identity", tenant=tenant.organization_id, user=tenant.user_id,
                                        system=tenant.system), cache.PERMISSION_TTL_S, load))
 
 
-def require_admin(tenant: TenantContext) -> None:
+def principal_for(tenant: TenantContext):
+    """The authorization principal a tenant context acts as.
+
+    A user's context is re-validated here — a job recorded for an organization
+    the user has since left gets an anonymous principal, which nothing allows."""
+    from Backend.authz.principal import ANONYMOUS, context_is_usable, service_principal, user_principal
+
+    if tenant.system or tenant.user_id is None:
+        return service_principal("orchestration", tenant.organization_id)
+    row = fetch_one("SELECT id, org_type, status, owner_user_id FROM organizations WHERE id = %s",
+                    [tenant.organization_id])
+    if not context_is_usable(row, tenant.user_id):
+        return ANONYMOUS
+    return user_principal(tenant.user_id, tenant.organization_id)
+
+
+def can_operate(tenant: TenantContext, capability: str = "ops.view") -> bool:
+    """Operational visibility: platform work, or `ops.view` in this context."""
     if tenant.system:
-        return
-    if tenant.role not in ("owner", "admin"):
-        raise OrchestrationError("permission_denied", "Only an organisation owner or admin can do that.")
+        return True
+    from Backend.authz import engine
+
+    return engine.authorize_capability(principal_for(tenant), capability).allowed
+
+
+def require_admin(tenant: TenantContext, capability: str = "ops.view") -> None:
+    if not can_operate(tenant, capability):
+        raise OrchestrationError("permission_denied", "You do not have permission to do that.")
 
 
 def quota_limits(plan_type: str) -> list[dict[str, Any]]:

@@ -119,9 +119,25 @@ def _tenant(tenant: TenantContext | None, payload: dict[str, Any]) -> TenantCont
             if type(exc).__name__ == "NotAuthenticated":
                 raise OrchestrationError("permission_denied", "Please sign in to do that.") from None
             raise
-    matter_id = payload.get("matter_id")
-    return tenant.with_case(case_uid=payload.get("case_uid") or None,
-                            matter_id=int(matter_id) if isinstance(matter_id, int) else None)
+    return tenant.with_case(case_uid=payload.get("case_uid") or None, matter_id=_verified_matter(tenant, payload))
+
+
+def _verified_matter(tenant: TenantContext, payload: dict[str, Any]) -> int | None:
+    """The matter this request is about — resolved from the database and only
+    if the caller may see it. A client-supplied id is never trusted: the matter
+    drives priority (a hearing on its calendar makes work urgent) and is
+    recorded on the job."""
+    uid = payload.get("matter_uid")
+    if not uid or tenant.system:
+        return None
+    from Backend.authz import engine, resources as res
+
+    matter = res.matter(str(uid))
+    if matter is None or matter.org_id != tenant.organization_id:
+        return None
+    if not engine.authorize(control_plane.principal_for(tenant), "matter.view", matter).allowed:
+        return None
+    return matter.id
 
 
 def _replay_handle(op: registry.Operation, request_row: dict[str, Any]) -> Handle:
@@ -320,40 +336,69 @@ def _codes() -> set[str]:
 # Access and cancellation
 # ---------------------------------------------------------------------------
 
-def _can_see(tenant: TenantContext, row: dict[str, Any]) -> bool:
+FULL = "full"
+REDACTED = "redacted"
+
+
+def visibility(tenant: TenantContext, row: dict[str, Any]) -> str | None:
+    """How much of a request/workflow/job row the caller may see.
+
+    full       the caller's own work (or the platform's, for the platform)
+    redacted   someone else's work in this context, for holders of `ops.view`:
+               operation, status and timings — never payload, result, case or
+               error text, which carry the content of work the operator may
+               not be allowed to read
+    None       nothing (answered exactly like "no such job")
+    """
     if int(row["organization_id"]) != tenant.organization_id:
-        return False
-    if tenant.system or tenant.role in ("owner", "admin"):
-        return True
-    return row.get("user_id") is None or row.get("user_id") == tenant.user_id
+        return None
+    if tenant.system:
+        return FULL
+    if row.get("user_id") is not None and row.get("user_id") == tenant.user_id:
+        return FULL
+    principal = control_plane.principal_for(tenant)
+    if principal.personal_owner:
+        # Everything recorded in a Personal context is its owner's.
+        return FULL
+    if control_plane.can_operate(tenant):
+        return REDACTED
+    return None
 
 
-def job_for(job_uid: str, tenant: TenantContext | None = None) -> dict[str, Any]:
+def _can_see(tenant: TenantContext, row: dict[str, Any]) -> bool:
+    return visibility(tenant, row) == FULL
+
+
+def job_for(job_uid: str, tenant: TenantContext | None = None, *, allow_redacted: bool = False) -> dict[str, Any]:
     tenant = tenant or control_plane.tenant_from_request()
     try:
         row = store.get_job(uid=job_uid)
     except Exception:
         row = None
-    if not row or not _can_see(tenant, row):
+    seen = visibility(tenant, row) if row else None
+    if seen is None or (seen == REDACTED and not allow_redacted):
         # The same answer for "no such job" and "not yours" (§32).
         raise OrchestrationError("not_found", "No such job.")
-    return row
+    return {**row, "_visibility": seen}
 
 
-def workflow_for(workflow_uid: str, tenant: TenantContext | None = None) -> dict[str, Any]:
+def workflow_for(workflow_uid: str, tenant: TenantContext | None = None, *,
+                 allow_redacted: bool = False) -> dict[str, Any]:
     tenant = tenant or control_plane.tenant_from_request()
     try:
         row = store.get_workflow(uid=workflow_uid)
     except Exception:
         row = None
-    if not row or not _can_see(tenant, row):
+    seen = visibility(tenant, row) if row else None
+    if seen is None or (seen == REDACTED and not allow_redacted):
         raise OrchestrationError("not_found", "No such workflow.")
-    return row
+    return {**row, "_visibility": seen}
 
 
 def cancel(job_uid: str, tenant: TenantContext | None = None, *, reason: str = "cancelled by the user") -> dict[str, Any]:
     tenant = tenant or control_plane.tenant_from_request()
-    row = job_for(job_uid, tenant)
+    # An operator with `ops.view` may stop someone else's job without seeing it.
+    row = job_for(job_uid, tenant, allow_redacted=True)
     if row["status"] in _TERMINAL:
         return {"job_id": job_uid, "status": row["status"], "cancelled": row["status"] == "cancelled"}
     if row["status"] == JobStatus.COMMITTING.value:
@@ -380,7 +425,7 @@ def cancel(job_uid: str, tenant: TenantContext | None = None, *, reason: str = "
 
 def cancel_workflow(workflow_uid: str, tenant: TenantContext | None = None, *,
                     reason: str = "cancelled by the user") -> dict[str, Any]:
-    row = workflow_for(workflow_uid, tenant)
+    row = workflow_for(workflow_uid, tenant, allow_redacted=True)
     count = workflow_engine.cancel(row["id"], reason)
     return {"workflow_id": workflow_uid, "cancelled_jobs": count}
 

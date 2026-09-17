@@ -24,6 +24,13 @@ from Backend.orchestration.contracts import AuditEventType
 
 GENESIS = "genesis"
 
+#: Structured authorization fields (schema/authorization.sql).
+EXTRA_FIELDS: tuple[str, ...] = (
+    "actor_type", "matter_id", "feature", "action", "decision", "reason_code", "permission_source",
+    "target_user_id", "previous_state", "new_state", "session_uid", "policy_version", "correlation_id",
+)
+_JSON_FIELDS = frozenset({"previous_state", "new_state"})
+
 
 def _canonical(fields: dict[str, Any]) -> str:
     return json.dumps(to_jsonable(fields), sort_keys=True, separators=(",", ":"), default=str)
@@ -44,8 +51,16 @@ def write(
     request_id: int | None = None,
     job_id: int | None = None,
     metadata: dict[str, Any] | None = None,
+    **extra: Any,
 ) -> str:
-    """Append one event inside the caller's transaction. Returns its hash."""
+    """Append one event inside the caller's transaction. Returns its hash.
+
+    `extra` carries the structured authorization fields (`EXTRA_FIELDS`): the
+    actor type, matter, feature, action, decision, reason code, permission
+    source, target user, previous and new state, session, policy version and
+    correlation id. Each is hashed only when set, so rows written before these
+    fields existed still verify.
+    """
     tenant = organization_id if organization_id is not None else 0
     # Serialise writers per tenant so two concurrent events cannot both chain
     # onto the same predecessor. Released when the caller's transaction ends.
@@ -66,15 +81,21 @@ def write(
         "job_id": job_id,
         "metadata": metadata or {},
     }
+    unknown = set(extra) - set(EXTRA_FIELDS)
+    if unknown:
+        raise ValueError(f"unknown audit fields: {sorted(unknown)}")
+    set_extra = {k: v for k, v in extra.items() if v is not None}
+    fields.update(set_extra)
     digest = _digest(prev_hash, fields)
+    columns = ["organization_id", "actor_id", "event_type", "resource_type", "resource_id", "request_id",
+               "job_id", "metadata", "prev_hash", "hash"] + list(set_extra)
+    values = [organization_id, actor_id, str(event_type), resource_type, fields["resource_id"], request_id,
+              job_id, as_jsonb(to_jsonable(metadata or {})), prev_hash, digest]
+    for key, value in set_extra.items():
+        values.append(as_jsonb(to_jsonable(value)) if key in _JSON_FIELDS else value)
     cur.execute(
-        """
-        INSERT INTO audit_events (organization_id, actor_id, event_type, resource_type, resource_id,
-                                  request_id, job_id, metadata, prev_hash, hash)
-        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-        """,
-        [organization_id, actor_id, str(event_type), resource_type, fields["resource_id"],
-         request_id, job_id, as_jsonb(to_jsonable(metadata or {})), prev_hash, digest],
+        f"INSERT INTO audit_events ({', '.join(columns)}) VALUES ({', '.join(['%s'] * len(columns))})",
+        values,
     )
     return digest
 
@@ -95,9 +116,9 @@ def verify_chain(organization_id: int | None, *, cur=None) -> dict[str, Any]:
     prove a tampered row is caught without ever committing the tampering).
     """
     tenant = organization_id if organization_id is not None else 0
-    sql = """
+    sql = f"""
         SELECT id, organization_id, actor_id, event_type, resource_type, resource_id, request_id, job_id,
-               metadata, prev_hash, hash
+               metadata, prev_hash, hash, {', '.join(EXTRA_FIELDS)}
         FROM audit_events WHERE COALESCE(organization_id, 0) = %s ORDER BY id
     """
     if cur is not None:
@@ -109,6 +130,7 @@ def verify_chain(organization_id: int | None, *, cur=None) -> dict[str, Any]:
     for r in rows:
         fields = {k: r[k] for k in ("organization_id", "actor_id", "event_type", "resource_type", "resource_id",
                                     "request_id", "job_id", "metadata")}
+        fields.update({k: r[k] for k in EXTRA_FIELDS if r.get(k) is not None})
         if r["prev_hash"] != prev or _digest(prev, fields) != r["hash"]:
             return {"ok": False, "checked": len(rows), "first_bad_id": r["id"]}
         prev = r["hash"]
