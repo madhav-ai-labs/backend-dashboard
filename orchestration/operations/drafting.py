@@ -85,6 +85,47 @@ def _validate_generate(payload: dict[str, Any], tenant) -> dict[str, Any]:
     return payload
 
 
+def _as(tenant):
+    from Backend.orchestration import control_plane
+
+    return control_plane.principal_for(tenant)
+
+
+def _authorize_generate(tenant, payload: dict[str, Any]) -> None:
+    """A new draft lands in a matter (or the context): creating it there, and
+    reading the research session it cites, must both be allowed."""
+    from Backend.authz import guard, resources as res
+
+    who = _as(tenant)
+    matter_uid = payload.get("matter_uid")
+    if matter_uid:
+        matter = res.matter(matter_uid)
+        guard.require("artifact.create", res.in_matter(matter, "artifact", feature="drafting") if matter else None,
+                      who=who)
+    else:
+        guard.require("artifact.create", res.in_context(tenant.organization_id, "artifact", feature="drafting",
+                                                        creator=tenant.user_id), who=who)
+    if payload.get("session_uid"):
+        guard.require("session.view", res.session(payload["session_uid"]), who=who)
+
+
+def _authorize_artifact(*verbs: str):
+    def check(tenant, payload: dict[str, Any]) -> None:
+        from Backend.authz import guard, resources as res
+
+        guard.require_any(tuple(f"artifact.{v}" for v in verbs), res.artifact(payload.get("artifact_uid") or ""),
+                          who=_as(tenant))
+    return check
+
+
+def _authorize_export(tenant, payload: dict[str, Any]) -> None:
+    from Backend.authz.principal import acting_as
+    from Backend.drafting import drafting_router as dr
+
+    with acting_as(_as(tenant)):
+        dr.authorize_export(payload)
+
+
 def _blocking(ctx: JobContext) -> bool:
     """The blocking endpoints make one blocking model call, as they always did;
     the streaming ones stream. Either way it is the same job."""
@@ -152,7 +193,7 @@ registry.register(Operation(
     name="drafting.generate", feature="drafting", queue_class=QueueClass.AI, mode=ExecutionMode.ATTACHED,
     slo_class=SLOClass.ATTACHED_AI, priority_class=PriorityClass.NORMAL, grounding=GroundingKind.GENERATIVE,
     resource_profile=_DRAFT_PROFILE, timeout_s=900.0, max_attempts=1, soft_requires=("ollama",),
-    ladder=_LADDER, validate=_validate_generate, executor=_generate,
+    ladder=_LADDER, validate=_validate_generate, authorize=_authorize_generate, executor=_generate,
 ))
 
 
@@ -233,7 +274,7 @@ registry.register(Operation(
     slo_class=SLOClass.ATTACHED_AI, priority_class=PriorityClass.NORMAL, grounding=GroundingKind.GENERATIVE,
     stale_policy=StalePolicy.CANCEL, version_inputs=("artifact",),
     resource_profile=_DRAFT_PROFILE, timeout_s=900.0, max_attempts=1, soft_requires=("ollama",),
-    ladder=_LADDER, validate=_validate_refine, executor=_refine,
+    ladder=_LADDER, validate=_validate_refine, authorize=_authorize_artifact("edit"), executor=_refine,
 ))
 
 
@@ -247,7 +288,7 @@ def _validate_review(payload: dict[str, Any], tenant) -> dict[str, Any]:
     from Backend.artifacts.service import get_artifact
     from Backend.drafting import content as content_layer
 
-    artifact = get_artifact(payload.get("artifact_uid") or "")
+    artifact = get_artifact(payload.get("artifact_uid") or "", ("review", "suggest"))
     if not artifact:
         raise HTTPException(status_code=404, detail=f"Artifact '{payload.get('artifact_uid')}' not found.")
     if not content_layer.to_plain_text(artifact.get("content") or "").strip():
@@ -266,7 +307,7 @@ def _review(ctx: JobContext) -> ExecutorResult:
 
     uid = ctx.payload["artifact_uid"]
     try:
-        artifact = get_artifact(uid)
+        artifact = get_artifact(uid, ("review", "suggest"))
         if not artifact:
             raise OrchestrationError("not_found", f"Artifact '{uid}' not found.")
         draft = artifact.get("content") or ""
@@ -302,7 +343,7 @@ def _review(ctx: JobContext) -> ExecutorResult:
         # Persisted only once the review has actually finished, stamped with the
         # version it read — a cancelled review records nothing.
         ctx.before_commit()
-        update_artifact_content_json(uid, {"ai_review": result.as_dict(version)})
+        update_artifact_content_json(uid, {"ai_review": result.as_dict(version)}, ("review", "suggest"))
     except BaseException as exc:  # noqa: BLE001
         raise _feature_error(exc, "review_failed") from None
     return ExecutorResult(
@@ -321,7 +362,8 @@ registry.register(Operation(
     slo_class=SLOClass.ATTACHED_AI, priority_class=PriorityClass.BACKGROUND, grounding=GroundingKind.GENERATIVE,
     stale_policy=StalePolicy.SNAPSHOT, version_inputs=("artifact",),
     resource_profile=_DRAFT_PROFILE, timeout_s=900.0, max_attempts=1, soft_requires=("ollama",),
-    ladder=_LADDER, validate=_validate_review, executor=_review,
+    ladder=_LADDER, validate=_validate_review, authorize=_authorize_artifact("review", "suggest"),
+    executor=_review,
 ))
 
 
@@ -346,5 +388,5 @@ registry.register(Operation(
     resource_profile=ResourceProfile(cpu=1.0, ram_gb=0.5, estimated_duration_s=10.0), timeout_s=180.0, max_attempts=1,
     soft_requires=("weasyprint",), ladder=(DegradationLevel.FULL, DegradationLevel.CORE_NON_AI,
                                           DegradationLevel.CONTROLLED_FAILURE),
-    executor=_export,
+    authorize=_authorize_export, executor=_export,
 ))

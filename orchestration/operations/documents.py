@@ -35,6 +35,19 @@ def _uid(ctx: JobContext) -> str:
     return ctx.payload["document_uid"]
 
 
+def _authorize(tenant, payload: dict[str, Any]) -> None:
+    """Each step processes a document its user can still read. Deleted, moved
+    out of reach or access revoked: the step is refused (and not retried)."""
+    from Backend.authz import guard, resources as res
+    from Backend.orchestration import control_plane
+
+    document = res.document(payload.get("document_uid") or "")
+    if document is None:
+        # Deleted while it waited: the same stale CANCEL as before.
+        raise OrchestrationError("stale_input", f"Document {payload.get('document_uid')} no longer exists")
+    guard.require("document.view", document, who=control_plane.principal_for(tenant))
+
+
 def _missing(exc: LookupError) -> OrchestrationError:
     return OrchestrationError("stale_input", str(exc))
 
@@ -77,7 +90,7 @@ def _finalise(ctx: JobContext) -> ExecutorResult:
 
 _STEP = dict(feature="documents", mode=ExecutionMode.DETACHED, slo_class=SLOClass.BACKGROUND,
              priority_class=PriorityClass.NORMAL, internal=True, stale_policy=StalePolicy.CANCEL,
-             version_inputs=("document",), max_attempts=3, timeout_s=300.0,
+             version_inputs=("document",), max_attempts=3, timeout_s=300.0, authorize=_authorize,
              ladder=(DegradationLevel.FULL, DegradationLevel.CONTROLLED_FAILURE))
 
 registry.register(Operation(name="documents.extract", queue_class=QueueClass.HEAVY, executor=_extract,
@@ -102,6 +115,6 @@ def _ingest(payload: dict[str, Any], tenant) -> list[WorkflowStep]:
 
 registry.register(Operation(
     name="documents.ingest", feature="documents", queue_class=QueueClass.HEAVY, mode=ExecutionMode.DETACHED,
-    slo_class=SLOClass.BACKGROUND, priority_class=PriorityClass.NORMAL, workflow=_ingest,
+    slo_class=SLOClass.BACKGROUND, priority_class=PriorityClass.NORMAL, workflow=_ingest, authorize=_authorize,
     timeout_s=900.0, max_attempts=1,
 ))
