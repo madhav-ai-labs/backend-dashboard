@@ -62,12 +62,14 @@ def main() -> int:
     for label in ("a", "b"):
         rows = execute(
             "INSERT INTO organizations (name, slug, org_type, plan_type, status, metadata) "
-            "VALUES (%s, %s, 'drill', 'default', 'active', %s::jsonb) RETURNING id",
+            "VALUES (%s, %s, 'firm', 'default', 'active', %s::jsonb) RETURNING id",
             [f"Orchestration drill {label.upper()}", f"orchestration-drill-{label}-{suffix}", '{"drill": true}'],
         )
         orgs.append(int(rows[0]["id"]))
-    tenant_a = TenantContext(organization_id=orgs[0], user_id=None, plan_type="default", role="owner")
-    tenant_b = TenantContext(organization_id=orgs[1], user_id=None, plan_type="default", role="owner")
+    # Member-less drill organizations, driven as platform work: the drill's
+    # operations are operator tooling, and no person's workspace is involved.
+    tenant_a = TenantContext(organization_id=orgs[0], user_id=None, plan_type="default", role="owner", system=True)
+    tenant_b = TenantContext(organization_id=orgs[1], user_id=None, plan_type="default", role="owner", system=True)
 
     def writes(job_uid) -> int:
         return int(fetch_one("SELECT count(*) AS n FROM orch_drill_writes WHERE job_uid::text = %s", [str(job_uid)])["n"])
