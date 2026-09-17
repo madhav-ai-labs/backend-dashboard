@@ -22,7 +22,15 @@ from starlette.concurrency import run_in_threadpool
 
 from Backend.auth import context as auth_context
 from Backend.auth.sessions import SESSION_COOKIE, resolve_session
+from Backend.authz import principal as authz_principal
+from Backend.authz.principal import CONTEXT_COOKIE
 from Backend.config import get_settings
+from Backend.services.dev_context import get_dev_context
+
+#: The external share viewer's API. Its own cookie, its own principal.
+EXTERNAL_PREFIX = "/external/"
+#: Set as the identity on external routes so nothing falls back to the dev user.
+ANONYMOUS_MARKER: dict = {"anonymous": True}
 
 # Reachable without a session even when authentication is on: the endpoints you
 # need in order to get a session, and the ones a load balancer or /docs calls.
@@ -32,8 +40,12 @@ EXEMPT_PREFIXES: tuple[str, ...] = (
     "/docs",
     "/redoc",
     "/openapi.json",
-    "/admin/health",
+    "/admin/health/full",   # the reachability probe (it hides detail from non-staff)
     "/favicon.ico",
+    "/external/",
+    # An invitation can be previewed before signing in; accepting it needs a
+    # session, which the route itself requires.
+    "/invitations/",
 )
 EXEMPT_EXACT: tuple[str, ...] = ("/", "/auth")
 
@@ -105,26 +117,80 @@ class AuthMiddleware:
             await self.app(scope, receive, send)
             return
 
-        token = _cookie_value(scope.get("headers", []), SESSION_COOKIE)
-        ctx = None
-        if token:
-            # psycopg2 is synchronous; resolving on the event loop would stall
-            # every other request in flight.
-            ctx = await run_in_threadpool(resolve_session, token)
-
-        if ctx is None and not get_settings().auth_disabled and not _is_exempt(scope["path"]):
-            await _reject(send)
-            return
-
-        if ctx is None:
-            await self.app(scope, receive, send)
-            return
-
-        reset = auth_context.set_context(ctx)
+        headers = scope.get("headers", [])
+        path = scope["path"]
+        principal_scope = authz_principal.open_request_scope()
         try:
-            await self.app(scope, receive, send)
+            if path.startswith(EXTERNAL_PREFIX):
+                # The external viewer's own world: only the external session
+                # cookie counts here, and no dev fallback ever applies. The
+                # external routes resolve and check that principal themselves.
+                reset = auth_context.set_context(ANONYMOUS_MARKER)
+                try:
+                    await self.app(scope, receive, send)
+                finally:
+                    auth_context.reset_context(reset)
+                return
+
+            token = _cookie_value(headers, SESSION_COOKIE)
+            ctx = None
+            if token:
+                # psycopg2 is synchronous; resolving on the event loop would
+                # stall every other request in flight.
+                ctx = await run_in_threadpool(resolve_session, token)
+
+            if ctx is None and not get_settings().auth_disabled and not _is_exempt(path):
+                await _reject(send)
+                return
+
+            if ctx is None and get_settings().auth_disabled:
+                ctx = dict(get_dev_context())
+
+            if ctx is None:
+                await self.app(scope, receive, send)
+                return
+
+            # The context this request runs in: the hinted one if the user may
+            # work there, else the session's, else their Personal context.
+            hint = _cookie_value(headers, CONTEXT_COOKIE) or None
+            try:
+                ctx = await run_in_threadpool(apply_context, ctx, hint)
+            except Exception:
+                # Without a resolvable context nothing tenant-scoped may run.
+                await _reject_context(send)
+                return
+
+            reset = auth_context.set_context(ctx)
+            try:
+                await self.app(scope, receive, send)
+            finally:
+                auth_context.reset_context(reset)
         finally:
-            auth_context.reset_context(reset)
+            authz_principal.close_request_scope(principal_scope)
+
+
+def apply_context(ctx: dict, hint: str | None) -> dict:
+    """Replace the session's organization with the validated active context."""
+    from Backend.db import fetch_one
+
+    org_id = authz_principal.resolve_context(int(ctx["user_id"]), hint_uid=hint,
+                                             session_org_id=ctx.get("organization_id"))
+    out = dict(ctx)
+    if org_id != ctx.get("organization_id"):
+        row = fetch_one("SELECT org_uid::text AS uid FROM organizations WHERE id = %s", [org_id]) or {}
+        out["organization_uid"] = row.get("uid") or ""
+    out["organization_id"] = org_id
+    return out
+
+
+async def _reject_context(send) -> None:
+    body = json.dumps(
+        {"detail": {"code": "context_unavailable", "message": "Your workspace could not be opened."}}
+    ).encode("utf-8")
+    await send({"type": "http.response.start", "status": 403,
+                "headers": [(b"content-type", b"application/json"),
+                            (b"content-length", str(len(body)).encode("latin-1"))]})
+    await send({"type": "http.response.body", "body": body})
 
 
 def request_meta(scope_or_request) -> dict:

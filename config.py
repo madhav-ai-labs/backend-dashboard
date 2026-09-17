@@ -58,6 +58,20 @@ class Settings(BaseSettings):
     session_cookie_samesite: str = Field(default="lax", alias="SESSION_COOKIE_SAMESITE")
     allow_registration: bool = Field(default=True, alias="ALLOW_REGISTRATION")
 
+    # Authorization. Comma-separated emails of the Madhav.ai team (platform
+    # staff: global corpus review, platform settings). Bootstrapped at startup.
+    platform_staff_emails: str = Field(default="", alias="PLATFORM_STAFF_EMAILS")
+    # Where invitation and external-share links point (the web app).
+    app_base_url: str = Field(default="http://localhost:3000", alias="APP_BASE_URL")
+    invitation_ttl_days: int = Field(default=7, alias="INVITATION_TTL_DAYS")
+    # Outbound email. Unset host = messages stay queued in `outbound_messages`.
+    smtp_host: str | None = Field(default=None, alias="SMTP_HOST")
+    smtp_port: int = Field(default=587, alias="SMTP_PORT")
+    smtp_username: str | None = Field(default=None, alias="SMTP_USERNAME")
+    smtp_password: str | None = Field(default=None, alias="SMTP_PASSWORD")
+    smtp_from: str = Field(default="Madhav.ai <no-reply@madhav.ai>", alias="SMTP_FROM")
+    smtp_starttls: bool = Field(default=True, alias="SMTP_STARTTLS")
+
     memory_backend_url: str | None = Field(default=None, alias="MEMORY_BACKEND_URL")
     memory_bridge_enabled: bool = Field(default=False, alias="MEMORY_BRIDGE_ENABLED")
 

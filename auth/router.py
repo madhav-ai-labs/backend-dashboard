@@ -20,6 +20,7 @@ from Backend.auth import challenge, credentials, sessions
 from Backend.auth.context import current_context_or_none
 from Backend.auth.credentials import CredentialError
 from Backend.auth.middleware import request_meta
+from Backend.authz.principal import CONTEXT_COOKIE, ensure_personal_context
 from Backend.config import get_settings
 from Backend.db import as_jsonb, execute, fetch_one
 from Backend.services.audit import audit_event
@@ -81,18 +82,24 @@ def _set_session_cookie(response: Response, token: str) -> None:
 
 
 def _find_user(email: str) -> Optional[Dict[str, Any]]:
-    return fetch_one(
+    """The account, landing in its owner's Personal context.
+
+    A session starts in the user's own workspace; moving into an organization
+    is an explicit, validated switch (`POST /contexts/switch`). Picking "the
+    first membership" instead would drop a user into whichever firm happened
+    to be joined first.
+    """
+    user = fetch_one(
         """
-        SELECT u.id, u.user_uid::text AS user_uid, u.email, u.full_name, u.status,
-               m.organization_id
+        SELECT u.id, u.user_uid::text AS user_uid, u.email, u.full_name, u.status
         FROM app_users u
-        LEFT JOIN organization_members m ON m.user_id = u.id AND m.status = 'active'
         WHERE lower(u.email) = lower(%s)
-        ORDER BY m.id
-        LIMIT 1
         """,
         [email],
     )
+    if user and user.get("status") != "deleted":
+        user["organization_id"] = ensure_personal_context(int(user["id"]), display_name=user.get("full_name"))
+    return user
 
 
 def _issue_session(request: Request, response: Response, user: Dict[str, Any]) -> Dict[str, Any]:
@@ -135,14 +142,8 @@ def register(payload: RegisterRequest, request: Request, response: Response):
     except CredentialError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
-    # New accounts join the same organization the rest of the app is scoped to.
-    # Multi-tenant signup is a separate feature; inventing an org per user here
-    # would silently hide every existing matter from the person who just
-    # signed up.
-    org = fetch_one("SELECT id FROM organizations WHERE slug = %s", [s.dev_org_slug])
-    if not org:
-        raise HTTPException(status_code=500, detail="No organization is configured to join.")
-
+    # A new account gets its own Personal context and nothing else. Joining an
+    # organization happens only by accepting that organization's invitation.
     rows = execute(
         """
         INSERT INTO app_users(email, full_name, auth_provider, auth_provider_uid, status, metadata)
@@ -153,17 +154,8 @@ def register(payload: RegisterRequest, request: Request, response: Response):
         returning=True,
     )
     user = rows[0]
-    execute(
-        """
-        INSERT INTO organization_members(organization_id, user_id, role, permissions, status)
-        VALUES (%s, %s, 'member', %s, 'active')
-        ON CONFLICT (organization_id, user_id) DO UPDATE SET status = 'active'
-        """,
-        [org["id"], user["id"], as_jsonb({})],
-    )
+    user["organization_id"] = ensure_personal_context(int(user["id"]), display_name=payload.full_name)
     credentials.set_password(int(user["id"]), payload.password)
-
-    user["organization_id"] = org["id"]
     return _issue_session(request, response, user)
 
 
@@ -231,6 +223,7 @@ def logout(response: Response):
         sessions.revoke_session(str(ctx["session_uid"]), int(ctx["user_id"]))
     # Cleared regardless, so a stale or already-revoked cookie still goes away.
     response.delete_cookie(sessions.SESSION_COOKIE, path="/")
+    response.delete_cookie(CONTEXT_COOKIE, path="/")
     return {"signed_out": True}
 
 

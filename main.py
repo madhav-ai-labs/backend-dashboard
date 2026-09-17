@@ -29,7 +29,12 @@ from Backend.notifications.router import router as notifications_router
 from Backend.artifacts.router import router as artifacts_router
 from Backend.boolean.router import router as boolean_router
 from Backend.cases.router import router as cases_router
+from Backend.auth.context import NotAuthenticated
 from Backend.auth.middleware import AuthMiddleware
+from Backend.authz.admin import AdminError
+from Backend.authz.admin_router import router as org_admin_router
+from Backend.authz.guard import AccessDenied
+from Backend.authz.router import router as authz_router
 from Backend.config import get_settings
 from Backend.db import close_pool, init_pool
 from Backend.documents.router import router as documents_router
@@ -47,6 +52,10 @@ from Backend.research.router import router as research_router
 from Backend.retrieval.router import route_query
 from Backend.search.search_router import router as search_router
 from Backend.sessions.router import router as sessions_router
+from Backend.sharing.external import ExternalError
+from Backend.sharing.external_router import router as external_router
+from Backend.sharing.router import router as sharing_router
+from Backend.sharing.service import ShareError
 from Backend.traditional.router import router as traditional_router
 from Backend.workspaces.router import router as workspaces_router
 from Backend.cases.service import get_case_viewer
@@ -65,6 +74,18 @@ async def lifespan(app: FastAPI):
     except Exception as exc:
         # Keep app bootable for frontend development; /admin/health/full will show DB error.
         log.error("Database pool initialization failed: %s", exc)
+
+    # Authorization bootstrap: the platform context background work runs in,
+    # and the Madhav.ai team named in PLATFORM_STAFF_EMAILS.
+    try:
+        from Backend.authz import contexts
+
+        contexts.platform_context_id()
+        emails = [e.strip() for e in settings.platform_staff_emails.split(",") if e.strip()]
+        if emails:
+            contexts.bootstrap_platform_staff(emails)
+    except Exception as exc:
+        log.error("Authorization bootstrap failed: %s", exc)
 
     # Request orchestration v3: recover what a previous process left (expired
     # leases, the queue backend, breaker state), then start the FAST / AI / HEAVY
@@ -138,6 +159,13 @@ app.include_router(auth_router)
 app.include_router(account_router)
 app.include_router(notifications_router)
 
+# Contexts, organization administration, sharing. `external` serves the
+# external viewer; the middleware gives it no member identity at all.
+app.include_router(authz_router)
+app.include_router(org_admin_router)
+app.include_router(sharing_router)
+app.include_router(external_router)
+
 
 @app.get("/")
 def root():
@@ -168,6 +196,45 @@ async def orchestration_error(_: Request, err: OrchestrationError):
     from Backend.orchestration.request_manager import error_response
 
     return error_response(err)
+
+
+def _error(status: int, code: str, message: str, headers: dict | None = None):
+    from fastapi.responses import JSONResponse
+
+    return JSONResponse(status_code=status, content={"detail": {"code": code, "message": message}},
+                        headers=headers)
+
+
+@app.exception_handler(AccessDenied)
+async def access_denied(_: Request, err: AccessDenied):
+    """Uniform refusals. A resource the caller may not reach is "not found" —
+    indistinguishable from one that does not exist. The reason is in the
+    audit stream, never in the response."""
+    if err.not_found:
+        return _error(404, "not_found", err.public_detail)
+    return _error(403, "permission_denied", err.public_detail)
+
+
+@app.exception_handler(NotAuthenticated)
+async def not_authenticated(_: Request, __: NotAuthenticated):
+    return _error(401, "not_authenticated", "Sign in to continue.")
+
+
+@app.exception_handler(AdminError)
+async def admin_error(_: Request, err: AdminError):
+    return _error({"invalid": 422, "conflict": 409, "not_found": 404}.get(err.code, 400), err.code, err.message)
+
+
+@app.exception_handler(ShareError)
+async def share_error(_: Request, err: ShareError):
+    status = {"invalid": 422, "classification": 422, "conflict": 409, "ineligible": 409,
+              "not_found": 404}.get(err.code, 400)
+    return _error(status, err.code, err.message)
+
+
+@app.exception_handler(ExternalError)
+async def external_error(_: Request, err: ExternalError):
+    return _error(err.status, err.code, err.message, {"Cache-Control": "no-store"})
 
 
 @app.post("/chat")

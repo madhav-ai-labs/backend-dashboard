@@ -45,7 +45,9 @@ def current_context_or_none() -> Optional[Dict[str, Any]]:
     """The resolved identity without the dev fallback -- use this to ask
     'is someone actually signed in?' rather than 'who should I act as?'."""
     ctx = _ctx.get()
-    return dict(ctx) if ctx is not None else None
+    if ctx is None or ctx.get("anonymous"):
+        return None
+    return dict(ctx)
 
 
 @contextmanager
@@ -80,6 +82,9 @@ def get_current_context() -> Dict[str, Any]:
     """
     ctx = _ctx.get()
     if ctx is not None:
+        if ctx.get("anonymous"):
+            # An external-viewer request: there is no workspace identity here.
+            raise NotAuthenticated("No workspace identity for this request.")
         return dict(ctx)
     if get_settings().auth_disabled:
         return get_dev_context()

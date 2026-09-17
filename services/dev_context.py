@@ -57,14 +57,31 @@ def _load_or_create_dev_context() -> Dict[str, int | str]:
     if not org or not user:
         raise RuntimeError("Could not initialize auth-disabled dev organization/user context.")
 
+    # The dev organization is the dev user's Personal context: one owner, no
+    # one else. (Before authorization existed it was a shared catch-all.)
+    execute(
+        """
+        UPDATE organizations SET owner_user_id = %s
+        WHERE id = %s AND org_type = 'individual' AND owner_user_id IS NULL
+          AND NOT EXISTS (SELECT 1 FROM organizations p
+                          WHERE p.org_type = 'individual' AND p.owner_user_id = %s)
+        """,
+        [user["id"], org["id"], user["id"]],
+    )
     execute(
         """
         INSERT INTO organization_members(organization_id, user_id, role, permissions, status)
         VALUES (%s, %s, 'owner', %s, 'active')
         ON CONFLICT(organization_id, user_id) DO UPDATE SET status='active', role='owner'
         """,
-        [org["id"], user["id"], as_jsonb({"auth_disabled": True, "all": True})],
+        [org["id"], user["id"], as_jsonb({})],
     )
+    # In a development deployment the dev user is the Madhav.ai team.
+    if s.auth_disabled:
+        execute(
+            "INSERT INTO platform_staff (user_id, role) VALUES (%s, 'admin') ON CONFLICT (user_id) DO NOTHING",
+            [user["id"]],
+        )
 
     return {
         "organization_id": int(org["id"]),
