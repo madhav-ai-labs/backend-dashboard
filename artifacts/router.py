@@ -4,18 +4,20 @@ from typing import Any, Optional
 from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
+from starlette.background import BackgroundTask
 
-from Backend.artifacts.exporters import export_docx, export_markdown
+from Backend.artifacts.exporters import export_docx, export_markdown, remove_export
 from Backend.artifacts.service import (
     RESTORE_ORIGINS,
     count_artifacts,
     create_artifact,
     get_artifact,
     list_artifacts,
+    people_with_access,
     revert_artifact,
+    set_classification,
     update_artifact,
 )
-from Backend.db import fetch_all, rows_to_jsonable
 
 router = APIRouter(prefix="/artifacts", tags=["Artifacts"])
 
@@ -34,6 +36,7 @@ class ArtifactPatch(BaseModel):
     title: Optional[str] = None
     content: Optional[str] = None
     status: Optional[str] = None
+    classification: Optional[str] = None
     metadata: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -59,15 +62,25 @@ def list_(
 def get(artifact_uid: str):
     art = get_artifact(artifact_uid)
     if not art:
-        raise HTTPException(status_code=404, detail="Artifact not found")
+        raise HTTPException(status_code=404, detail="Not found.")
     return art
 
 
 @router.patch("/{artifact_uid}")
 def patch(artifact_uid: str, payload: ArtifactPatch):
-    art = update_artifact(artifact_uid, title=payload.title, content=payload.content, status=payload.status, metadata=payload.metadata)
+    art = None
+    if payload.classification is not None:
+        try:
+            art = set_classification(artifact_uid, payload.classification)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc))
+    if any(v is not None for v in (payload.title, payload.content, payload.status)) or payload.metadata:
+        art = update_artifact(artifact_uid, title=payload.title, content=payload.content, status=payload.status,
+                              metadata=payload.metadata)
+    if art is None:
+        art = get_artifact(artifact_uid)
     if not art:
-        raise HTTPException(status_code=404, detail="Artifact not found")
+        raise HTTPException(status_code=404, detail="Not found.")
     return art
 
 
@@ -91,7 +104,7 @@ def revert(artifact_uid: str, payload: ArtifactRevert):
             detail=f"Artifact '{artifact_uid}' has no version '{payload.version_id}'.",
         )
     if not art:
-        raise HTTPException(status_code=404, detail="Artifact not found")
+        raise HTTPException(status_code=404, detail="Not found.")
     return art
 
 
@@ -105,7 +118,7 @@ def versions(artifact_uid: str):
     """
     art = get_artifact(artifact_uid)
     if not art:
-        raise HTTPException(status_code=404, detail="Artifact not found")
+        raise HTTPException(status_code=404, detail="Not found.")
     rows = (art.get("metadata") or {}).get("versions") or []
     return {
         "results": [
@@ -125,40 +138,29 @@ def versions(artifact_uid: str):
 
 @router.get("/{artifact_uid}/collaborators")
 def collaborators(artifact_uid: str):
-    """The people who can see this draft.
+    """The people who can open this draft.
 
-    ⚠️ **There is no per-artifact ACL.** Access follows the owning organization,
-    so the honest answer is "every active member of it" — and the response says
-    so in `scope` rather than implying a document-level share list the product
-    does not have. The frontend renders the avatar stack only when `count > 0`.
+    Computed by the authorization engine for each member — assignment, team,
+    grant, profile — so the list is exactly who has access, not "everyone in
+    the organization". `via` says why.
     """
-    art = get_artifact(artifact_uid)
-    if not art:
-        raise HTTPException(status_code=404, detail="Artifact not found")
-    rows = fetch_all(
-        """
-        SELECT u.user_uid::text, u.full_name, u.email, om.role
-        FROM organization_members om
-        JOIN app_users u ON u.id = om.user_id
-        WHERE om.organization_id = %s AND om.status = 'active'
-        ORDER BY u.full_name NULLS LAST, u.email
-        LIMIT 100
-        """,
-        [art["organization_id"]],
-    )
-    people = rows_to_jsonable(rows)
-    return {"results": people, "count": len(people), "scope": "organization"}
+    people = people_with_access(artifact_uid)
+    return {"results": people, "count": len(people), "scope": "access"}
 
 
 @router.get("/{artifact_uid}/export/{fmt}")
 def export(artifact_uid: str, fmt: str):
-    art = get_artifact(artifact_uid)
+    """Export a draft. `export` is its own permission (and an organization can
+    turn exports off); every export is audited. The file is written to a
+    private temporary directory and removed once it has been sent."""
+    if fmt.lower() not in {"docx", "md", "markdown", "txt"}:
+        raise HTTPException(status_code=400, detail="Supported exports: docx, md")
+    art = get_artifact(artifact_uid, "export")
     if not art:
-        raise HTTPException(status_code=404, detail="Artifact not found")
+        raise HTTPException(status_code=404, detail="Not found.")
     if fmt.lower() == "docx":
         path = export_docx(art.get("title") or "artifact", art.get("content") or "")
-    elif fmt.lower() in {"md", "markdown", "txt"}:
-        path = export_markdown(art.get("title") or "artifact", art.get("content") or "")
     else:
-        raise HTTPException(status_code=400, detail="Supported exports: docx, md")
-    return FileResponse(path, filename=path.name)
+        path = export_markdown(art.get("title") or "artifact", art.get("content") or "")
+    return FileResponse(path, filename=path.name, headers={"Cache-Control": "no-store"},
+                        background=BackgroundTask(remove_export, path))

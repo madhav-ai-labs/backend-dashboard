@@ -6,8 +6,9 @@ from typing import Any
 
 from fastapi import UploadFile
 
+from Backend.authz import guard, registry, resources as res
 from Backend.config import get_settings
-from Backend.db import as_jsonb, execute, fetch_all, fetch_one, rows_to_jsonable, to_jsonable
+from Backend.db import as_jsonb, db_cursor, execute, fetch_all, fetch_one, rows_to_jsonable, to_jsonable
 from Backend.documents.chunker import chunk_text
 from Backend.documents.classifier import classify_document
 from Backend.documents.evidence_extractor import extract_issue_candidates, extract_timeline_candidates
@@ -18,21 +19,38 @@ from Backend.auth.context import get_current_context
 READ_CHUNK_SIZE = 1024 * 1024  # 1 MB
 
 
-def _resolve_matter(matter_uid: str | None, org_id: int) -> int | None:
-    """
-    The matter row id for a uid, or None when no matter was asked for.
+DOCUMENT_FEATURES = ("documents", "evidence", "strategy")
 
-    A uid that does not resolve raises rather than returning None. Silently
-    falling back to None meant an upload aimed at a matter — a stale active
-    matter, a deleted one, a typo — was stored practice-wide and answered 200,
-    so the caller had no way to know the file had not gone where it said.
+
+def _resolve_matter(matter_uid: str | None, feature: str = "documents") -> int | None:
     """
-    if not matter_uid:
+    The matter row id for a uid, or None when no matter was asked for — after
+    authorizing the upload there (or in the context, for no matter).
+
+    A uid the caller cannot reach answers exactly like one that does not exist
+    (AccessDenied → 404) rather than falling back to None: an upload aimed at a
+    matter is never silently stored practice-wide.
+    """
+    matter = guard.create_in("document", matter_uid, feature=feature)
+    return matter.id if matter else None
+
+
+def stored_file_path(path: str | None) -> Path | None:
+    """The stored original, only if it is a file inside the storage root.
+
+    A path read from the database is still checked: nothing outside
+    `storage/uploads` is ever served, whatever a row says.
+    """
+    if not path:
         return None
-    row = fetch_one("SELECT id FROM workspace_matters WHERE matter_uid = %s AND organization_id = %s", [matter_uid, org_id])
-    if not row:
-        raise LookupError(f"Matter {matter_uid} does not exist in this organization")
-    return row["id"]
+    root = (get_settings().storage_path / "uploads").resolve()
+    try:
+        candidate = Path(path).resolve()
+    except (OSError, RuntimeError):
+        return None
+    if root not in candidate.parents or not candidate.is_file():
+        return None
+    return candidate
 
 
 async def _read_upload_limited(file: UploadFile, max_bytes: int) -> bytes:
@@ -50,7 +68,8 @@ async def _read_upload_limited(file: UploadFile, max_bytes: int) -> bytes:
     return b"".join(chunks)
 
 
-async def save_upload(file: UploadFile, matter_uid: str | None = None, *, idempotency_key: str | None = None) -> dict[str, Any]:
+async def save_upload(file: UploadFile, matter_uid: str | None = None, *, idempotency_key: str | None = None,
+                      feature: str = "documents", classification: str | None = None) -> dict[str, Any]:
     """Store the file and its document row now; extract in the background.
 
     Storing is fast and synchronous, so the caller gets the document back at
@@ -61,7 +80,7 @@ async def save_upload(file: UploadFile, matter_uid: str | None = None, *, idempo
     """
     from Backend.orchestration import request_manager as rm
 
-    stored = await _store_upload(file, matter_uid)
+    stored = await _store_upload(file, matter_uid, feature=feature, classification=classification)
     if not rm.enforced():
         return _legacy_ingest(stored)
     handle = rm.submit("documents.ingest", {"document_uid": stored["document_uid"]}, idempotency_key=idempotency_key)
@@ -72,12 +91,21 @@ async def save_upload(file: UploadFile, matter_uid: str | None = None, *, idempo
     return result
 
 
-async def _store_upload(file: UploadFile, matter_uid: str | None) -> dict[str, Any]:
+async def _store_upload(file: UploadFile, matter_uid: str | None, *, feature: str = "documents",
+                        classification: str | None = None) -> dict[str, Any]:
     s = get_settings()
     ctx = get_current_context()
-    # Resolved first: a bad matter_uid must fail before anything is written to
-    # disk, or a rejected upload still leaves a file behind.
-    matter_id = _resolve_matter(matter_uid, int(ctx["organization_id"]))
+    if feature not in DOCUMENT_FEATURES:
+        raise ValueError("Unknown document kind.")
+    classification = classification or "internal"
+    if classification not in registry.CLASSIFICATIONS:
+        raise ValueError("Unknown classification.")
+    # Resolved (and authorized) first: a bad matter_uid must fail before
+    # anything is written to disk, or a rejected upload still leaves a file behind.
+    matter_id = _resolve_matter(matter_uid, feature)
+    p = guard.principal()
+    if not p.personal_owner and not registry.at_most(classification, p.snapshot.rules.get("clearance")):
+        raise ValueError("You can't classify a document above your own clearance.")
     max_bytes = s.max_upload_mb * 1024 * 1024
     content = await _read_upload_limited(file, max_bytes)
 
@@ -90,12 +118,12 @@ async def _store_upload(file: UploadFile, matter_uid: str | None) -> dict[str, A
 
     rows = execute(
         """
-        INSERT INTO workspace_documents(organization_id, matter_id, uploaded_by_user_id, document_type, title, file_name, mime_type, file_size_bytes, storage_path, storage_hash, extracted_text, extraction_status, metadata)
-        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, '', 'pending', %s)
-        RETURNING id, document_uid::text, organization_id, matter_id, uploaded_by_user_id, document_type, title, file_name, mime_type, file_size_bytes, storage_path, storage_hash, extraction_status, metadata, created_at, updated_at
+        INSERT INTO workspace_documents(organization_id, matter_id, uploaded_by_user_id, document_type, title, file_name, mime_type, file_size_bytes, storage_path, storage_hash, extracted_text, extraction_status, metadata, feature, classification)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, '', 'pending', %s, %s, %s)
+        RETURNING id, document_uid::text, organization_id, matter_id, uploaded_by_user_id, document_type, title, file_name, mime_type, file_size_bytes, extraction_status, feature, classification, metadata, created_at, updated_at
         """,
         [ctx["organization_id"], matter_id, ctx["user_id"], classify_document(safe_name, ""), safe_name, safe_name,
-         file.content_type, len(content), str(path), digest, as_jsonb({})],
+         file.content_type, len(content), str(path), digest, as_jsonb({}), feature, classification],
         returning=True,
     )
     return rows[0]
@@ -111,7 +139,7 @@ def _document_row(document_uid: str) -> dict[str, Any] | None:
         """
         SELECT id, document_uid::text, organization_id, matter_id, file_name, mime_type, storage_path, extracted_text,
                extraction_status, document_type, metadata, is_deleted
-        FROM workspace_documents WHERE document_uid = %s AND organization_id = %s
+        FROM workspace_documents WHERE document_uid::text = %s AND organization_id = %s
         """,
         [document_uid, ctx["organization_id"]],
     )
@@ -187,7 +215,7 @@ def finalise_document(document_uid: str, inputs: dict[str, Any], *, before_commi
     metadata = {**(doc.get("metadata") or {}), "document_intelligence": intelligence}
     execute("UPDATE workspace_documents SET metadata = %s, updated_at = NOW() WHERE id = %s",
             [as_jsonb(metadata), doc["id"]])
-    result = to_jsonable({**{k: v for k, v in doc.items() if k not in ("extracted_text", "is_deleted")},
+    result = to_jsonable({**{k: v for k, v in doc.items() if k not in ("extracted_text", "is_deleted", "storage_path")},
                           "extraction_status": extract.get("extraction_status", doc["extraction_status"]),
                           "document_type": extract.get("document_type", doc["document_type"]),
                           "metadata": metadata})
@@ -205,18 +233,22 @@ def _legacy_ingest(stored: dict[str, Any]) -> dict[str, Any]:
                                    "issues": issue_candidates(uid)})
 
 
-def _document_filters(matter_uid: str | None) -> tuple[str, list[Any]]:
-    """The WHERE shared by the list and the count, so the two cannot disagree."""
-    ctx = get_current_context()
-    params: list[Any] = [ctx["organization_id"]]
-    where = "d.organization_id = %s AND d.is_deleted = false"
+def _document_filters(matter_uid: str | None, feature: str | None = None) -> tuple[str, list[Any]]:
+    """The WHERE shared by the list and the count, so the two cannot disagree —
+    and both only ever over the documents the caller may read."""
+    where, scope_params = guard.scope("document", "view", "d")
+    params: list[Any] = list(scope_params)
+    where += " AND d.is_deleted = false"
     if matter_uid:
-        where += " AND m.matter_uid = %s"
+        where += " AND m.matter_uid::text = %s"
         params.append(matter_uid)
+    if feature:
+        where += " AND d.feature = %s"
+        params.append(feature)
     return where, params
 
 
-def count_documents(matter_uid: str | None = None) -> dict[str, Any]:
+def count_documents(matter_uid: str | None = None, feature: str | None = None) -> dict[str, Any]:
     """
     An exact document count, plus the same count broken down by `document_type`.
 
@@ -226,7 +258,7 @@ def count_documents(matter_uid: str | None = None) -> dict[str, Any]:
     its own rule -- moving the "what counts as a court order" vocabulary into the
     backend is exactly how the design language got split before.
     """
-    where, params = _document_filters(matter_uid)
+    where, params = _document_filters(matter_uid, feature)
     rows = fetch_all(
         f"""
         SELECT COALESCE(d.document_type, 'unknown') AS document_type, COUNT(*) AS count
@@ -241,12 +273,13 @@ def count_documents(matter_uid: str | None = None) -> dict[str, Any]:
     return {"count": sum(by_type.values()), "by_type": by_type}
 
 
-def list_documents(matter_uid: str | None = None, limit: int = 50, offset: int = 0) -> list[dict[str, Any]]:
-    where, params = _document_filters(matter_uid)
+def list_documents(matter_uid: str | None = None, limit: int = 50, offset: int = 0,
+                   feature: str | None = None) -> list[dict[str, Any]]:
+    where, params = _document_filters(matter_uid, feature)
     params.extend([limit, offset])
     rows = fetch_all(
         f"""
-        SELECT d.id, d.document_uid::text, d.document_type, d.title, d.file_name, d.mime_type, d.file_size_bytes, d.extraction_status, d.metadata, d.created_at, d.updated_at,
+        SELECT d.id, d.document_uid::text, d.document_type, d.title, d.file_name, d.mime_type, d.file_size_bytes, d.extraction_status, d.feature, d.classification, d.metadata, d.created_at, d.updated_at,
                m.matter_uid::text
         FROM workspace_documents d
         LEFT JOIN workspace_matters m ON m.id = d.matter_id
@@ -259,36 +292,95 @@ def list_documents(matter_uid: str | None = None, limit: int = 50, offset: int =
     return rows_to_jsonable(rows)
 
 
-def get_document(document_uid: str, include_text: bool = False) -> dict[str, Any] | None:
+def get_document(document_uid: str, include_text: bool = False, verb: str = "view") -> dict[str, Any] | None:
+    """The document, if the caller may `verb` it. Where the file is stored is
+    never part of the answer."""
+    guard.document_or_404(document_uid, verb)
     ctx = get_current_context()
     cols = "d.extracted_text," if include_text else ""
     row = fetch_one(
         f"""
         SELECT d.id, d.document_uid::text, d.document_type, d.title, d.file_name, d.mime_type, d.file_size_bytes,
-               d.storage_path, d.storage_hash, {cols} d.extraction_status, d.metadata, d.created_at, d.updated_at,
+               {cols} d.extraction_status, d.feature, d.classification, d.metadata, d.created_at, d.updated_at,
                m.matter_uid::text
         FROM workspace_documents d
         LEFT JOIN workspace_matters m ON m.id = d.matter_id
-        WHERE d.document_uid = %s AND d.organization_id = %s AND d.is_deleted = false
+        WHERE d.document_uid::text = %s AND d.organization_id = %s AND d.is_deleted = false
         """,
         [document_uid, ctx["organization_id"]],
     )
     return to_jsonable(row) if row else None
 
 
-def get_document_chunks(document_uid: str, limit: int = 100) -> list[dict[str, Any]]:
+def document_file(document_uid: str, *, download: bool) -> dict[str, Any] | None:
+    """The stored original: inline needs `view`, an attachment needs `download`
+    (its own permission, always audited)."""
+    guard.document_or_404(document_uid, "download" if download else "view")
     ctx = get_current_context()
-    doc = fetch_one("SELECT id FROM workspace_documents WHERE document_uid = %s AND organization_id = %s", [document_uid, ctx["organization_id"]])
+    row = fetch_one(
+        "SELECT storage_path, mime_type, file_name FROM workspace_documents "
+        "WHERE document_uid::text = %s AND organization_id = %s AND is_deleted = false",
+        [document_uid, ctx["organization_id"]],
+    )
+    if not row:
+        return None
+    return {"path": stored_file_path(row.get("storage_path")), "mime_type": row.get("mime_type"),
+            "file_name": row.get("file_name")}
+
+
+def update_document(document_uid: str, *, classification: str | None = None, feature: str | None = None,
+                    title: str | None = None) -> dict[str, Any] | None:
+    """Rename (edit), move between documents/evidence/strategy (classify — it
+    changes who can read it) or reclassify (classify)."""
+    from Backend.authz.principal import bump_versions
+
+    target = res.document(document_uid)
+    if classification is not None or feature is not None:
+        guard.require("document.classify", target)
+        p = guard.principal()
+        if classification is not None:
+            if classification not in registry.CLASSIFICATIONS:
+                raise ValueError("Unknown classification.")
+            if not p.personal_owner and not registry.at_most(classification, p.snapshot.rules.get("clearance")):
+                raise ValueError("You can't classify a document above your own clearance.")
+        if feature is not None:
+            if feature not in DOCUMENT_FEATURES:
+                raise ValueError("Unknown document kind.")
+            # Moving it must land somewhere the caller could have put it.
+            matter = res.matter(id=target.matter_id) if target.matter_id else None
+            guard.require("document.create", res.in_matter(matter, "document", feature=feature) if matter
+                          else res.in_context(target.org_id, "document", feature=feature, creator=p.user_id))
+    if title is not None:
+        guard.require("document.edit", target)
+    sets, params = [], []
+    for column, value in (("classification", classification), ("feature", feature), ("title", title)):
+        if value is not None:
+            sets.append(f"{column} = %s")
+            params.append(value)
+    if sets:
+        with db_cursor(commit=True) as cur:
+            cur.execute(f"UPDATE workspace_documents SET {', '.join(sets)}, updated_at = NOW() "
+                        f"WHERE id = %s AND organization_id = %s", [*params, target.id, target.org_id])
+            if classification is not None or feature is not None:
+                bump_versions(cur, f"org:{target.org_id}")
+    return get_document(document_uid)
+
+
+def get_document_chunks(document_uid: str, limit: int = 100) -> list[dict[str, Any]]:
+    guard.document_or_404(document_uid)
+    ctx = get_current_context()
+    doc = fetch_one("SELECT id FROM workspace_documents WHERE document_uid::text = %s AND organization_id = %s "
+                    "AND is_deleted = false", [document_uid, ctx["organization_id"]])
     if not doc:
         return []
     rows = fetch_all(
         """
         SELECT id, chunk_index, page_number, chunk_text, chunk_type, token_count, word_count, metadata, created_at
         FROM workspace_document_chunks
-        WHERE document_id = %s
+        WHERE document_id = %s AND organization_id = %s
         ORDER BY chunk_index
         LIMIT %s
         """,
-        [doc["id"], limit],
+        [doc["id"], ctx["organization_id"], limit],
     )
     return rows_to_jsonable(rows)

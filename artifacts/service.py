@@ -3,6 +3,7 @@ from __future__ import annotations
 import secrets
 from typing import Any
 
+from Backend.authz import guard, resources as res
 from Backend.db import execute, fetch_all, fetch_one, rows_to_jsonable, to_jsonable, as_jsonb
 from Backend.notifications import producers
 from Backend.auth.context import get_current_context
@@ -64,24 +65,16 @@ def find_version(artifact: dict[str, Any], version_id: str) -> dict[str, Any] | 
     return next((v for v in versions if v.get("version_id") == version_id), None)
 
 
-def _resolve_matter_id(matter_uid: str | None, org_id: int) -> int | None:
-    if not matter_uid:
-        return None
-    row = fetch_one(
-        "SELECT id FROM workspace_matters WHERE matter_uid::text = %s AND organization_id = %s",
-        [matter_uid, org_id],
-    )
-    return row["id"] if row else None
-
-
-def _resolve_session_id(session_uid: str | None, org_id: int) -> int | None:
+def _resolve_session_id(session_uid: str | None) -> int | None:
+    """A research session a draft is filed against: one the caller can read."""
     if not session_uid:
         return None
-    row = fetch_one(
-        "SELECT id FROM workspace_sessions WHERE session_uid::text = %s AND organization_id = %s",
-        [session_uid, org_id],
-    )
-    return row["id"] if row else None
+    return guard.session_or_404(session_uid).id
+
+
+# Every read and write below authorizes first: `get_artifact(uid, verb)` is the
+# one door, and the writers go through it. The SQL keeps the context filter as
+# well — defense in depth, never the only check.
 
 
 def create_artifact(title: str, content: str, artifact_type: str = "draft", matter_uid: str | None = None, session_uid: str | None = None, content_json: dict[str, Any] | None = None, metadata: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -91,13 +84,14 @@ def create_artifact(title: str, content: str, artifact_type: str = "draft", matt
     # already normalises, but every other creator goes through here too.
     content = ensure_html(content)
     ctx = get_current_context()
-    matter_id = _resolve_matter_id(matter_uid, int(ctx["organization_id"]))
-    session_id = _resolve_session_id(session_uid, int(ctx["organization_id"]))
+    matter = guard.create_in("artifact", matter_uid, feature="drafting")
+    matter_id = matter.id if matter else None
+    session_id = _resolve_session_id(session_uid)
     rows = execute(
         """
         INSERT INTO workspace_artifacts(session_id, matter_id, organization_id, created_by_user_id, artifact_type, title, content, content_json, status, metadata)
         VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 'draft', %s)
-        RETURNING id, artifact_uid::text, session_id, matter_id, organization_id, artifact_type, title, content, content_json, status, metadata, created_at, updated_at
+        RETURNING id, artifact_uid::text, session_id, matter_id, organization_id, artifact_type, title, content, content_json, status, workflow_state, classification, metadata, created_at, updated_at
         """,
         [session_id, matter_id, ctx["organization_id"], ctx["user_id"], artifact_type, title, content, as_jsonb(content_json or {}), as_jsonb(metadata or {})],
         returning=True,
@@ -109,14 +103,13 @@ def create_artifact(title: str, content: str, artifact_type: str = "draft", matt
 
 def _artifact_filters(matter_uid: str | None, session_uid: str | None) -> tuple[str, list[Any]]:
     """The WHERE shared by the list and the count, so the two cannot disagree."""
-    ctx = get_current_context()
-    params: list[Any] = [ctx["organization_id"]]
-    where = "a.organization_id = %s"
+    where, scope_params = guard.scope("artifact", "view", "a")
+    params: list[Any] = list(scope_params)
     if matter_uid:
-        where += " AND m.matter_uid = %s"
+        where += " AND m.matter_uid::text = %s"
         params.append(matter_uid)
     if session_uid:
-        where += " AND s.session_uid = %s"
+        where += " AND s.session_uid::text = %s"
         params.append(session_uid)
     return where, params
 
@@ -142,7 +135,7 @@ def list_artifacts(matter_uid: str | None = None, session_uid: str | None = None
     params.extend([limit, offset])
     rows = fetch_all(
         f"""
-        SELECT a.id, a.artifact_uid::text, a.artifact_type, a.title, a.content, a.content_json, a.status, a.metadata, a.created_at, a.updated_at,
+        SELECT a.id, a.artifact_uid::text, a.artifact_type, a.title, a.content, a.content_json, a.status, a.workflow_state, a.classification, a.metadata, a.created_at, a.updated_at,
                m.matter_uid::text, s.session_uid::text
         FROM workspace_artifacts a
         LEFT JOIN workspace_matters m ON m.id = a.matter_id
@@ -156,20 +149,28 @@ def list_artifacts(matter_uid: str | None = None, session_uid: str | None = None
     return rows_to_jsonable(rows)
 
 
-def get_artifact(artifact_uid: str) -> dict[str, Any] | None:
+def get_artifact(artifact_uid: str, verb: str | tuple[str, ...] = "view") -> dict[str, Any] | None:
+    """The artifact, if the caller may `verb` it (any of several, given a tuple).
+    Otherwise AccessDenied — answered as "not found"."""
+    target = res.artifact(artifact_uid)
+    if isinstance(verb, tuple):
+        guard.require_any(tuple(f"artifact.{v}" for v in verb), target)
+    else:
+        guard.require(f"artifact.{verb}", target)
     ctx = get_current_context()
     row = fetch_one(
         """
-        SELECT id, artifact_uid::text, session_id, matter_id, organization_id, artifact_type, title, content, content_json, status, metadata, created_at, updated_at
+        SELECT id, artifact_uid::text, session_id, matter_id, organization_id, created_by_user_id, artifact_type, title, content, content_json, status, workflow_state, classification, metadata, created_at, updated_at
         FROM workspace_artifacts
-        WHERE artifact_uid = %s AND organization_id = %s
+        WHERE artifact_uid::text = %s AND organization_id = %s
         """,
         [artifact_uid, ctx["organization_id"]],
     )
     return to_jsonable(row) if row else None
 
 
-def update_artifact_content_json(artifact_uid: str, patch: dict[str, Any]) -> dict[str, Any] | None:
+def update_artifact_content_json(artifact_uid: str, patch: dict[str, Any],
+                                 verb: str | tuple[str, ...] = "edit") -> dict[str, Any] | None:
     """Shallow-merge keys into `content_json`, leaving content and history alone.
 
     Separate from `update_artifact` deliberately. That function snapshots the
@@ -178,7 +179,7 @@ def update_artifact_content_json(artifact_uid: str, patch: dict[str, Any]) -> di
     statutory suggestion should not manufacture a document version whose content
     is identical to the previous one.
     """
-    current = get_artifact(artifact_uid)
+    current = get_artifact(artifact_uid, verb)
     if not current:
         return None
     merged = {**(current.get("content_json") or {}), **patch}
@@ -186,10 +187,10 @@ def update_artifact_content_json(artifact_uid: str, patch: dict[str, Any]) -> di
         """
         UPDATE workspace_artifacts
         SET content_json = %s, updated_at = NOW()
-        WHERE artifact_uid = %s
+        WHERE artifact_uid::text = %s AND organization_id = %s
         RETURNING id, artifact_uid::text, artifact_type, title, content, content_json, status, metadata, created_at, updated_at
         """,
-        [as_jsonb(merged), artifact_uid],
+        [as_jsonb(merged), artifact_uid, current["organization_id"]],
         returning=True,
     )
     return to_jsonable(rows[0]) if rows else None
@@ -218,7 +219,8 @@ def update_artifact(
     passes the text it was computed from, so it can never overwrite an edit the
     lawyer made while it ran.
     """
-    current = get_artifact(artifact_uid)
+    # A status-only write is still an edit; a finalized draft refuses both.
+    current = get_artifact(artifact_uid, "edit")
     if not current:
         return None
     if expected_content is not None and (current.get("content") or "") != expected_content:
@@ -241,10 +243,10 @@ def update_artifact(
         """
         UPDATE workspace_artifacts
         SET title = COALESCE(%s, title), content = COALESCE(%s, content), status = COALESCE(%s, status), metadata = %s, updated_at = NOW()
-        WHERE artifact_uid = %s AND (%s::text IS NULL OR COALESCE(content, '') = %s)
-        RETURNING id, artifact_uid::text, artifact_type, title, content, content_json, status, metadata, created_at, updated_at
+        WHERE artifact_uid::text = %s AND organization_id = %s AND (%s::text IS NULL OR COALESCE(content, '') = %s)
+        RETURNING id, artifact_uid::text, artifact_type, title, content, content_json, status, workflow_state, classification, metadata, created_at, updated_at
         """,
-        [title, content, status, as_jsonb(meta), artifact_uid, expected_content, expected_content],
+        [title, content, status, as_jsonb(meta), artifact_uid, current["organization_id"], expected_content, expected_content],
         returning=True,
     )
     if not rows and expected_content is not None:
@@ -263,7 +265,7 @@ def revert_artifact(artifact_uid: str, version_id: str) -> dict[str, Any] | None
     Returns None when the artifact does not exist; raises KeyError when the
     version does, so the caller can tell "no such draft" from "no such version".
     """
-    current = get_artifact(artifact_uid)
+    current = get_artifact(artifact_uid, "edit")
     if not current:
         return None
     version = find_version(current, version_id)
@@ -275,3 +277,56 @@ def revert_artifact(artifact_uid: str, version_id: str) -> dict[str, Any] | None
         content=version.get("content"),
         origin="revert",
     )
+
+
+def set_classification(artifact_uid: str, classification: str) -> dict[str, Any] | None:
+    """Reclassify a draft. Needs `classify`, and nobody classifies above their own clearance."""
+    from Backend.authz import registry
+    from Backend.authz.principal import bump_versions
+
+    if classification not in registry.CLASSIFICATIONS:
+        raise ValueError("Unknown classification.")
+    current = get_artifact(artifact_uid, "classify")
+    p = guard.principal()
+    if not p.personal_owner and not registry.at_most(classification, p.snapshot.rules.get("clearance")):
+        raise ValueError("You can't classify a draft above your own clearance.")
+    from Backend.db import db_cursor
+
+    with db_cursor(commit=True) as cur:
+        cur.execute("UPDATE workspace_artifacts SET classification = %s, updated_at = NOW() "
+                    "WHERE id = %s AND organization_id = %s RETURNING id", [classification, current["id"],
+                                                                          current["organization_id"]])
+        bump_versions(cur, f"org:{current['organization_id']}")
+    return get_artifact(artifact_uid)
+
+
+def people_with_access(artifact_uid: str) -> list[dict[str, Any]]:
+    """Who can open this draft — computed by the engine, person by person."""
+    from Backend.authz import engine
+    from Backend.authz.principal import user_principal
+
+    target = guard.artifact_or_404(artifact_uid)
+    p = guard.principal()
+    if p.personal_owner:
+        rows = fetch_all("SELECT id, user_uid::text, full_name, email FROM app_users WHERE id = %s", [p.user_id])
+        return [{**{k: v for k, v in r.items() if k != "id"}, "role": "owner", "via": "ownership:personal"}
+                for r in rows]
+    members = fetch_all(
+        """
+        SELECT u.id, u.user_uid::text, u.full_name, u.email, COALESCE(r.name, m.role) AS role
+        FROM organization_members m JOIN app_users u ON u.id = m.user_id
+        LEFT JOIN authz_roles r ON r.id = m.role_id
+        WHERE m.organization_id = %s AND m.status = 'active'
+        ORDER BY u.full_name NULLS LAST, u.email
+        LIMIT 500
+        """,
+        [target.org_id],
+    )
+    out = []
+    for m in members:
+        decision = engine.authorize(user_principal(int(m["id"]), target.org_id), "artifact.view", target)
+        if decision.allowed:
+            out.append({**{k: v for k, v in m.items() if k != "id"}, "via": decision.source})
+        if len(out) >= 100:
+            break
+    return rows_to_jsonable(out)

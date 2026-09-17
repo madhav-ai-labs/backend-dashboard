@@ -17,22 +17,43 @@ Both exporters treated `content` as plain text:
 
 Neither showed up in a test because both suites only checked that a file was
 produced.
+
+### Where files go
+
+Each export is written into its own new temporary directory (`export_dir`),
+never a shared folder. A shared `storage/exports/<title>` let two exports of
+drafts with the same title — in different organizations — overwrite and serve
+each other's file, and kept every exported pleading on disk indefinitely. The
+route that serves an export deletes its directory once the response is sent
+(`remove_export`).
 """
 
 from __future__ import annotations
 
+import shutil
+import tempfile
 from pathlib import Path
 from typing import Any
 
-from Backend.config import get_settings
 from Backend.drafting.content import html_to_markdown, iter_blocks, to_plain_text
 from Backend.utils.text import clean_title_for_filename
 
 
-def export_markdown(title: str, content: str) -> Path:
+def export_dir() -> Path:
+    """A fresh private directory for one export."""
+    return Path(tempfile.mkdtemp(prefix="madhav-export-"))
+
+
+def remove_export(path: Path) -> None:
+    """Delete an export and the directory it was written into."""
+    folder = Path(path).parent
+    if folder.name.startswith("madhav-export-"):
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+def export_markdown(title: str, content: str, out_dir: Path | None = None) -> Path:
     """Canonical HTML -> Markdown, converted at export time."""
-    out_dir = get_settings().storage_path / "exports"
-    out_dir.mkdir(parents=True, exist_ok=True)
+    out_dir = out_dir or export_dir()
     path = out_dir / f"{clean_title_for_filename(title)}.md"
     path.write_text(html_to_markdown(content or ""), encoding="utf-8")
     return path
@@ -56,15 +77,14 @@ def _add_runs(paragraph: Any, block: dict[str, Any]) -> None:
         added.italic = bool(run.get("italic"))
 
 
-def export_docx(title: str, content: str) -> Path:
+def export_docx(title: str, content: str, out_dir: Path | None = None) -> Path:
     """Canonical HTML -> DOCX, keeping the document's structure.
 
     Walks the block stream from `content.iter_blocks` so headings stay headings,
     lists stay lists and emphasis survives — the thing a lawyer opening the file
     in Word actually needs.
     """
-    out_dir = get_settings().storage_path / "exports"
-    out_dir.mkdir(parents=True, exist_ok=True)
+    out_dir = out_dir or export_dir()
     path = out_dir / f"{clean_title_for_filename(title)}.docx"
     try:
         from docx import Document
@@ -90,13 +110,12 @@ def export_docx(title: str, content: str) -> Path:
     except Exception:
         # python-docx missing, or a style this template does not define. A
         # readable Markdown file beats a failed export.
-        return export_markdown(title, content)
+        return export_markdown(title, content, out_dir)
 
 
-def export_plain_text(title: str, content: str) -> Path:
+def export_plain_text(title: str, content: str, out_dir: Path | None = None) -> Path:
     """The projection, for anything that wants the words and nothing else."""
-    out_dir = get_settings().storage_path / "exports"
-    out_dir.mkdir(parents=True, exist_ok=True)
+    out_dir = out_dir or export_dir()
     path = out_dir / f"{clean_title_for_filename(title)}.txt"
     path.write_text(to_plain_text(content or ""), encoding="utf-8")
     return path

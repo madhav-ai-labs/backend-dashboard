@@ -995,7 +995,7 @@ class _RefinePrep:
 
 
 def _prepare_refine(payload: RefineRequest) -> _RefinePrep:
-    artifact = get_artifact(payload.artifact_uid)
+    artifact = get_artifact(payload.artifact_uid, "edit")
     if not artifact:
         raise HTTPException(status_code=404, detail=f"Artifact '{payload.artifact_uid}' not found.")
 
@@ -1240,22 +1240,49 @@ def export_pdf(payload: ExportPdfRequest, request: Request = None):
     """Render a draft to PDF — HEAVY work, run as an attached job."""
     from Backend.orchestration import request_manager as rm
 
+    from starlette.background import BackgroundTask
+
     result = (_run_blocking("drafting.export_pdf", payload.model_dump(mode="json"), request) if rm.enforced()
               else render_pdf(payload))
     if result["status"] == "ok":
+        # The rendered PDF is a temporary file: removed once it has been sent.
         return FileResponse(
             path=result["path"],
             filename=result["filename"],
             media_type="application/pdf",
-            headers={"Content-Disposition": f'attachment; filename="{result["filename"]}"'},
+            headers={"Content-Disposition": f'attachment; filename="{result["filename"]}"',
+                     "Cache-Control": "no-store"},
+            background=BackgroundTask(_remove_file, result["path"]),
         )
     if result["status"] == "fallback":
         return result
     raise HTTPException(status_code=500, detail=result.get("message", "PDF generation failed."))
 
 
+def _remove_file(path: str) -> None:
+    import os
+
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
+def authorize_export(payload: dict[str, Any]) -> None:
+    """Exporting a saved draft needs `export` on it; exporting text the caller
+    sent needs `export` on their own drafting work here (and the
+    organization's export policy either way)."""
+    from Backend.authz import guard, resources as res
+
+    if payload.get("artifact_uid"):
+        guard.require("artifact.export", res.artifact(payload["artifact_uid"]))
+    else:
+        guard.require_in_context("artifact", "export", feature="drafting")
+
+
 def render_pdf(payload: ExportPdfRequest) -> dict[str, Any]:
     """Resolve the draft and its format profile, and render. What `drafting.export_pdf` runs."""
+    authorize_export(payload.model_dump())
     draft_text = payload.draft
     title = payload.title
     party_name = payload.party_name or ""
@@ -1264,7 +1291,7 @@ def render_pdf(payload: ExportPdfRequest) -> dict[str, Any]:
     format_resolution = None
 
     if payload.artifact_uid:
-        artifact = get_artifact(payload.artifact_uid)
+        artifact = get_artifact(payload.artifact_uid, "export")
         if not artifact:
             raise HTTPException(status_code=404, detail=f"Artifact '{payload.artifact_uid}' not found.")
         draft_text = artifact.get("content") or draft_text
@@ -1348,7 +1375,7 @@ def record_statutory_decision(artifact_uid: str, payload: StatutoryDecisionReque
     says" stays answerable. Applying the text itself happens in the editor,
     under the lawyer's hand -- this endpoint only witnesses the decision.
     """
-    artifact = get_artifact(artifact_uid)
+    artifact = get_artifact(artifact_uid, "edit")
     if not artifact:
         raise HTTPException(status_code=404, detail=f"Artifact '{artifact_uid}' not found.")
 
@@ -1399,7 +1426,7 @@ def _legacy_review_stream(payload: ReviewRequest):
     Findings are emitted as they parse, persisted when the review completes, and
     keyed to the text they reviewed.
     """
-    artifact = get_artifact(payload.artifact_uid)
+    artifact = get_artifact(payload.artifact_uid, ("review", "suggest"))
     if not artifact:
         raise HTTPException(status_code=404, detail=f"Artifact '{payload.artifact_uid}' not found.")
 
@@ -1459,7 +1486,7 @@ def _legacy_review_stream(payload: ReviewRequest):
             # Persisted only once the review has actually finished, and stamped
             # with the version it read -- a cancelled review records nothing.
             stored = result.as_dict(version)
-            update_artifact_content_json(payload.artifact_uid, {"ai_review": stored})
+            update_artifact_content_json(payload.artifact_uid, {"ai_review": stored}, ("review", "suggest"))
             saved = True
             yield sse("done", {"status": "complete", "version": version,
                                "brief": result.brief, "count": len(result.findings)})
