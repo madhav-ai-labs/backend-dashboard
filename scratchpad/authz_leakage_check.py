@@ -1,0 +1,223 @@
+"""No leakage through search, AI, counts, notifications, audit or errors.
+
+    python Backend/scratchpad/authz_leakage_check.py
+
+* a static scan: no retrieval, search, research, drafting-evidence, LLM or
+  healing module reads tenant workspace tables — private documents can never
+  reach a model or a search result through them — and private document tables
+  are read only by the modules that authorize first;
+* search suggestions never surface unreviewed aliases;
+* notification feeds, counts and previews follow current access;
+* denied probes are recorded in the prober's own audit chain, without the
+  victim's resource id;
+* job lists, invitation previews and error bodies say nothing about other
+  tenants.
+
+Self-cleaning.
+"""
+from __future__ import annotations
+
+import authz_http  # noqa: F401  (must be first: authentication on)
+
+import re
+import secrets
+from pathlib import Path
+
+from authz_fixture import Fixture, Suite
+from authz_http import Api, body
+
+from Backend.db import db_cursor, execute, fetch_all, fetch_one
+
+s = Suite("authorization leakage")
+fx = Fixture()
+api = Api()
+BACKEND = Path(__file__).resolve().parents[1]
+alias_ids: list[int] = []
+
+try:
+    # ------------------------------------------------------------ static scan
+    s.section("static: private tables stay behind the authorization layer")
+    CORPUS_PACKAGES = ("rag", "retrieval", "search", "research", "drafting", "precedent", "traditional",
+                       "boolean", "llm", "embeddings", "healing", "cases")
+    TENANT_TABLES = re.compile(r"\bworkspace_(documents|document_chunks|artifacts|sessions|messages|matters|events|"
+                               r"practice_items)\b")
+    offenders = []
+    for package in CORPUS_PACKAGES:
+        for path in (BACKEND / package).rglob("*.py"):
+            text = path.read_text(encoding="utf-8", errors="replace")
+            code = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
+            # docstrings may name a table; SQL does so inside FROM/JOIN/INTO/UPDATE
+            for m in re.finditer(r"(FROM|JOIN|INTO|UPDATE)\s+" + TENANT_TABLES.pattern, code, re.IGNORECASE):
+                offenders.append(f"{path.relative_to(BACKEND)}: {m.group(0)}")
+    s.check("no corpus/search/AI/research/drafting/healing module reads a tenant workspace table",
+            not offenders, offenders[:5])
+    DOC_READERS = {"documents/service.py", "workspaces/service.py", "account/service.py", "authz/resources.py",
+                   "authz/admin.py", "sharing/service.py", "sharing/external.py", "orchestration/versions.py",
+                   "admin/service.py", "scripts/authz_backfill.py", "scripts/backfill_notifications.py"}
+    readers = set()
+    for path in BACKEND.rglob("*.py"):
+        rel = path.relative_to(BACKEND).as_posix()
+        if rel.startswith(("scratchpad/", ".venv/")):
+            continue
+        if re.search(r"\bworkspace_document(s|_chunks)\b", path.read_text(encoding="utf-8", errors="replace")):
+            readers.add(rel)
+    s.check("private documents are read only by the modules that authorize (or count) them",
+            readers <= DOC_READERS, sorted(readers - DOC_READERS))
+    chunk_readers = {r for r in readers if "workspace_document_chunks" in (BACKEND / r).read_text(encoding="utf-8")}
+    s.check("document chunks (the retrieval-shaped table) are read by the documents service alone",
+            chunk_readers <= {"documents/service.py", "admin/service.py"}, sorted(chunk_readers))
+
+    # ------------------------------------------------------------ setup
+    alice = fx.user("Alice")
+    bob = fx.user("Bob")
+    carol = fx.user("Carol")
+    erin = fx.user("Erin")
+    firm_a = fx.firm("Firm A", owner=alice)
+    firm_b = fx.firm("Firm B", owner=erin)
+    fx.member(firm_a, bob, "junior_lawyer")
+    fx.member(firm_a, carol, "intern")
+    m1 = fx.matter(firm_a, alice, "Leak matter")
+    m2 = fx.matter(firm_a, alice, "Other matter")
+    fx.assign(firm_a, m1, bob, "drafter")
+    fx.assign(firm_a, m1, carol, "drafter")
+    art_open = fx.artifact(firm_a, alice, matter=m1)
+    art_conf = fx.artifact(firm_a, alice, matter=m1, classification="confidential")
+    art_m2 = fx.artifact(firm_a, alice, matter=m2)
+    doc1 = fx.document(firm_a, alice, matter=m1)
+    fx.document(firm_a, alice, matter=m2)
+    A, B, C, E = (api.as_user(alice, firm_a), api.as_user(bob, firm_a), api.as_user(carol, firm_a),
+                  api.as_user(erin, firm_b))
+
+    # ------------------------------------------------------------ search
+    s.section("search")
+    case = fetch_one("SELECT id, case_uid FROM legal_cases ORDER BY id LIMIT 1")
+    marker = f"zzleak{secrets.token_hex(4)}"
+    with db_cursor(commit=True) as cur:
+        for status in ("pending", "candidate", "approved"):
+            cur.execute("INSERT INTO case_aliases (case_id, case_uid, alias_text, normalized_alias, status, source) "
+                        "VALUES (%s, %s, %s, %s, %s, 'authz-leak-check') RETURNING id",
+                        [case["id"], case["case_uid"], f"{marker} {status}", f"{marker} {status}", status])
+            alias_ids.append(cur.fetchone()["id"])
+    got = {x["label"] for x in B.get("/search/suggest", params={"q": marker}).json()["suggestions"]}
+    s.check("suggestions show reviewed aliases only (never pending or candidate)",
+            got == {f"{marker} approved"}, got)
+
+    # ------------------------------------------------------------ counts
+    s.section("counts")
+    s.check("the intern's document count is zero though the firm has documents",
+            C.get("/documents?count_only=true").json()["count"] == 0)
+    s.check("the junior counts only the documents he may read",
+            B.get("/documents?count_only=true").json()["count"] == 1)
+    s.check("draft counts follow access (m2's draft is not counted)",
+            B.get("/artifacts?count_only=true").json()["count"] == 2)
+    s.check("matter counts follow access", C.get("/workspaces?count_only=true").json()["count"] == 1)
+    s.check("another firm counts none of it", E.get("/artifacts?count_only=true").json()["count"] == 0)
+
+    # ------------------------------------------------------------ notifications
+    s.section("notifications")
+    from Backend.notifications import service as notes
+
+    notes.notify("system", f"about m2 {marker}", organization_id=firm_a.id, user_id=bob.id,
+                 entity_type="workspace_artifact", entity_uid=art_m2.uid)
+    s.check("delivery re-checks access: nothing is written about a draft bob cannot open",
+            fetch_one("SELECT count(*) AS n FROM notifications WHERE user_id = %s AND title LIKE %s",
+                      [bob.id, f"%{marker}%"])["n"] == 0)
+    execute("INSERT INTO notifications (organization_id, user_id, type, title, body, entity_type, entity_uid) "
+            "VALUES (%s, NULL, 'system', %s, 'secret body', 'workspace_artifact', %s)",
+            [firm_a.id, f"broadcast m2 {marker}", art_m2.uid])
+    execute("INSERT INTO notifications (organization_id, user_id, type, title, body, entity_type, entity_uid) "
+            "VALUES (%s, NULL, 'system', %s, 'secret body', 'workspace_artifact', %s)",
+            [firm_a.id, f"broadcast conf {marker}", art_conf.uid])
+    execute("INSERT INTO notifications (organization_id, user_id, type, title, body, entity_type, entity_uid) "
+            "VALUES (%s, NULL, 'system', %s, 'plain body', 'workspace_artifact', %s)",
+            [firm_a.id, f"broadcast open {marker}", art_open.uid])
+    feed_b = B.get("/notifications").json()["results"]
+    titles_b = [n["title"] for n in feed_b]
+    s.check("a feed never shows a notification about something the reader cannot open",
+            not any("broadcast m2" in t for t in titles_b), titles_b)
+    s.check("a notification about a confidential draft shows a generic preview",
+            any(n.get("redacted") and n["body"] != "secret body" for n in feed_b)
+            and not any("broadcast conf" in t for t in titles_b), titles_b)
+    s.check("an internal one is shown in full", any(t == f"broadcast open {marker}" for t in titles_b))
+    s.check("the unread badge counts only what is shown", B.get("/notifications?count_only=true").json()["count"]
+            == len(feed_b))
+    fx.grant(firm_a, bob, effect="deny", verbs=["view"], resource=art_open)
+    s.check("access revoked after delivery removes the notification from the feed",
+            not any(n["title"] == f"broadcast open {marker}" for n in B.get("/notifications").json()["results"]))
+    s.check("the owner (cleared for confidential? no — policy ceiling is 'internal') sees a generic preview too",
+            any(n.get("redacted") for n in A.get("/notifications").json()["results"]))
+    s.check("another firm's feed has none of it",
+            not any(marker in n["title"] for n in E.get("/notifications").json()["results"]))
+
+    # ------------------------------------------------------------ audit
+    s.section("audit")
+    E.get(f"/artifacts/{art_open.uid}")
+    probe = fetch_one("SELECT organization_id, resource_id, reason_code FROM audit_events WHERE actor_id = %s "
+                      "AND decision = 'DENY' ORDER BY id DESC LIMIT 1", [erin.id])
+    s.check("a cross-firm probe is recorded in the prober's own context",
+            probe is not None and probe["organization_id"] == firm_b.id, probe)
+    s.check("…without the victim's resource id", probe is not None and probe["resource_id"] is None, probe)
+    s.check("…and nothing is written into the victim's chain",
+            fetch_one("SELECT count(*) AS n FROM audit_events WHERE organization_id = %s AND actor_id = %s",
+                      [firm_a.id, erin.id])["n"] == 0)
+    s.check("the victim's audit log shows no trace of the prober",
+            not any(e.get("actor_uid") == erin.uid for e in A.get("/org/audit?limit=200").json()["results"]))
+
+    # ------------------------------------------------------------ errors and previews
+    s.section("errors, previews and job lists")
+    other = E.get(f"/workspaces/{m1.uid}")
+    missing = E.get("/workspaces/00000000-0000-4000-8000-000000000001")
+    s.check("an existing other-firm matter and a missing one answer byte-for-byte alike",
+            other.status_code == missing.status_code == 404 and other.content == missing.content)
+    s.check("…for drafts too", E.get(f"/artifacts/{art_open.uid}").content ==
+            E.get("/artifacts/00000000-0000-4000-8000-000000000001").content)
+    s.check("…for documents too", E.get(f"/documents/{doc1.uid}").content ==
+            E.get("/documents/00000000-0000-4000-8000-000000000001").content)
+    s.check("a refusal names no reason", all(k not in B.get(f"/workspaces/{m2.uid}").text
+                                              for k in ("MATTER_ACCESS", "reason", "ETHICAL", "CONTEXT")))
+    inv = A.post("/org/invitations", json={"email": fx.external_email("joiner"), "role": "intern"}).json()
+    preview = api.anonymous().get(f"/invitations/{inv['link'].rsplit('/', 1)[1]}").json()
+    s.check("an invitation preview carries no matters, members or address",
+            set(preview) == {"organization", "role", "email_hint", "expires_at"}, preview)
+    s.check("another firm's job list is its own", all(j.get("job_id") for j in E.get("/jobs?mine=false").json()["results"])
+            and not fetch_all("SELECT 1 FROM orch_jobs WHERE organization_id = %s AND user_id = %s",
+                              [firm_b.id, bob.id]))
+    s.check("capabilities for an unreachable resource are 404, not a verb list",
+            B.get(f"/authz/capabilities?resource_type=artifact&resource_uid={art_m2.uid}").status_code == 404)
+
+    # ------------------------------------------------------------ AI paths
+    s.section("AI and retrieval")
+    from Backend.authz import engine
+    from Backend.authz.principal import service_principal
+
+    svc = service_principal("research", firm_a.id)
+    s.check("a platform/service principal (prefetch, healing) reaches no tenant content",
+            not any(engine.authorize(svc, "artifact.view", a).allowed for a in (art_open, art_conf))
+            and engine.scope_sql(svc, "document", "view", "d")[0] == "FALSE")
+    r = B.post("/drafting/generate", json={"title": "x", "instructions": "x", "draft_type": "research_memo",
+                                           "matter_uid": m2.uid, "use_evidence": False})
+    s.check("a draft cannot be generated into a matter the caller cannot reach",
+            r.status_code == 404, (r.status_code, body(r)))
+    sess_alice = fx.session(firm_a, alice)
+    r = B.post("/drafting/generate", json={"title": "x", "instructions": "x", "draft_type": "research_memo",
+                                           "matter_uid": m1.uid, "session_uid": sess_alice.uid,
+                                           "use_evidence": False})
+    s.check("…nor cite someone else's private research session", r.status_code == 404, (r.status_code, body(r)))
+    r = C.post("/drafting/refine", json={"artifact_uid": art_conf.uid, "instruction": "shorten"})
+    s.check("a refinement cannot read a draft above the caller's clearance", r.status_code == 404,
+            (r.status_code, body(r)))
+    r = E.post("/drafting/analyze", json={"artifact_uid": art_open.uid})
+    s.check("analysis cannot read another firm's draft", r.status_code == 404)
+    r = E.post("/drafting/export-pdf", json={"artifact_uid": art_open.uid})
+    s.check("PDF export cannot render another firm's draft", r.status_code == 404, (r.status_code, body(r)))
+except Exception as exc:  # noqa: BLE001
+    import traceback
+
+    traceback.print_exc()
+    s.check("suite ran to completion", False, f"{type(exc).__name__}: {exc}")
+finally:
+    if alias_ids:
+        execute("DELETE FROM case_aliases WHERE id = ANY(%s)", [alias_ids])
+    execute("DELETE FROM notifications WHERE title LIKE %s", ["%zzleak%"])
+
+s.finish(fx)

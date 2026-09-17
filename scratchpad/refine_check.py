@@ -325,8 +325,8 @@ try:
     print("\n[15] Collaborators")
     body = client.get(f"/artifacts/{uid}/collaborators").json()
     check("the endpoint answers", "results" in body and "count" in body)
-    check("it is honest that access is org-wide, not per-document",
-          body.get("scope") == "organization", str(body.get("scope")))
+    check("it lists the people the authorization engine lets in, and why",
+          body.get("scope") == "access" and all(p.get("via") for p in body["results"]), str(body.get("scope")))
     check("a member carries a uid and a name or email",
           not body["results"] or (body["results"][0].get("user_uid")
                                   and (body["results"][0].get("full_name")

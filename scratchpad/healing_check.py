@@ -629,7 +629,6 @@ try:
     print("\n[12] The review API")
     from fastapi.testclient import TestClient  # noqa: E402
 
-    from Backend.healing import router as healing_router  # noqa: E402
     from Backend.main import app  # noqa: E402
 
     client = TestClient(app)
@@ -658,13 +657,22 @@ try:
     check("stats include the scheduler and the auto-apply flag",
           "scheduler" in stats and stats["auto_apply_enabled"] is False)
 
-    real_fetch = healing_router.fetch_one
-    healing_router.fetch_one = lambda *a, **k: {"role": "member"}
+    # Changing the shared corpus is the Madhav.ai team's call — not an
+    # organization owner's. The dev user is platform staff while AUTH_DISABLED;
+    # without that, the same owner is refused.
+    from Backend.services.dev_context import get_dev_context  # noqa: E402
+
+    dev_user = int(get_dev_context()["user_id"])
+    staff = fetch_one("SELECT role FROM platform_staff WHERE user_id = %s", [dev_user])
+    execute("DELETE FROM platform_staff WHERE user_id = %s", [dev_user])
     try:
-        check("a non-admin cannot change metadata",
+        check("an organization owner who is not platform staff cannot change metadata",
               client.post(f"/healing/corrections/{pu}/revert").status_code == 403)
+        check("nor re-check a case", client.post(f"/healing/cases/{UID}/verify").status_code == 403)
     finally:
-        healing_router.fetch_one = real_fetch
+        if staff:
+            execute("INSERT INTO platform_staff (user_id, role) VALUES (%s, %s) ON CONFLICT DO NOTHING",
+                    [dev_user, staff["role"]])
     client.post(f"/healing/corrections/{pu}/revert", json={"note": "cleanup"})
 
     print("\n[13] The original judgment")

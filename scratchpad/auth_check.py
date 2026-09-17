@@ -52,6 +52,13 @@ check("the token comes back as a cookie, not in the body", "madhav_session" in c
 check("and the body never contains the token", "madhav_session" not in r.text)
 check("the protected route now works", c.get("/workspaces?limit=1").status_code == 200)
 check("/auth/session names the user", c.get("/auth/session").json().get("email") == EMAIL)
+ctxs = c.get("/contexts").json()
+check("a new account works in its own Personal context",
+      ctxs["active"]["type"] == "personal" and [x["type"] for x in ctxs["contexts"]] == ["personal"], ctxs)
+check("and is a member of nothing else (never the dev organization)",
+      c.get("/organizations/members").json()["results"][0]["email"] == EMAIL
+      and len(c.get("/organizations/members").json()["results"]) == 1)
+check("it sees none of anyone else's matters", c.get("/workspaces").json()["results"] == [])
 check("a duplicate registration is refused",
       anon.post("/auth/register", json={"email": EMAIL, "password": PASSWORD, "full_name": "x"}).status_code == 409)
 check("a weak password is refused",
@@ -62,7 +69,7 @@ check("a malformed email is refused",
 print("\n[3] The new account is properly scoped")
 profile = c.get("/account/profile").json()
 check("its profile is its own", profile.get("email") == EMAIL, profile.get("email"))
-check("and it can see the organization's matters", len(c.get("/workspaces?limit=3").json()["results"]) > 0)
+check("and it sees no one else's matters", c.get("/workspaces?limit=3").json()["results"] == [])
 
 print("\n[4] Sign in")
 s = httpx.Client(base_url=BASE, timeout=30.0)
@@ -150,8 +157,21 @@ execute("DELETE FROM auth_sessions WHERE user_id IN (SELECT id FROM app_users WH
 execute("DELETE FROM user_credentials WHERE user_id IN (SELECT id FROM app_users WHERE email = %s)", [EMAIL])
 execute("DELETE FROM user_profiles WHERE user_id IN (SELECT id FROM app_users WHERE email = %s)", [EMAIL])
 execute("DELETE FROM user_preferences WHERE user_id IN (SELECT id FROM app_users WHERE email = %s)", [EMAIL])
-execute("DELETE FROM organization_members WHERE user_id IN (SELECT id FROM app_users WHERE email = %s)", [EMAIL])
-execute("DELETE FROM app_users WHERE email = %s", [EMAIL])
+from Backend.db import db_cursor  # noqa: E402
+
+with db_cursor(commit=True) as cur:
+    cur.execute("SET LOCAL madhav.audit_maintenance = 'on'")
+    cur.execute("SELECT o.id FROM organizations o JOIN app_users u ON u.id = o.owner_user_id "
+                "WHERE u.email = %s AND o.org_type = 'individual'", [EMAIL])
+    personal = [r["id"] for r in cur.fetchall()]
+    cur.execute("DELETE FROM audit_events WHERE organization_id = ANY(%s)", [personal])
+    cur.execute("DELETE FROM authz_versions WHERE scope = ANY(%s)", [[f"org:{o}" for o in personal]])
+    cur.execute("DELETE FROM organization_members WHERE user_id IN (SELECT id FROM app_users WHERE email = %s)",
+                [EMAIL])
+    cur.execute("DELETE FROM organizations WHERE id = ANY(%s)", [personal])
+    cur.execute("DELETE FROM authz_versions WHERE scope IN (SELECT 'user:' || id FROM app_users WHERE email = %s)",
+                [EMAIL])
+    cur.execute("DELETE FROM app_users WHERE email = %s", [EMAIL])
 check("the check account is gone", True)
 
 print("\n" + ("ALL PASS" if failed == 0 else str(failed) + " FAILED") + " (" + str(passed) + " passed)")

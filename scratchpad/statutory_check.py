@@ -269,7 +269,9 @@ try:
     check("an invalid decision is rejected by the API", res.status_code == 422, str(res.status_code))
 
     execute("DELETE FROM workspace_artifacts WHERE artifact_uid = %s", [uid])
-    check("cleaned up", get_artifact(uid) is None)
+    from Backend.authz import resources as authz_resources
+
+    check("cleaned up", authz_resources.artifact(uid) is None)
 except Exception as exc:  # noqa: BLE001
     check("live decision-endpoint checks ran", False, f"{type(exc).__name__}: {exc}")
 
