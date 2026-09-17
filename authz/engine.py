@@ -1,0 +1,471 @@
+"""The authorization engine: one decision procedure for every caller.
+
+    authorize(principal, action, resource)   -> Decision
+    authorize_capability(principal, cap)     -> Decision       (administration)
+    effective_verbs(principal, resource)     -> set[str]       (UI shaping)
+    visible_matter_ids(principal, verb)      -> list[int]|None (None = all in context)
+    scope_sql(principal, rtype, verb, alias) -> (sql, params)  (lists, counts, search)
+
+Decision order for a user in a firm (first match wins, then default deny):
+
+     1  anonymous / inactive account             AUTHENTICATION_REQUIRED / IDENTITY_INACTIVE
+     2  resource missing                         RESOURCE_NOT_FOUND
+     3  resource in another context              CONTEXT_MISMATCH
+     4  private to another user                  RESOURCE_ACCESS_DENIED
+     5  membership / seat not active             MEMBERSHIP_INACTIVE / SEAT_INACTIVE
+     6  plan does not include the feature        ENTITLEMENT_MISSING
+     7  ethical wall                             ETHICAL_WALL
+     8  explicit deny                            EXPLICIT_DENY
+     9  classification above clearance          CONFIDENTIALITY_RESTRICTED
+    10  resource state (finalized draft, ...)    RESOURCE_STATE
+    11  organization policy                      POLICY_DENIED
+    12  explicit grant                           ALLOW (grant)
+    13  assignment / team / profile / role       ALLOW (assignment / profile)
+    14  otherwise                                MATTER_ACCESS_REQUIRED / ACTION_NOT_PERMITTED
+
+A Personal context's owner is allowed everything in it, subject to 3, 10 and
+11. Organization ownership grants a member nothing; administrative capability
+grants no content. Time-bound grants and assignments are filtered when the
+snapshot is built and again by `_has_lapsed`, so an expired one never counts.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from typing import Iterable
+
+from Backend.authz import clock, registry, resources as res
+from Backend.authz.principal import Principal, Snapshot, _membership_valid
+from Backend.authz.resources import Resource
+from Backend.db import fetch_all
+
+_PERSONAL_CAPABILITIES = frozenset({
+    "matter.create", "export.create", "share.manage", "ownership.transfer", "audit.view", "access.review",
+    "ops.view",
+})
+
+#: What a shared (matterless) calendar entry grants to anyone but its author.
+_SHARED_VERBS = frozenset({"view", "comment"})
+
+#: Verbs a finalized draft no longer accepts.
+_FROZEN_VERBS = frozenset({"edit", "suggest", "delete", "classify"})
+
+
+@dataclass
+class Decision:
+    allowed: bool
+    action: str
+    reason: str
+    source: str | None = None
+    resource: Resource | None = None
+    policy_version: int | None = None
+    authz_version: tuple[int, int] | None = None
+    trace: list[str] = field(default_factory=list)
+
+    def __bool__(self) -> bool:
+        return self.allowed
+
+    def as_dict(self) -> dict:
+        return {"decision": "ALLOW" if self.allowed else "DENY", "action": self.action, "reason_code": self.reason,
+                "permission_source": self.source, "policy_version": self.policy_version,
+                "resource_type": self.resource.type if self.resource else None,
+                "resource_id": self.resource.uid if self.resource else None, "trace": list(self.trace)}
+
+
+def _deny(action: str, reason: str, resource: Resource | None, trace: list[str],
+          snap: Snapshot | None = None) -> Decision:
+    trace.append(f"DENY {reason}")
+    return Decision(False, action, reason, None, resource, snap.policy_version if snap else None,
+                    snap.versions if snap else None, trace)
+
+
+def _allow(action: str, source: str, resource: Resource | None, trace: list[str],
+           snap: Snapshot | None = None) -> Decision:
+    trace.append(f"ALLOW via {source}")
+    return Decision(True, action, "ALLOW", source, resource, snap.policy_version if snap else None,
+                    snap.versions if snap else None, trace)
+
+
+# ---------------------------------------------------------------------------
+# Snapshot helpers
+# ---------------------------------------------------------------------------
+
+
+def _grant_matches(g, resource: Resource, feature: str) -> bool:
+    if g.feature is not None and g.feature != feature:
+        return False
+    if g.scope_type == "organization":
+        return True
+    if g.scope_type == "matter":
+        return resource.matter_id is not None and g.matter_id == resource.matter_id
+    if g.scope_type == "feature":
+        return g.matter_id is None or g.matter_id == resource.matter_id
+    if g.scope_type == "resource":
+        return (resource.id is not None and g.resource_type == resource.type
+                and g.resource_id == resource.id)
+    return False
+
+
+def _sources(snap: Snapshot, resource: Resource, user_id: int) -> list[tuple[frozenset[str], str, str]]:
+    """(verbs, clearance, source) for the resource's feature, from profile and assignments."""
+    rules = snap.rules
+    feature = resource.feature
+    out: list[tuple[frozenset[str], str, str]] = []
+    scope = rules.get("matter_scope", "assigned")
+    features = rules.get("features", {})
+    if resource.matter_id is not None:
+        if scope == "all":
+            out.append((frozenset(features.get(feature, ())), rules.get("clearance", "internal"), "profile:all_matters"))
+        for a in snap.assignments:
+            if a.matter_id != resource.matter_id:
+                continue
+            r = a.rules if a.rules is not None else (rules if scope != "none" else None)
+            if r is None:
+                continue
+            if a.scope_features is not None and feature not in a.scope_features and feature != "matter":
+                continue
+            out.append((frozenset(r.get("features", {}).get(feature, ())), r.get("clearance", "internal"),
+                        f"assignment:{a.role}"))
+    else:
+        own = resource.created_by is not None and resource.created_by == user_id
+        shared = resource.type == "event"          # the firm calendar is shared
+        verbs = frozenset(features.get(feature, ()))
+        if scope == "all" or own:
+            source = "profile:all_matters" if scope == "all" else "profile:creator"
+            out.append((verbs, rules.get("clearance", "internal"), source))
+        elif shared and scope != "none":
+            # Everyone sees the firm calendar; only its author changes an entry.
+            out.append((verbs & _SHARED_VERBS, rules.get("clearance", "internal"), "profile:shared"))
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Resource decisions
+# ---------------------------------------------------------------------------
+
+
+def authorize(principal: Principal, action: str, resource: Resource | None) -> Decision:
+    rtype, verb = registry.split_action(action)
+    trace: list[str] = [f"{principal.kind}:{principal.user_id or principal.service or principal.identity_id} "
+                        f"{action} {resource.type + ':' + str(resource.uid) if resource else '-'}"]
+
+    if principal.kind == "anonymous":
+        return _deny(action, "AUTHENTICATION_REQUIRED", resource, trace)
+    if principal.kind == "external":
+        from Backend.authz import external
+
+        return external.authorize(principal, action, resource, trace)
+    if principal.kind == "service":
+        # Services act on the public corpus and on their own bookkeeping only.
+        # Work on a tenant's resources runs as the user who asked for it.
+        return _deny(action, "SERVICE_SCOPE", resource, trace)
+
+    if principal.account_status not in (None, "active"):
+        return _deny(action, "IDENTITY_INACTIVE", resource, trace)
+    if resource is None:
+        return _deny(action, "RESOURCE_NOT_FOUND", None, trace)
+    if resource.type != rtype and not (rtype == "section" and resource.type in ("section", "matter")):
+        return _deny(action, "ACTION_NOT_PERMITTED", resource, trace)
+    context = principal.context
+    if context is None or resource.org_id != context.id:
+        return _deny(action, "CONTEXT_MISMATCH", resource, trace)
+    if resource.private_owner is not None and resource.private_owner != principal.user_id:
+        return _deny(action, "RESOURCE_ACCESS_DENIED", resource, trace)
+
+    feature = resource.feature
+    if principal.personal_owner:
+        trace.append("personal context owner")
+        state = _state_block(resource, verb)
+        if state:
+            return _deny(action, state, resource, trace)
+        return _allow(action, "ownership:personal", resource, trace)
+    if context.personal:
+        return _deny(action, "CONTEXT_MISMATCH", resource, trace)
+
+    snap = principal.snapshot
+    if snap is None or snap.membership is None:
+        return _deny(action, "MEMBERSHIP_REQUIRED", resource, trace)
+    m = snap.membership
+    if (m.get("seat_status") or "active") != "active" and m.get("status") == "active":
+        return _deny(action, "SEAT_INACTIVE", resource, trace, snap)
+    if not _membership_valid(m, clock.now()):
+        # suspended, departed, not started yet, or past its end date
+        return _deny(action, "MEMBERSHIP_INACTIVE", resource, trace, snap)
+    if snap.role_key is None:
+        # An active membership without a role grants no work by itself.
+        trace.append("membership has no role")
+    if not registry.entitled(context.plan_type, feature):
+        return _deny(action, "ENTITLEMENT_MISSING", resource, trace, snap)
+
+    # 7 ethical wall
+    if resource.matter_id is not None and resource.matter_id in snap.walled_matters:
+        return _deny(action, "ETHICAL_WALL", resource, trace, snap)
+    if resource.id is not None and (resource.type, resource.id) in snap.walled_resources:
+        return _deny(action, "ETHICAL_WALL", resource, trace, snap)
+
+    matching = [g for g in snap.grants if _grant_matches(g, resource, feature) and g.covers_verb(verb)]
+    # 8 explicit deny
+    denies = [g for g in matching if g.effect == "deny"]
+    if denies:
+        trace.append(f"deny grant {denies[0].uid}")
+        return _deny(action, "EXPLICIT_DENY", resource, trace, snap)
+
+    allows = [g for g in matching if g.effect == "allow"]
+    sources = [s for s in _sources(snap, resource, principal.user_id) if verb in s[0]]
+    if not allows and not sources:
+        has_any = bool(_sources(snap, resource, principal.user_id)) or any(
+            _grant_matches(g, resource, feature) and g.effect == "allow" for g in snap.grants)
+        reason = "ACTION_NOT_PERMITTED" if has_any else (
+            "MATTER_ACCESS_REQUIRED" if resource.matter_id is not None else "RESOURCE_ACCESS_DENIED")
+        return _deny(action, reason, resource, trace, snap)
+
+    # 9 classification: the highest clearance any granting source provides
+    clearances = [s[1] for s in sources] + [g.clearance or snap.rules.get("clearance", "internal") for g in allows]
+    clearance = max(clearances, key=registry.class_rank)
+    trace.append(f"clearance {clearance}")
+    if not registry.at_most(resource.classification, clearance):
+        return _deny(action, "CONFIDENTIALITY_RESTRICTED", resource, trace, snap)
+    if resource.matter_classification is not None and not registry.at_most(resource.matter_classification, clearance):
+        return _deny(action, "CONFIDENTIALITY_RESTRICTED", resource, trace, snap)
+
+    # 10 resource state
+    state = _state_block(resource, verb)
+    if state:
+        return _deny(action, state, resource, trace, snap)
+
+    # 11 organization policy
+    policy_block = _policy_block(snap.policy, resource, verb, principal.user_id)
+    if policy_block:
+        trace.append(policy_block)
+        return _deny(action, "POLICY_DENIED", resource, trace, snap)
+
+    if allows:
+        return _allow(action, f"grant:{allows[0].uid}", resource, trace, snap)
+    return _allow(action, sources[0][2], resource, trace, snap)
+
+
+def _state_block(resource: Resource, verb: str) -> str | None:
+    state = resource.state or {}
+    if resource.type == "artifact" and state.get("workflow_state") == "finalized" and verb in _FROZEN_VERBS:
+        return "RESOURCE_STATE"
+    if state.get("deleted") and verb != "restore":
+        return "RESOURCE_NOT_FOUND"
+    return None
+
+
+def _policy_block(policy: dict, resource: Resource, verb: str, user_id: int | None) -> str | None:
+    if verb == "export" and not policy.get("export_enabled", True):
+        return "policy: export disabled"
+    if verb == "share" and not policy.get("external_sharing_enabled", True):
+        return "policy: external sharing disabled"
+    if verb == "approve" and not policy.get("self_approval_allowed", False) and resource.created_by == user_id:
+        return "policy: self-approval not allowed"
+    return None
+
+
+def effective_verbs(principal: Principal, resource: Resource | None) -> set[str]:
+    if resource is None:
+        return set()
+    rtype = resource.type if resource.type in registry.RESOURCE_TYPES else "matter"
+    return {v for v in registry.VERBS if authorize(principal, f"{rtype}.{v}", resource).allowed}
+
+
+# ---------------------------------------------------------------------------
+# Capabilities (administration)
+# ---------------------------------------------------------------------------
+
+
+def authorize_capability(principal: Principal, capability: str) -> Decision:
+    trace = [f"{principal.kind}:{principal.user_id} capability {capability}"]
+    if capability.startswith("platform."):
+        if capability not in registry.PLATFORM_CAPABILITIES:
+            return _deny(capability, "ACTION_NOT_PERMITTED", None, trace)
+        if principal.kind != "user" or not principal.platform_staff:
+            return _deny(capability, "PLATFORM_STAFF_REQUIRED", None, trace)
+        if capability == "platform.settings.manage" and principal.platform_role != "admin":
+            return _deny(capability, "PLATFORM_STAFF_REQUIRED", None, trace)
+        return _allow(capability, f"platform:{principal.platform_role}", None, trace)
+    if capability not in registry.CAPABILITIES:
+        return _deny(capability, "ACTION_NOT_PERMITTED", None, trace)
+    if principal.kind != "user":
+        return _deny(capability, "AUTHENTICATION_REQUIRED", None, trace)
+    if principal.account_status not in (None, "active"):
+        return _deny(capability, "IDENTITY_INACTIVE", None, trace)
+    if principal.context is None:
+        return _deny(capability, "CONTEXT_MISMATCH", None, trace)
+    if principal.personal_owner:
+        if capability in _PERSONAL_CAPABILITIES:
+            return _allow(capability, "ownership:personal", None, trace)
+        return _deny(capability, "PERSONAL_CONTEXT", None, trace)
+    snap = principal.snapshot
+    if snap is None or snap.membership is None:
+        return _deny(capability, "MEMBERSHIP_REQUIRED", None, trace, snap)
+    if (snap.membership.get("seat_status") or "active") != "active" and snap.membership.get("status") == "active":
+        return _deny(capability, "SEAT_INACTIVE", None, trace, snap)
+    if not _membership_valid(snap.membership, clock.now()):
+        return _deny(capability, "MEMBERSHIP_INACTIVE", None, trace, snap)
+    if capability == "export.create" and not snap.policy.get("export_enabled", True):
+        return _deny(capability, "POLICY_DENIED", None, trace, snap)
+    if capability in snap.rules.get("capabilities", ()):
+        return _allow(capability, f"role:{snap.role_key}", None, trace, snap)
+    return _deny(capability, "ADMIN_PERMISSION_REQUIRED", None, trace, snap)
+
+
+# ---------------------------------------------------------------------------
+# Lists: the authorized candidate set
+# ---------------------------------------------------------------------------
+
+_RANK_SQL = ("(array_position(ARRAY['client_shareable','internal','confidential','privileged',"
+             "'highly_restricted']::text[], {col}) - 1)")
+
+#: resource type -> (table alias columns): creator column, features the rows may carry
+_LIST_SPECS: dict[str, dict] = {
+    "document": {"creator": "uploaded_by_user_id", "features": ("documents", "evidence", "strategy"),
+                 "feature_col": "feature"},
+    "artifact": {"creator": "created_by_user_id", "features": ("drafting",)},
+    "session": {"creator": "user_id", "features": ("research",), "private_matterless": True},
+    "event": {"creator": "created_by_user_id", "features": ("calendar",), "shared_matterless": True},
+}
+
+
+def _candidate_matter_ids(principal: Principal) -> set[int] | None:
+    snap = principal.snapshot
+    if snap is None:
+        return set()
+    if snap.rules.get("matter_scope") == "all":
+        return None
+    ids = {a.matter_id for a in snap.assignments}
+    ids |= {g.matter_id for g in snap.grants if g.effect == "allow" and g.matter_id is not None}
+    return ids
+
+
+def visible_matter_ids(principal: Principal, verb: str = "view") -> list[int] | None:
+    """Matters this principal may `verb` in its context. None means every
+    matter in the context (the Personal owner)."""
+    if principal.personal_owner:
+        return None
+    if principal.kind != "user" or principal.context is None or principal.context.personal:
+        return []
+    candidates = _candidate_matter_ids(principal)
+    if candidates is None:
+        rows = fetch_all("SELECT id FROM workspace_matters WHERE organization_id = %s", [principal.context.id])
+        candidates = {int(r["id"]) for r in rows}
+    matters = res.matters_by_id(sorted(candidates))
+    return sorted(mid for mid, m in matters.items()
+                  if m.org_id == principal.context.id and authorize(principal, f"matter.{verb}", m).allowed)
+
+
+def scope_sql(principal: Principal, resource_type: str, verb: str, alias: str) -> tuple[str, list]:
+    """A WHERE fragment restricting `alias` (a row of `resource_type`) to what
+    the principal may `verb`. Always includes the context filter."""
+    spec = _LIST_SPECS[resource_type]
+    if principal.kind != "user" or principal.context is None:
+        return "FALSE", []
+    org = principal.context.id
+    creator_col = f"{alias}.{spec['creator']}"
+    # Resource state, as `_state_block` applies it per row.
+    state_sql = ""
+    if resource_type == "artifact" and verb in _FROZEN_VERBS:
+        state_sql += f" AND {alias}.workflow_state <> 'finalized'"
+    if resource_type == "document" and verb != "restore":
+        state_sql += f" AND {alias}.is_deleted = false"
+    if principal.personal_owner:
+        sql = f"{alias}.organization_id = %s{state_sql}"
+        return sql, [org]
+    if principal.context.personal:
+        return "FALSE", []
+
+    snap = principal.snapshot
+    feature_col = f"{alias}.{spec['feature_col']}" if spec.get("feature_col") else None
+    rank = _RANK_SQL.format(col=f"{alias}.classification")
+
+    # (matter, feature, clearance rank) triples for every matter the principal
+    # can reach in a feature that grants the verb.
+    mids: list[int] = []
+    feats: list[str] = []
+    ranks: list[int] = []
+    candidates = _candidate_matter_ids(principal)
+    if candidates is None:
+        candidates = {int(r["id"]) for r in fetch_all(
+            "SELECT id FROM workspace_matters WHERE organization_id = %s", [org])}
+    matters = res.matters_by_id(sorted(candidates))
+    for mid, m in matters.items():
+        if m.org_id != org:
+            continue
+        for feature in spec["features"]:
+            probe = Resource(type=resource_type, id=None, uid=None, org_id=org, matter_id=mid, feature=feature,
+                             classification="client_shareable", matter_classification=m.classification,
+                             state=dict(m.state))
+            decision = authorize(principal, f"{resource_type}.{verb}", probe)
+            if decision.allowed:
+                mids.append(mid)
+                feats.append(feature)
+                ranks.append(_clearance_rank(principal, probe, verb))
+
+    # Matterless rows.
+    matterless_parts: list[str] = []
+    matterless_params: list = []
+    for feature in spec["features"]:
+        base = Resource(type=resource_type, id=None, uid=None, org_id=org, matter_id=None, feature=feature,
+                        classification="client_shareable", created_by=principal.user_id)
+        own_decision = authorize(principal, f"{resource_type}.{verb}", base)
+        if not own_decision.allowed:
+            continue
+        feature_match = f"{feature_col} = %s" if feature_col else "TRUE"
+        feature_params = [feature] if feature_col else []
+        r = _clearance_rank(principal, base, verb)
+        scope_all = snap.rules.get("matter_scope") == "all"
+        if spec.get("private_matterless"):
+            who = f"{creator_col} = %s"
+            who_params = [principal.user_id]
+        elif scope_all or (spec.get("shared_matterless") and snap.rules.get("matter_scope") != "none"
+                           and verb in _SHARED_VERBS):
+            who, who_params = "TRUE", []
+        else:
+            who = f"{creator_col} = %s"
+            who_params = [principal.user_id]
+        matterless_parts.append(f"({feature_match} AND {who} AND {rank} <= %s)")
+        matterless_params += feature_params + who_params + [r]
+
+    # Resource-level allow grants, each checked in full; and resource-level
+    # denies and walls, always excluded.
+    allow_ids: list[int] = []
+    for g in snap.grants:
+        if g.effect == "allow" and g.scope_type == "resource" and g.resource_type == resource_type:
+            target = res.by_type_id(resource_type, g.resource_id)
+            if target is not None and authorize(principal, f"{resource_type}.{verb}", target).allowed:
+                allow_ids.append(int(g.resource_id))
+    deny_ids = [int(g.resource_id) for g in snap.grants
+                if g.effect == "deny" and g.scope_type == "resource" and g.resource_type == resource_type
+                and g.covers_verb(verb)]
+    deny_ids += [rid for (rt, rid) in snap.walled_resources if rt == resource_type]
+
+    feature_expr = feature_col if feature_col else "%s"
+    feature_expr_params = [] if feature_col else [spec["features"][0]]
+    in_matter = (f"EXISTS (SELECT 1 FROM unnest(%s::bigint[], %s::text[], %s::int[]) AS acc(mid, feat, rnk) "
+                 f"WHERE acc.mid = {alias}.matter_id AND acc.feat = {feature_expr} AND {rank} <= acc.rnk)")
+    matterless = " OR ".join(matterless_parts) or "FALSE"
+    sql = (f"{alias}.organization_id = %s AND ("
+           f"({alias}.matter_id IS NOT NULL AND {in_matter})"
+           f" OR ({alias}.matter_id IS NULL AND ({matterless}))"
+           f" OR {alias}.id = ANY(%s)"
+           f") AND NOT ({alias}.id = ANY(%s)){state_sql}")
+    params = ([org, mids, feats, ranks] + feature_expr_params + matterless_params + [allow_ids, deny_ids])
+    return sql, params
+
+
+def _clearance_rank(principal: Principal, probe: Resource, verb: str) -> int:
+    """The highest classification rank the principal may `verb` at this place."""
+    snap = principal.snapshot
+    sources = [s for s in _sources(snap, probe, principal.user_id) if verb in s[0]]
+    feature = probe.feature
+    allows = [g for g in snap.grants
+              if g.effect == "allow" and _grant_matches(g, probe, feature) and g.covers_verb(verb)]
+    clearances = [s[1] for s in sources] + [g.clearance or snap.rules.get("clearance", "internal") for g in allows]
+    if not clearances:
+        return -1
+    return registry.class_rank(max(clearances, key=registry.class_rank))
+
+
+def authorize_many(principal: Principal, action: str, resources: Iterable[Resource | None]) -> list[Decision]:
+    return [authorize(principal, action, r) for r in resources]
