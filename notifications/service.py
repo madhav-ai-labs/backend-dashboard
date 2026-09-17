@@ -8,6 +8,12 @@ It swallows everything except `NotAuthenticated`, which means the caller has no
 identity at all. Suppressing that turns an out-of-request producer into a silent
 no-op -- reporting success and writing nothing -- which is worse than failing.
 
+A notification names a resource, so reading one is an access decision like any
+other: the feed shows only notifications about things the reader can open
+*now* (access revoked since → the notification disappears), and one about a
+resource classified above the organization's preview ceiling says only that
+something changed, never what.
+
 IMPORTANT: `type` is an enum key and nothing more. The label, icon and colour
 belong to the frontend (`NOTIFICATION_TYPES`), and so do the "2h ago" string
 and the Today/Yesterday/Earlier grouping, both derived from `created_at`.
@@ -69,13 +75,16 @@ def notify(
             user_id = user_id if user_id is not None else int(ctx["user_id"])
 
         # A matter edited five times should not ring the bell five times.
+        if entity_type and entity_uid and not _deliverable(organization_id, user_id, entity_type, entity_uid):
+            # Delivery re-checks access: nobody is told about what they cannot open.
+            return
         if dedupe and entity_type and entity_uid:
             existing = fetch_one(
                 """
                 SELECT id FROM notifications
-                WHERE organization_id = %s AND entity_type = %s AND entity_uid = %s AND type = %s
+                WHERE organization_id = %s AND user_id = %s AND entity_type = %s AND entity_uid = %s AND type = %s
                 """,
-                [organization_id, entity_type, entity_uid, type_],
+                [organization_id, user_id, entity_type, entity_uid, type_],
             )
             if existing:
                 return
@@ -96,6 +105,58 @@ def notify(
         log.debug("notify() suppressed: %s", exc)
 
 
+# -- Access -----------------------------------------------------------------
+
+_ENTITY_TYPES = {
+    "workspace_event": "event",
+    "workspace_document": "document",
+    "workspace_matter": "matter",
+    "workspace_artifact": "artifact",
+    "workspace_session": "session",
+}
+GENERIC_TITLE = "An item was updated"
+
+
+def _resource(entity_type: str | None, entity_uid: str | None):
+    from Backend.authz import resources as res
+
+    rtype = _ENTITY_TYPES.get(entity_type or "")
+    if rtype is None or not entity_uid:
+        return None, None
+    return rtype, res.by_type(rtype, entity_uid)
+
+
+def _deliverable(organization_id: int, user_id: int, entity_type: str, entity_uid: str) -> bool:
+    from Backend.authz import engine
+    from Backend.authz.principal import user_principal
+
+    rtype, target = _resource(entity_type, entity_uid)
+    if rtype is None:
+        return True
+    return engine.authorize(user_principal(user_id, organization_id), f"{rtype}.view", target).allowed
+
+
+def _visible(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """The rows the caller may still see, previews reduced where policy says so."""
+    from Backend.authz import engine, guard, registry
+
+    p = guard.principal()
+    ceiling = "highly_restricted" if p.personal_owner else (
+        (p.snapshot.policy if p.snapshot else {}).get("notification_preview_max_classification", "internal"))
+    out = []
+    for row in rows:
+        rtype, target = _resource(row.get("entity_type"), row.get("entity_uid"))
+        if rtype is not None:
+            if not engine.authorize(p, f"{rtype}.view", target).allowed:
+                continue
+            classification = max(target.classification, target.matter_classification or "client_shareable",
+                                 key=registry.class_rank)
+            if not registry.at_most(classification, ceiling):
+                row = {**row, "title": GENERIC_TITLE, "body": "Open it to see the details.", "redacted": True}
+        out.append(row)
+    return out
+
+
 # -- Reading ----------------------------------------------------------------
 
 def _filters(status: str) -> tuple[str, List[Any]]:
@@ -112,18 +173,34 @@ def _filters(status: str) -> tuple[str, List[Any]]:
 
 def list_items(status: str = "all", limit: int = 50, offset: int = 0) -> List[Dict[str, Any]]:
     where, params = _filters(status)
-    return to_jsonable(
-        fetch_all(
+    # Filtered after reading, so page through the candidates until the page is full.
+    out: List[Dict[str, Any]] = []
+    skipped = 0
+    cursor = 0
+    batch = max(limit * 2, 50)
+    while len(out) < limit:
+        rows = fetch_all(
             f"SELECT {_SELECT} FROM notifications WHERE {where} ORDER BY created_at DESC, id DESC LIMIT %s OFFSET %s",
-            params + [limit, offset],
+            params + [batch, cursor],
         )
-    )
+        if not rows:
+            break
+        for row in _visible([dict(r) for r in rows]):
+            if skipped < offset:
+                skipped += 1
+                continue
+            out.append(row)
+            if len(out) >= limit:
+                break
+        cursor += batch
+    return to_jsonable(out)
 
 
 def count_items(status: str = "all") -> int:
     where, params = _filters(status)
-    row = fetch_one(f"SELECT COUNT(*) AS n FROM notifications WHERE {where}", params)
-    return int((row or {}).get("n") or 0)
+    rows = fetch_all(f"SELECT entity_type, entity_uid FROM notifications WHERE {where} "
+                     f"ORDER BY created_at DESC, id DESC LIMIT 1000", params)
+    return len(_visible([dict(r) for r in rows]))
 
 
 def mark_read(uids: List[str]) -> int:

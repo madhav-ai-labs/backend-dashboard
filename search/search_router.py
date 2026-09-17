@@ -84,7 +84,9 @@ def suggest(q: str = Query(..., min_length=1), limit: int = Query(10, ge=1, le=2
               FROM legal_cases WHERE primary_citation ILIKE %s
               UNION ALL
               SELECT alias_text AS label, case_uid AS value, 'alias' AS type, confidence::float AS score
-              FROM case_aliases WHERE alias_text ILIKE %s AND status IN ('approved','auto_approved','pending')
+              -- Only reviewed aliases: a pending one is unverified text another
+              -- customer's searches taught the system, and must not surface.
+              FROM case_aliases WHERE alias_text ILIKE %s AND status IN ('approved','auto_approved')
             ) s
             WHERE label IS NOT NULL
             ORDER BY score DESC NULLS LAST

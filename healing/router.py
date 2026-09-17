@@ -4,8 +4,9 @@ The screen talks only to these endpoints, never to the detector or the policy,
 so the review interface can change without touching the healing pipeline.
 
 Reading is open to anyone who can use Research Mode. Changing what a judgment's
-metadata says — approve, reject, investigate, revert, requeue — is limited to an
-organisation's owners and admins.
+metadata says — approve, reject, investigate, revert, requeue — changes the
+shared public corpus every customer reads, so it belongs to the Madhav.ai
+platform team (`platform.corpus.review`), never to an organization's owner.
 """
 from __future__ import annotations
 
@@ -15,35 +16,25 @@ from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
 
 from Backend.config import get_settings
-from Backend.db import fetch_one
 from Backend.healing import corrections, queue
 from Backend.llm.scheduler import P1, get_gate
 from Backend.research import source_version
 
 router = APIRouter(prefix="/healing", tags=["Metadata Healing"])
 
-REVIEWER_ROLES = ("owner", "admin")
-
-
 def _reviewer() -> int | None:
-    """The acting reviewer's user id. 403 for anyone not allowed to review."""
-    from Backend.auth.context import get_current_context
+    """The acting reviewer's user id. 403 for anyone who is not platform staff."""
+    from Backend.authz.guard import AccessDenied, principal, require_capability
 
-    ctx = get_current_context()
-    user_id = ctx.get("user_id")
-    row = fetch_one(
-        """
-        SELECT role FROM organization_members
-        WHERE organization_id = %s AND user_id = %s AND COALESCE(status, 'active') = 'active'
-        """,
-        [ctx.get("organization_id"), user_id],
-    )
-    if not row or row.get("role") not in REVIEWER_ROLES:
+    p = principal()
+    try:
+        require_capability("platform.corpus.review", who=p)
+    except AccessDenied:
         raise HTTPException(
             status_code=403,
-            detail="Only an organisation owner or admin can change a judgment's metadata.",
-        )
-    return user_id
+            detail="Only the Madhav.ai review team can change a judgment's metadata.",
+        ) from None
+    return p.user_id
 
 
 class ReviewAction(BaseModel):
