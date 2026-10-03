@@ -301,10 +301,23 @@ def open_case(case_uid: str, tenant: TenantContext | None = None) -> dict[str, A
     Prefetch runs as the platform, not as the lawyer: shared background work is
     not charged to whoever happened to open the case first. Who opened it is
     kept in the payload and in `research_load_events`.
+
+    The lawyer is still authorized and rate-limited before any of it is queued.
+    Platform accounting is right for the analysis — it is cached for everyone —
+    but without a check here, an account with no seat, no membership or no plan
+    could spend the platform's model capacity nine jobs at a time.
     """
-    from Backend.orchestration import control_plane, request_manager
+    from Backend.authz import guard
+    from Backend.db import db_cursor
+    from Backend.orchestration import control_plane, quotas, request_manager
 
     tenant = tenant or _requester()
+    if tenant is not None and not tenant.system:
+        guard.require_active_principal(control_plane.principal_for(tenant))
+        with db_cursor(commit=True) as cur:
+            quotas.take_rate(cur, tenant, "prefetch_opens_per_minute", default_per_minute=20.0,
+                             message="You are opening judgments faster than research can be prepared. "
+                                     "Please try again in a moment.")
     source = _source_or_404(case_uid)
     before = status(case_uid, source)
     by_preset = {p["preset"]: p for p in before["presets"]}

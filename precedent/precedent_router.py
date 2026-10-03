@@ -15,7 +15,7 @@ Uses your DB schema:
 """
 
 from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from typing import Optional, List, Dict, Any
 import re
 import httpx
@@ -487,7 +487,9 @@ def _extract_fallback_proposition(snippet: str, citation_str: str) -> str:
 # ─────────────────────────────────────────────
 
 class BulkStatusRequest(BaseModel):
-    case_ids: List[str]
+    #: Capped: this is one query over a precomputed table, not a licence to ask
+    #: about the whole corpus in a single request.
+    case_ids: List[str] = Field(..., min_length=1, max_length=200)
 
 
 @router.post("/bulk-precedent-status")
@@ -498,21 +500,27 @@ async def bulk_precedent_status(req: BulkStatusRequest):
 
     Request: { "case_ids": ["case_1", "case_2", ...] }
     Response: { "statuses": { "case_1": { "status", "strength", "label" }, ... } }
-    """
-    try:
-        conn = get_connection()
-        cursor = conn.cursor(cursor_factory=RealDictCursor)
 
-        # ── Fetch status from cache ──
-        placeholders = ",".join(["%s"] * len(req.case_ids))
-        cursor.execute(f"""
+    Public-corpus data, so there is nothing tenant-scoped to filter — but the
+    caller must still be able to work in their context, and the read goes
+    through the shared pool like every other query.
+    """
+    from Backend.authz import guard
+    from Backend.db import fetch_all
+
+    guard.require_active_principal()
+    try:
+        rows = fetch_all(
+            """
             SELECT case_id, status, strength, label, treatment_counts, citing_count
             FROM precedent_status
-            WHERE case_id IN ({placeholders})
-        """, req.case_ids)
+            WHERE case_id = ANY(%s)
+            """,
+            [list(req.case_ids)],
+        )
 
         statuses_dict = {}
-        for row in cursor.fetchall():
+        for row in rows:
             statuses_dict[row['case_id']] = {
                 "status": row['status'],
                 "strength": row['strength'],
@@ -520,8 +528,6 @@ async def bulk_precedent_status(req: BulkStatusRequest):
                 "treatment_counts": row.get('treatment_counts', {}),
                 "citing_count": row.get('citing_count', 0),
             }
-
-        cursor.close()
 
         # ── For cases not in cache, return default ──
         for case_id in req.case_ids:

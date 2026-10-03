@@ -5,6 +5,7 @@ from __future__ import annotations
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 
+from Backend.authz import guard
 from Backend.research import archive, source_version
 from Backend.research.presets import PRESET_IDS, PRESETS, resolve as resolve_preset
 from Backend.research.service import UnknownPreset, run_research
@@ -179,7 +180,11 @@ def archive_summary(case_uid: str, include_content: bool = True):
 
     What the Research screen reads when a case opens, so archived sections render
     immediately and only missing ones cost a model run. No model is called here.
+
+    Corpus analysis, shared by every tenant by design — but it still carries
+    generation metadata, so the caller must be able to work in their context.
     """
+    guard.require_active_principal()
     source = source_version.current_source_version(case_uid)
     if source is None:
         raise HTTPException(status_code=404, detail="Case not found.")

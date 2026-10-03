@@ -245,7 +245,11 @@ INSERT INTO quota_limits (plan_type, scope, metric, queue_class, limit_value) VA
     ('default', 'user',         'requests_per_minute',   '*',     300),
     ('default', 'user',         'tokens_per_day',        '*',     5000000),
     ('default', 'case',         'concurrent_jobs',       '*',     30),
-    ('default', 'organization', 'model_tokens_per_minute', 'ai',  2000000)
+    ('default', 'organization', 'model_tokens_per_minute', 'ai',  2000000),
+    -- Opening a judgment queues up to nine background generations as the
+    -- platform. The limit belongs to the person doing the opening, so one
+    -- account cannot use shared prefetch as an unmetered amplifier.
+    ('default', 'user',         'prefetch_opens_per_minute', '*', 20)
 ON CONFLICT (plan_type, scope, metric, queue_class) DO NOTHING;
 
 CREATE TABLE IF NOT EXISTS rate_buckets (
