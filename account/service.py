@@ -244,102 +244,39 @@ def export_account() -> Dict[str, Any]:
 
     In a Personal context that is everything in it: the owner owns all of it.
     In an organization, work belongs to the organization, not to whoever
-    created it. The export then always carries the caller's own things
-    (profile, preferences, practice worklist, research sessions they wrote),
-    and organization content only with `export.create` — and even then only
-    what the caller may `export` item by item. Every export is audited.
+    created it, so this carries the caller's own things always and organization
+    content only with `export.create` — and even then only what they may
+    `export` item by item.
+
+    The *contents* are decided by `exports/builder.py`, which the durable
+    workspace exports also use. One definition of "what may this person take
+    with them", so the two cannot drift apart. Every export is audited.
     """
     from Backend.authz import audit as authz_audit, guard
     from Backend.db import db_cursor
+    from Backend.exports import builder
 
     p = guard.principal()
-    org_id, user_id = p.org_id, p.user_id
-    firm_export = p.personal_owner or guard.allowed_capability("export.create", p)
-
-    matters: List[Dict[str, Any]] = []
-    events: List[Dict[str, Any]] = []
-    documents: List[Dict[str, Any]] = []
-    if firm_export:
-        visible = guard.visible_matters("export", who=p)
-        matter_filter = "TRUE" if visible is None else "id = ANY(%s)"
-        matters = fetch_all(
-            f"""
-            SELECT matter_uid::text, title, description, court_name, case_number,
-                   client_name, status, classification, metadata, created_at, updated_at
-            FROM workspace_matters WHERE organization_id = %s AND {matter_filter} ORDER BY created_at
-            """,
-            [org_id] + ([] if visible is None else [visible]),
-        )
-        ev_scope, ev_params = guard.scope("event", "export", "e", who=p)
-        events = fetch_all(
-            f"""
-            SELECT e.event_uid::text, e.title, e.event_type, e.status, e.starts_at, e.ends_at,
-                   e.all_day, e.location, e.assignees, e.notes
-            FROM workspace_events e WHERE {ev_scope} ORDER BY e.starts_at
-            """,
-            ev_params,
-        )
-        # Metadata only. The files themselves are downloaded from the workspace;
-        # inlining them would make this response unbounded.
-        doc_scope, doc_params = guard.scope("document", "export", "d", who=p)
-        documents = fetch_all(
-            f"""
-            SELECT d.document_uid::text, d.title, d.file_name, d.document_type, d.feature, d.classification,
-                   d.mime_type, d.file_size_bytes, d.created_at
-            FROM workspace_documents d
-            WHERE {doc_scope}
-            ORDER BY d.created_at
-            """,
-            doc_params,
-        )
-    else:
-        # The caller's own calendar entries that belong to no matter.
-        events = fetch_all(
-            """
-            SELECT event_uid::text, title, event_type, status, starts_at, ends_at,
-                   all_day, location, assignees, notes
-            FROM workspace_events
-            WHERE organization_id = %s AND created_by_user_id = %s AND matter_id IS NULL
-            ORDER BY starts_at
-            """,
-            [org_id, user_id],
-        )
-    practice = fetch_all(
-        """
-        SELECT section, item_id, done, pinned, payload, created_at, updated_at
-        FROM workspace_practice_items WHERE organization_id = %s AND created_by_user_id = %s
-        ORDER BY section, created_at
-        """,
-        [org_id, user_id],
-    )
-    ses_scope, ses_params = guard.scope("session", "view", "s", who=p)
-    sessions = fetch_all(
-        f"""
-        SELECT s.session_uid::text, s.title, s.session_type, s.status, s.created_at, s.updated_at
-        FROM workspace_sessions s WHERE {ses_scope} AND s.user_id = %s ORDER BY s.created_at
-        """,
-        [*ses_params, user_id],
-    )
+    document, counts = builder.build(p, scope="context")
     with db_cursor(commit=True) as cur:
-        authz_audit.change(cur, p, "EXPORT_CREATED", organization_id=org_id, resource_type="account",
+        authz_audit.change(cur, p, "EXPORT_CREATED", organization_id=p.org_id, resource_type="account",
                            resource_id=p.user_uid, action="export.create",
-                           new={"scope": "context" if firm_export else "own", "matters": len(matters),
-                                "documents": len(documents), "events": len(events), "sessions": len(sessions),
-                                "practice_items": len(practice)})
-
-    return to_jsonable(
-        {
-            "exported_at": _now_iso(),
-            "scope": ("personal" if p.personal_owner else ("organization" if firm_export else "own")),
-            "profile": get_profile(),
-            "preferences": get_preferences()["preferences"],
-            "matters": matters,
-            "practice_items": practice,
-            "events": events,
-            "documents": documents,
-            "sessions": sessions,
-        }
-    )
+                           new={"scope": document["scope"], **counts})
+    # The builder's internal vocabulary is `own | context | matters`; this
+    # endpoint's published vocabulary is `personal | organization | own`, and
+    # changing it would break every caller that reads it.
+    scope = "personal" if p.personal_owner else ("organization" if document["scope"] == "context" else "own")
+    return to_jsonable({
+        "exported_at": _now_iso(),
+        "scope": scope,
+        "profile": get_profile(),
+        "preferences": get_preferences()["preferences"],
+        "matters": document["matters"],
+        "practice_items": document["practice_items"],
+        "events": document["events"],
+        "documents": document["documents"],
+        "sessions": document["sessions"],
+    })
 
 
 def _now_iso() -> str:

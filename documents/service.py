@@ -384,3 +384,34 @@ def get_document_chunks(document_uid: str, limit: int = 100) -> list[dict[str, A
         [doc["id"], ctx["organization_id"], limit],
     )
     return rows_to_jsonable(rows)
+
+
+def purge_payload(document_id: int) -> dict[str, Any]:
+    """Remove a document's content, keeping its row as a tombstone.
+
+    Called by `retention/service.py` once it has established that the purge is
+    authorized, scheduled, due and not under a legal hold. The knowledge of
+    what a document is *made of* — the file on disk, the extracted text, the
+    chunks that were derived from it — belongs here, in the module that owns
+    those tables, rather than being duplicated into the retention layer. A copy
+    left behind would mean the deletion did not happen.
+    """
+    removed: dict[str, Any] = {}
+    with db_cursor(commit=True) as cur:
+        cur.execute("SELECT storage_path, file_size_bytes FROM workspace_documents WHERE id = %s",
+                    [document_id])
+        row = cur.fetchone() or {}
+        cur.execute("DELETE FROM workspace_document_chunks WHERE document_id = %s RETURNING id", [document_id])
+        removed["chunks"] = len(cur.fetchall())
+        cur.execute(
+            "UPDATE workspace_documents SET extracted_text = NULL, storage_path = NULL, storage_hash = NULL, "
+            "is_deleted = true, file_size_bytes = 0 WHERE id = %s", [document_id])
+        removed["bytes"] = int(row.get("file_size_bytes") or 0)
+    path = stored_file_path(row.get("storage_path")) if row.get("storage_path") else None
+    if path is not None:
+        try:
+            path.unlink(missing_ok=True)
+            removed["file"] = True
+        except OSError:
+            removed["file"] = False
+    return removed
