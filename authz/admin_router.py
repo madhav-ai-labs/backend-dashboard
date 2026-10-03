@@ -350,3 +350,102 @@ def what_can_user_access(user_uid: str):
 def explain(user_uid: str, action: str, resource_type: Literal["matter", "document", "artifact", "session", "event"],
             resource_uid: str):
     return _run(admin.explain, current(), user_uid, action, resource_type, resource_uid)
+
+
+# -- seats, entitlement and the organization's own lifecycle ------------------
+
+@router.get("/org/seats")
+def seats():
+    """Purchased, used, pending and available. `member.view`."""
+    return _run(admin.seat_summary, current())
+
+
+class SeatLimitRequest(BaseModel):
+    # None means unlimited, and is only accepted when the plan says so.
+    limit: int | None = Field(default=None, ge=0, le=100000)
+    reason: str | None = Field(default=None, max_length=500)
+
+
+@router.patch("/org/seats")
+def set_seats(payload: SeatLimitRequest):
+    return _run(admin.set_seat_limit, current(), payload.limit, reason=payload.reason)
+
+
+@router.get("/org/entitlement")
+def entitlement():
+    """What this workspace's plan includes, and how its seats stand."""
+    return _run(admin.entitlement, current())
+
+
+class LifecycleRequest(BaseModel):
+    state: Literal["active", "suspended", "archived"]
+    reason: str | None = Field(default=None, max_length=500)
+
+
+@router.post("/org/lifecycle")
+def lifecycle(payload: LifecycleRequest):
+    return _run(admin.change_lifecycle, current(), payload.state, reason=payload.reason)
+
+
+class OwnershipTransfer(BaseModel):
+    successor_uid: str = Field(min_length=8, max_length=64)
+    # The person transferring stays an admin by default, so they are not left
+    # unable to work in the organization they just handed over.
+    keep_role: bool = True
+    reason: str | None = Field(default=None, max_length=500)
+
+
+@router.post("/org/ownership/transfer")
+def transfer_ownership(payload: OwnershipTransfer):
+    return _run(admin.transfer_ownership, current(), payload.successor_uid,
+                keep_role=payload.keep_role, reason=payload.reason)
+
+
+@router.post("/org/invitations/{uid}/resend")
+def resend_invitation(uid: str):
+    """Queue the invitation again with a fresh link. The earlier link stops working."""
+    return _run(admin.resend_invitation, current(), uid)
+
+
+@router.get("/org/diagnostics/users/{user_uid}")
+def diagnose_user(user_uid: str):
+    """Why this person can or cannot work here: membership, seat, role, teams,
+    the plan's features and the access mode — and nothing about matters the
+    administrator cannot see themselves."""
+    return _run(admin.diagnose, current(), user_uid)
+
+
+# -- bulk administration ------------------------------------------------------
+
+class BulkRequest(BaseModel):
+    """Many items, one operation, per-item results.
+
+    Each item goes through the same function the single-item endpoint calls, so
+    the capability, the escalation guard, the ethical wall, the seat
+    reservation and the audit event are identical. There is no bulk shortcut.
+    """
+    items: list[dict] = Field(min_length=1, max_length=500)
+    idempotency_key: str = Field(min_length=3, max_length=200)
+    stop_on_error: bool = False
+
+
+@router.post("/org/bulk/{kind}", status_code=201)
+def bulk(kind: Literal["invitations", "assignments", "archive"], payload: BulkRequest):
+    from Backend.provisioning import bulk as bulk_ops
+
+    return bulk_ops.run(current(), kind=kind, items=payload.items,
+                        idempotency_key=payload.idempotency_key, stop_on_error=payload.stop_on_error)
+
+
+@router.get("/org/bulk")
+def bulk_runs(limit: int = Query(25, ge=1, le=100)):
+    from Backend.provisioning import bulk as bulk_ops
+
+    return {"results": bulk_ops.listing(current(), limit=limit)}
+
+
+@router.get("/org/bulk/{run_uid}")
+def bulk_detail(run_uid: str):
+    from Backend.provisioning import bulk as bulk_ops
+
+    return bulk_ops.detail(current(), run_uid)

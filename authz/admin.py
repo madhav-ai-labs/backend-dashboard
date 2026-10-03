@@ -12,17 +12,20 @@ their own role, and the last owner cannot be removed or demoted.
 from __future__ import annotations
 
 import hashlib
+import re
 import secrets
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from Backend.authz import clock, audit as authz_audit, engine, registry, resources as res
+from Backend.authz import (clock, audit as authz_audit, engine, entitlements, lifecycle,
+                          registry, resources as res, seats)
 from Backend.authz.guard import AccessDenied, require, require_capability
 from Backend.authz.principal import Principal, bump_versions, user_principal
 from Backend.authz.resources import Resource
 from Backend.config import get_settings
 from Backend.db import as_jsonb, db_cursor, fetch_all, fetch_one, to_jsonable
 from Backend.messaging import outbox
+from Backend.notifications.security import notify_security
 
 
 class AdminError(Exception):
@@ -30,6 +33,27 @@ class AdminError(Exception):
         super().__init__(message)
         self.code = code          # invalid | conflict | not_found
         self.message = message
+
+
+def _display(p: Principal | None) -> str | None:
+    """A person's display name for a notice — never their email address."""
+    if p is None or p.user_id is None:
+        return None
+    row = fetch_one("SELECT COALESCE(full_name, 'Someone') AS name FROM app_users WHERE id = %s", [p.user_id])
+    return (row or {}).get("name")
+
+
+def _seat_guard(fn, *args, **kwargs):
+    """Run a seat check, reporting a full organization as a conflict.
+
+    `seats.SeatLimitReached` carries the numbers; this turns it into the same
+    shape every other administrative refusal has, so the API answers 409 with a
+    message that names the limit instead of a 500.
+    """
+    try:
+        return fn(*args, **kwargs)
+    except seats.SeatLimitReached as exc:
+        raise AdminError("conflict", str(exc)) from None
 
 
 def _firm(p: Principal) -> int:
@@ -60,7 +84,7 @@ def _user_by_uid(org_id: int, user_uid: str, *, member: bool = True) -> dict:
     row = fetch_one(
         """
         SELECT u.id, u.user_uid::text AS user_uid, u.email, u.full_name, m.id AS membership_id,
-               m.membership_uid::text AS membership_uid, m.status, m.role_id, r.key AS role_key
+               m.membership_uid::text AS membership_uid, m.status, m.seat_status, m.role_id, r.key AS role_key
         FROM app_users u
         LEFT JOIN organization_members m ON m.user_id = u.id AND m.organization_id = %s
         LEFT JOIN authz_roles r ON r.id = m.role_id
@@ -71,6 +95,12 @@ def _user_by_uid(org_id: int, user_uid: str, *, member: bool = True) -> dict:
     if not row or (member and row.get("membership_id") is None):
         raise AdminError("not_found", "No such member.")
     return row
+
+
+def role_by_key(org_id: int, key: str) -> dict:
+    """One of the organization's roles, by its key. For callers outside this
+    module (the provisioning service) that need a role to invite against."""
+    return _role(org_id, key=key)
 
 
 def _role(org_id: int, *, key: str | None = None, uid: str | None = None) -> dict:
@@ -148,18 +178,37 @@ def list_members(p: Principal) -> list[dict]:
 
 def invite(p: Principal, *, email: str, role_key: str, team_uids: list[str] | None = None,
            title: str | None = None) -> dict:
+    """Invite someone into this organization. Needs `member.manage`."""
     org = _firm(p)
     require_capability("member.manage", who=p)
+    role = _role(org, key=role_key)
+    _guard_escalation(p, role["rules"])
+    return create_invitation(org, email=email, role=role, team_uids=team_uids, title=title, actor=p,
+                             organization_name=p.context.name)
+
+
+def create_invitation(org: int, *, email: str, role: dict, team_uids: list[str] | None = None,
+                      title: str | None = None, actor: Principal | None = None,
+                      organization_name: str | None = None) -> dict:
+    """Write one invitation: seat, token, email and audit.
+
+    The single implementation, with two authorization front doors — `invite()`
+    above for an administrator with `member.manage`, and the provisioning
+    service for platform staff setting up a contracted organization. Neither
+    reimplements the rules: the seat reservation, the token hashing, the outbox
+    message and the audit event all happen exactly once, here.
+    """
     email = (email or "").strip().lower()
     if "@" not in email or len(email) > 254:
         raise AdminError("invalid", "Enter a valid email address.")
-    role = _role(org, key=role_key)
-    _guard_escalation(p, role["rules"])
     existing = fetch_one(
         "SELECT m.status FROM organization_members m JOIN app_users u ON u.id = m.user_id "
         "WHERE m.organization_id = %s AND lower(u.email) = %s", [org, email])
     if existing and existing["status"] in ("active", "suspended"):
         raise AdminError("conflict", "That person is already a member.")
+    if organization_name is None:
+        row = fetch_one("SELECT name FROM organizations WHERE id = %s", [org])
+        organization_name = (row or {}).get("name") or "your organization"
     team_ids = _team_ids(org, team_uids or [])
     token = secrets.token_urlsafe(32)
     expires = _now() + timedelta(days=get_settings().invitation_ttl_days)
@@ -167,6 +216,9 @@ def invite(p: Principal, *, email: str, role_key: str, team_uids: list[str] | No
     with db_cursor(commit=True) as cur:
         cur.execute("UPDATE org_invitations SET status = 'revoked', responded_at = NOW() "
                     "WHERE organization_id = %s AND lower(email) = %s AND status = 'pending'", [org, email])
+        # A pending invitation holds a seat: reserved here, under the seat lock,
+        # so two administrators cannot both invite into the last one.
+        _seat_guard(seats.reserve, cur, org, what="invite someone")
         cur.execute(
             """
             INSERT INTO org_invitations (organization_id, email, token_hash, role_id, team_ids, title,
@@ -174,15 +226,21 @@ def invite(p: Principal, *, email: str, role_key: str, team_uids: list[str] | No
             VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
             RETURNING invitation_uid::text AS uid, expires_at
             """,
-            [org, email, _hash(token), role["id"], team_ids, title, expires, p.user_id],
+            [org, email, _hash(token), role["id"], team_ids, title, expires,
+             actor.user_id if actor else None],
         )
         inv = dict(cur.fetchone())
         outbox.queue(cur, organization_id=org, recipient=email, kind="org_invitation",
-                     subject=f"You're invited to {p.context.name} on Madhav.ai",
-                     body=(f"You have been invited to join {p.context.name} on Madhav.ai as "
+                     subject=f"You're invited to {organization_name} on Madhav.ai",
+                     body=(f"You have been invited to join {organization_name} on Madhav.ai as "
                            f"{role['name']}.\n\nAccept the invitation: {link}\n\n"
                            f"This link expires on {expires:%d %b %Y}."))
-        authz_audit.change(cur, p, "MEMBER_INVITED", organization_id=org, resource_type="invitation",
+        # The invitee is told by email through the outbox above; the
+        # organization's owners are told that somebody was invited.
+        notify_security(cur, "org_invitation", organization_id=org, roles=("owner",),
+                        actor_name=_display(actor), entity_type="invitation", entity_uid=inv["uid"],
+                        email=False)
+        authz_audit.change(cur, actor, "MEMBER_INVITED", organization_id=org, resource_type="invitation",
                            resource_id=inv["uid"], action="member.invite",
                            new={"email": email, "role": role["key"], "teams": team_ids})
     outbox.try_deliver()
@@ -265,6 +323,7 @@ def respond_to_invitation(p: Principal, token: str, *, accept: bool) -> dict:
             authz_audit.change(cur, p, "INVITATION_REJECTED", organization_id=org, resource_type="invitation",
                                resource_id=str(inv["invitation_uid"]), action="member.invite")
             return {"accepted": False}
+        _seat_guard(seats.convert, cur, org, invitation_id=int(inv["id"]))
         cur.execute(
             """
             INSERT INTO organization_members (organization_id, user_id, role, role_id, permissions, status,
@@ -318,6 +377,9 @@ def update_member(p: Principal, user_uid: str, *, role_key: str | None = None, t
         if seat_status is not None:
             if seat_status not in ("active", "inactive"):
                 raise AdminError("invalid", "Seat status must be active or inactive.")
+            if seat_status == "active" and (target.get("seat_status") or "active") == "inactive":
+                # Giving a seat back needs one to be free.
+                _seat_guard(seats.check, cur, org, what="give this person a seat back")
             sets.append("seat_status = %s")
             params.append(seat_status)
         if ends_at != "keep":
@@ -327,6 +389,8 @@ def update_member(p: Principal, user_uid: str, *, role_key: str | None = None, t
             return {"changed": False}
         cur.execute(f"UPDATE organization_members SET {', '.join(sets)}, updated_at = NOW() "
                     f"WHERE organization_id = %s AND user_id = %s", [*params, org, target["id"]])
+        notify_security(cur, "role_changed" if role_key else "membership_changed", organization_id=org,
+                        user_ids=[int(target["id"])], actor_name=_display(p))
         authz_audit.change(cur, p, "ROLE_CHANGED" if role_key else "MEMBER_UPDATED", organization_id=org,
                            resource_type="membership", resource_id=user_uid, action="member.manage",
                            target_user_id=int(target["id"]), previous=previous,
@@ -348,12 +412,20 @@ def set_member_status(p: Principal, user_uid: str, status: str, *, reason: str |
     with db_cursor(commit=True) as cur:
         if status == "suspended" and target.get("role_key") == "owner" and _active_owner_count(cur, org) <= 1:
             raise AdminError("conflict", "An organization needs at least one owner.")
+        if status == "active" and (target.get("seat_status") or "active") == "inactive":
+            # Suspension keeps the seat, so this only bites where the seat was
+            # explicitly released — bringing someone back needs a free one.
+            _seat_guard(seats.check, cur, org, what="bring this person back")
+            cur.execute("UPDATE organization_members SET seat_status = 'active' "
+                        "WHERE organization_id = %s AND user_id = %s", [org, target["id"]])
         cur.execute("UPDATE organization_members SET status = %s, updated_at = NOW() "
                     "WHERE organization_id = %s AND user_id = %s AND status IN ('active', 'suspended')",
                     [status, org, target["id"]])
         if status == "suspended":
             cur.execute("UPDATE auth_sessions SET revoked_at = NOW() WHERE user_id = %s AND organization_id = %s "
                         "AND revoked_at IS NULL", [target["id"], org])
+        notify_security(cur, "membership_changed", organization_id=org, user_ids=[int(target["id"])],
+                        actor_name=_display(p), detail=status)
         authz_audit.change(cur, p, "MEMBER_SUSPENDED" if status == "suspended" else "MEMBER_REACTIVATED",
                            organization_id=org, resource_type="membership", resource_id=user_uid,
                            action="member.manage", target_user_id=int(target["id"]),
@@ -390,8 +462,11 @@ def offboard(p: Principal, user_uid: str, *, successor_uid: str | None = None,
     with db_cursor(commit=True) as cur:
         if target.get("role_key") == "owner" and _active_owner_count(cur, org) <= 1:
             raise AdminError("conflict", "An organization needs at least one owner.")
-        cur.execute("UPDATE organization_members SET status = 'departed', removed_at = NOW(), removed_by = %s, "
-                    "updated_at = NOW() WHERE organization_id = %s AND user_id = %s", [p.user_id, org, uid])
+        # Departing frees the seat. Suspension deliberately does not — that is
+        # reversible and usually temporary — but offboarding is the end.
+        cur.execute("UPDATE organization_members SET status = 'departed', seat_status = 'inactive', "
+                    "removed_at = NOW(), removed_by = %s, updated_at = NOW() "
+                    "WHERE organization_id = %s AND user_id = %s", [p.user_id, org, uid])
         cur.execute("UPDATE auth_sessions SET revoked_at = NOW() WHERE user_id = %s AND organization_id = %s "
                     "AND revoked_at IS NULL RETURNING id", [uid, org])
         report["sessions_revoked"] = len(cur.fetchall())
@@ -430,6 +505,8 @@ def offboard(p: Principal, user_uid: str, *, successor_uid: str | None = None,
                         "revoke_reason = 'offboarding' WHERE organization_id = %s AND created_by = %s "
                         "AND status = 'active'", [p.user_id, org, uid])
             report["shares_revoked"] = len(shares)
+        notify_security(cur, "removed_from_org", organization_id=org, user_ids=[uid],
+                        actor_name=_display(p))
         authz_audit.change(cur, p, "MEMBER_OFFBOARDED", organization_id=org, resource_type="membership",
                            resource_id=user_uid, action="member.offboard", target_user_id=uid,
                            previous={"status": target["status"], "role": target.get("role_key")},
@@ -630,11 +707,26 @@ def _subject(org: int, subject_type: str, subject_uid: str) -> int:
 def _staffing(p: Principal, matter_uid: str) -> Resource:
     """Staffing a matter is administration: whoever may view the matter and
     assign on it, or whoever manages members, may see and change who works on
-    it. Neither reveals the matter's content."""
+    it. Neither reveals the matter's content.
+
+    An ethical wall holds here too. Capabilities carry no wall check by design
+    (they grant administration, not content), so without this an administrator
+    walled out of a matter could still put people on it and learn that it
+    exists — which is exactly what the wall is for. The matter register
+    excludes walled matters for the same reason.
+    """
     matter = res.matter(matter_uid)
-    if matter is not None and p.context is not None and matter.org_id == p.context.id             and not p.personal_owner and engine.authorize_capability(p, "member.manage").allowed:
+    if matter is not None and p.context is not None and matter.org_id == p.context.id             and not p.personal_owner and engine.authorize_capability(p, "member.manage").allowed             and not _walled_from(p, matter):
         return matter
     return require("matter.assign", matter, who=p)
+
+
+def _walled_from(p: Principal, matter: Resource) -> bool:
+    """Is this administrator on the wrong side of a wall around this matter?"""
+    snap = p.snapshot
+    if snap is None or matter.matter_id is None:
+        return False
+    return matter.matter_id in snap.walled_matters
 
 
 def matter_register(p: Principal, *, q: str | None = None, limit: int = 100) -> list[dict]:
@@ -648,6 +740,16 @@ def matter_register(p: Principal, *, q: str | None = None, limit: int = 100) -> 
     clearance = p.snapshot.rules.get("clearance", "internal")
     allowed = [c for c in registry.CLASSIFICATIONS if registry.at_most(c, clearance)]
     where, params = ["organization_id = %s", "classification = ANY(%s)"], [org, allowed]
+    # An ethical wall holds against administration too: an administrator walled
+    # out of a matter does not see it in the register they staff from. `assign`
+    # refuses the same matter below; without this it was refused only after it
+    # had already been listed.
+    where.append("NOT EXISTS (SELECT 1 FROM ethical_walls w JOIN ethical_wall_members m ON m.wall_id = w.id "
+                 "WHERE w.organization_id = workspace_matters.organization_id AND w.status = 'active' "
+                 "AND w.scope_type = 'matter' AND w.matter_id = workspace_matters.id "
+                 "AND ((m.subject_type = 'user' AND m.subject_id = %s) "
+                 "     OR (m.subject_type = 'team' AND m.subject_id = ANY(%s))))")
+    params += [p.user_id, sorted(p.snapshot.team_ids)]
     if q:
         where.append("(title ILIKE %s OR case_number ILIKE %s)")
         params += [f"%{q}%", f"%{q}%"]
@@ -940,6 +1042,8 @@ def create_wall(p: Principal, *, title: str, matter_uid: str, members: list[dict
             cur.execute("INSERT INTO ethical_wall_members (wall_id, organization_id, subject_type, subject_id) "
                         "VALUES (%s, %s, %s, %s) ON CONFLICT DO NOTHING",
                         [wall["id"], org, subject_type, subject_id])
+        notify_security(cur, "permission_changed", organization_id=org, roles=("owner",),
+                        actor_name=_display(p), email=False)
         authz_audit.change(cur, p, "ETHICAL_WALL_CREATED", organization_id=org, resource_type="wall",
                            resource_id=wall["uid"], matter_id=matter.id, action="wall.manage",
                            new={"title": title, "members": len(subjects)}, reason=reason)
@@ -1006,6 +1110,8 @@ def update_policy(p: Principal, changes: dict, *, reason: str | None = None) -> 
         cur.execute("INSERT INTO org_policies (organization_id, version, status, settings, created_by, reason) "
                     "VALUES (%s, %s, 'active', %s, %s, %s)",
                     [org, version, as_jsonb(new_settings), p.user_id, reason])
+        notify_security(cur, "permission_changed", organization_id=org, roles=("owner",),
+                        actor_name=_display(p), email=False)
         authz_audit.change(cur, p, "POLICY_CHANGED", organization_id=org, resource_type="policy",
                            resource_id=str(version), action="policy.manage", previous=base, new=new_settings,
                            reason=reason, policy_version=version)
@@ -1074,11 +1180,10 @@ def who_can_access(p: Principal, resource_type: str, resource_uid: str) -> dict:
     result = []
     for person in people:
         who = user_principal(int(person["id"]), target.org_id)
-        verbs = {}
-        for verb in _REVIEW_VERBS:
-            d = engine.authorize(who, f"{action_type}.{verb}", target)
-            if d.allowed:
-                verbs[verb] = d.source
+        # One decision per verb for this person, through the batch helper so
+        # the review and the engine cannot answer differently.
+        decisions = engine.authorize_many(who, [(f"{action_type}.{v}", target) for v in _REVIEW_VERBS])
+        verbs = {verb: d.source for verb, d in zip(_REVIEW_VERBS, decisions) if d.allowed}
         if verbs:
             result.append({"user_uid": person["user_uid"], "name": person["name"], "role": person["role_name"],
                            "verbs": sorted(verbs), "sources": sorted(set(verbs.values()))})
@@ -1123,6 +1228,19 @@ def what_can_user_access(p: Principal, user_uid: str) -> dict:
     }
 
 
+_UUID_RE = re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", re.I)
+
+
+def _explain_steps(trace: list[str]) -> list[str]:
+    """The decision's steps with every identifier removed.
+
+    The raw trace names the grant, assignment and resource uids it weighed.
+    An access reviewer needs to know *why* a decision came out as it did, not
+    the identifiers of records they may not be able to open.
+    """
+    return [_UUID_RE.sub("…", step) for step in trace[1:]]
+
+
 def explain(p: Principal, user_uid: str, action: str, resource_type: str, resource_uid: str) -> dict:
     org = _firm(p)
     require_capability("access.review", who=p)
@@ -1130,9 +1248,211 @@ def explain(p: Principal, user_uid: str, action: str, resource_type: str, resour
     resource = res.by_type(resource_type, resource_uid)
     if resource is None or resource.org_id != org:
         raise AdminError("not_found", "Not found.")
+    # An ethical wall holds against administration: a reviewer walled out of
+    # this matter cannot interrogate it, and gets the same answer as for an
+    # item that does not exist.
+    snap = p.snapshot
+    if snap is not None and not p.personal_owner:
+        if resource.matter_id is not None and resource.matter_id in snap.walled_matters:
+            raise AdminError("not_found", "Not found.")
+        if resource.id is not None and (resource.type, resource.id) in snap.walled_resources:
+            raise AdminError("not_found", "Not found.")
     who = user_principal(int(target["id"]), org)
     try:
         decision = engine.authorize(who, action, resource)
     except ValueError:
         raise AdminError("invalid", "Unknown action.") from None
-    return decision.as_dict()
+    answer = decision.as_dict()
+    answer["steps"] = _explain_steps(answer.pop("trace", []))
+    return answer
+
+
+# ---------------------------------------------------------------------------
+# Seats, entitlement and the organization's own lifecycle
+# ---------------------------------------------------------------------------
+
+def seat_summary(p: Principal) -> dict:
+    """Purchased, used, pending and available seats.
+
+    `member.view` sees the numbers — a member can reasonably know whether their
+    firm has room — and nothing beyond them.
+    """
+    org = _firm(p)
+    require_capability("member.view", who=p)
+    return seats.summary(org)
+
+
+def set_seat_limit(p: Principal, limit: int | None, *, reason: str | None = None) -> dict:
+    """Change how many seats this organization may fill.
+
+    Reducing it below the number of people already here is allowed and removes
+    nobody: it stops new seats being filled, and the answer says how far over
+    the organization now is. The limit can never exceed what the plan or
+    contract includes — buying more seats is what raises that.
+    """
+    org = _firm(p)
+    require_capability("org.manage", who=p)
+    if limit is not None and (not isinstance(limit, int) or limit < 0):
+        raise AdminError("invalid", "A seat limit is a whole number, or empty for unlimited.")
+    entitled = entitlements.of(p.context).limit("seats")
+    if limit is None and entitled is not None:
+        raise AdminError("invalid", "This plan includes a fixed number of seats.")
+    if limit is not None and entitled is not None and limit > entitled:
+        raise AdminError("conflict", f"This plan includes {entitled} seats. Buying more seats raises the limit.")
+    with db_cursor(commit=True) as cur:
+        previous = seats.summary(org)
+        result = seats.set_limit(cur, org, limit)
+        authz_audit.change(cur, p, "SEAT_LIMIT_CHANGED", organization_id=org, resource_type="organization",
+                           action="org.manage", reason=reason,
+                           previous={"seat_limit": previous["purchased"]}, new={"seat_limit": limit})
+        bump_versions(cur, f"org:{org}")
+    return result
+
+
+def entitlement(p: Principal) -> dict:
+    """What this context's plan includes, and how its seats stand.
+
+    Read-only, and safe for any member: it describes the workspace's own
+    commercial terms and never anyone's data.
+    """
+    if not p.personal_owner:
+        _firm(p)
+        require_capability("member.view", who=p)
+    ent = entitlements.of(p.context)
+    return {**ent.as_dict(),
+            "seats": None if p.context.personal else seats.summary(p.context.id),
+            "lifecycle_state": p.context.lifecycle_state}
+
+
+def change_lifecycle(p: Principal, target: str, *, reason: str | None = None) -> dict:
+    """Suspend, archive or reactivate this organization.
+
+    `terminated` is deliberately not reachable from here: ending a commercial
+    relationship is a platform action with a contract behind it, and from
+    inside the organization the reversible states are the useful ones.
+    """
+    org = _firm(p)
+    require_capability("org.manage", who=p)
+    if target not in ("active", "suspended", "archived"):
+        raise AdminError("invalid", "An organization can be made active, suspended or archived.")
+    try:
+        with db_cursor(commit=True) as cur:
+            return lifecycle.transition(cur, org, target, actor=p, reason=reason or "")
+    except lifecycle.LifecycleError as exc:
+        raise AdminError("conflict", str(exc)) from None
+
+
+def transfer_ownership(p: Principal, successor_uid: str, *, keep_role: bool = True,
+                       reason: str | None = None) -> dict:
+    """Hand ownership of this organization to another active member.
+
+    The successor becomes an owner; whoever transfers keeps their membership as
+    an admin by default, so they are not left unable to work. Nothing about the
+    organization's matters, documents or audit history changes — ownership is
+    who administers the organization, not who owns the work, which the
+    organization itself always has.
+    """
+    org = _firm(p)
+    require_capability("ownership.transfer", who=p)
+    successor = _user_by_uid(org, successor_uid)
+    if successor.get("status") != "active":
+        raise AdminError("invalid", "The successor must be an active member.")
+    if int(successor["id"]) == p.user_id:
+        raise AdminError("invalid", "You already own this organization.")
+    owner_role = _role(org, key="owner")
+    admin_role = _role(org, key="admin")
+    with db_cursor(commit=True) as cur:
+        cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", [f"ownership:org:{org}"])
+        cur.execute(
+            "UPDATE organization_members SET role_id = %s, role = 'owner', updated_at = NOW() "
+            "WHERE organization_id = %s AND user_id = %s", [owner_role["id"], org, successor["id"]])
+        if keep_role:
+            cur.execute(
+                "UPDATE organization_members SET role_id = %s, role = 'admin', updated_at = NOW() "
+                "WHERE organization_id = %s AND user_id = %s AND role_id = %s",
+                [admin_role["id"], org, p.user_id, owner_role["id"]])
+        authz_audit.change(cur, p, "OWNERSHIP_TRANSFERRED", organization_id=org, resource_type="organization",
+                           action="ownership.transfer", target_user_id=int(successor["id"]), reason=reason,
+                           previous={"owner": p.user_uid}, new={"owner": successor["user_uid"]})
+        bump_versions(cur, f"org:{org}", f"user:{p.user_id}", f"user:{successor['id']}")
+    return {"owner_uid": successor["user_uid"], "previous_owner_uid": p.user_uid,
+            "previous_owner_role": "admin" if keep_role else successor.get("role_key")}
+
+
+def resend_invitation(p: Principal, uid: str) -> dict:
+    """Queue the invitation email again and return a fresh link.
+
+    The token is rotated, so a forwarded or leaked earlier link stops working.
+    The seat the invitation already holds is the same seat, so resending never
+    consumes another.
+    """
+    org = _firm(p)
+    require_capability("member.manage", who=p)
+    row = fetch_one(
+        "SELECT i.id, i.email, i.expires_at, r.name AS role_name FROM org_invitations i "
+        "JOIN authz_roles r ON r.id = i.role_id "
+        "WHERE i.organization_id = %s AND i.invitation_uid::text = %s AND i.status = 'pending'", [org, uid])
+    if not row:
+        raise AdminError("not_found", "No such pending invitation.")
+    token = secrets.token_urlsafe(32)
+    expires = _now() + timedelta(days=get_settings().invitation_ttl_days)
+    link = f"{get_settings().app_base_url.rstrip('/')}/invite/{token}"
+    with db_cursor(commit=True) as cur:
+        cur.execute("UPDATE org_invitations SET token_hash = %s, expires_at = %s WHERE id = %s",
+                    [_hash(token), expires, row["id"]])
+        outbox.queue(cur, organization_id=org, recipient=row["email"], kind="org_invitation",
+                     subject=f"Your invitation to {p.context.name} on Madhav.ai",
+                     body=(f"You have been invited to join {p.context.name} on Madhav.ai as "
+                           f"{row['role_name']}.\n\nAccept the invitation: {link}\n\n"
+                           f"This link expires on {expires:%d %b %Y}. Any earlier link no longer works."))
+        authz_audit.change(cur, p, "INVITATION_RESENT", organization_id=org, resource_type="invitation",
+                           resource_id=uid, action="member.invite", new={"email": row["email"]})
+    outbox.try_deliver()
+    return {"uid": uid, "email": row["email"], "expires_at": to_jsonable(expires), "link": link}
+
+
+def diagnose(p: Principal, user_uid: str) -> dict:
+    """Why one person can or cannot work in this organization.
+
+    The composed picture an administrator needs when someone says "I can't open
+    this": account state, membership, seat, role, teams, the plan's features and
+    the access mode. Deliberately **not** a list of what they can open — that is
+    `what_can_user_access`, which is filtered by what the reviewer may see
+    themselves. Nothing here names a matter, a document or a client.
+    """
+    org = _firm(p)
+    require_capability("access.review", who=p)
+    target = _user_by_uid(org, user_uid)
+    who = user_principal(int(target["id"]), org)
+    ent = entitlements.of(p.context)
+    snap = who.snapshot
+    blockers: list[str] = []
+    if target.get("status") != "active":
+        blockers.append(f"their membership is {target.get('status')}")
+    if (target.get("seat_status") or "active") != "active":
+        blockers.append("their seat is inactive")
+    if snap is not None and snap.role_key is None:
+        blockers.append("they have no role")
+    if p.context.lifecycle_state not in ("active", "ready"):
+        blockers.append(f"the organization is {p.context.lifecycle_state}")
+    if ent.access_mode != "full":
+        blockers.append(f"the workspace is {ent.access_mode.replace('_', ' ')}")
+    return {
+        "user_uid": target["user_uid"],
+        "name": target.get("full_name") or target.get("email"),
+        "membership_status": target.get("status"),
+        "seat_status": target.get("seat_status") or "active",
+        "role": target.get("role_key"),
+        "teams": sorted(t["name"] for t in fetch_all(
+            "SELECT t.name FROM team_members tm JOIN teams t ON t.id = tm.team_id "
+            "WHERE tm.organization_id = %s AND tm.user_id = %s AND t.archived_at IS NULL",
+            [org, target["id"]])),
+        "matter_scope": (snap.rules.get("matter_scope") if snap else None),
+        "clearance": (snap.rules.get("clearance") if snap else None),
+        "assignments": len(snap.assignments) if snap else 0,
+        "walled_matters": len(snap.walled_matters) if snap else 0,
+        "capabilities": sorted(_caps(who)),
+        "organization": {"lifecycle_state": p.context.lifecycle_state, "access_mode": ent.access_mode,
+                         "plan_code": ent.plan_code, "features": sorted(ent.features)},
+        "blockers": blockers,
+    }

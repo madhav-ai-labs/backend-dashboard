@@ -11,7 +11,7 @@ import re
 import secrets
 from typing import Any
 
-from Backend.authz import registry
+from Backend.authz import entitlements, registry
 from Backend.authz.principal import bump_versions, context_is_usable
 from Backend.db import as_jsonb, db_cursor, fetch_all, fetch_one
 from Backend.orchestration import audit
@@ -65,8 +65,8 @@ def create_personal_context(user_id: int, *, display_name: str | None = None, cu
             label = display_name
         c.execute(
             """
-            INSERT INTO organizations (name, slug, org_type, plan_type, status, metadata, owner_user_id)
-            VALUES (%s, %s, 'individual', 'individual', 'active', %s, %s)
+            INSERT INTO organizations (name, slug, org_type, plan_type, plan_code, status, metadata, owner_user_id)
+            VALUES (%s, %s, 'individual', 'individual', 'free', 'active', %s, %s)
             RETURNING id
             """,
             [f"{label} (Personal)", _slug(f"personal-{user_id}"), as_jsonb({"kind": "personal"}), user_id],
@@ -80,8 +80,12 @@ def create_personal_context(user_id: int, *, display_name: str | None = None, cu
             """,
             [org_id, user_id],
         )
+        # The entitlement is attached in this same transaction, so the context
+        # is never visible without one.
+        entitlements.apply(c, org_id, plan_code="free", source="default",
+                           reason="personal context created", actor_id=user_id)
         audit.write(c, "CONTEXT_CREATED", organization_id=org_id, actor_id=user_id, resource_type="organization",
-                    resource_id=org_id, metadata={"org_type": "individual"})
+                    resource_id=org_id, metadata={"org_type": "individual", "plan_code": "free"})
         bump_versions(c, f"user:{user_id}")
         return org_id
 
@@ -138,19 +142,31 @@ def seed_firm(cur, org_id: int, *, actor_id: int | None) -> dict[str, int]:
     return role_ids
 
 
-def create_firm(user_id: int, name: str, *, plan_type: str = "firm") -> dict[str, Any]:
-    """A user creates an organization and becomes its first owner."""
+def create_firm(user_id: int, name: str, *, plan_type: str = "firm",
+                plan_code: str = "firm_trial", lifecycle_state: str = "active",
+                cur=None) -> dict[str, Any]:
+    """A user creates an organization and becomes its first owner.
+
+    It starts on `firm_trial`: every feature, unlimited seats, no subscription.
+    A new workspace has to be usable before anyone has paid for it, and seats
+    are what a subscription or contract later sets.
+    """
     name = (name or "").strip()
     if not 2 <= len(name) <= 120:
         raise ContextError("An organization name needs 2 to 120 characters.")
-    with db_cursor(commit=True) as cur:
+    if lifecycle_state not in ("active", "provisioning", "ready"):
+        raise ContextError("An organization is created active, provisioning or ready.")
+
+    def run(cur) -> dict[str, Any]:
         cur.execute(
             """
-            INSERT INTO organizations (name, slug, org_type, plan_type, status, metadata)
-            VALUES (%s, %s, 'firm', %s, 'active', %s)
-            RETURNING id, org_uid::text AS uid, name, org_type, plan_type, status
+            INSERT INTO organizations (name, slug, org_type, plan_type, plan_code, status, lifecycle_state,
+                                       metadata)
+            VALUES (%s, %s, 'firm', %s, %s, 'active', %s, %s)
+            RETURNING id, org_uid::text AS uid, name, org_type, plan_type, status, lifecycle_state
             """,
-            [name, _slug(name), plan_type, as_jsonb({"created_by_user_id": user_id})],
+            [name, _slug(name), plan_type, plan_code, lifecycle_state,
+             as_jsonb({"created_by_user_id": user_id})],
         )
         org = dict(cur.fetchone())
         role_ids = seed_firm(cur, int(org["id"]), actor_id=user_id)
@@ -162,11 +178,19 @@ def create_firm(user_id: int, name: str, *, plan_type: str = "firm") -> dict[str
             """,
             [org["id"], user_id, role_ids["owner"]],
         )
+        entitlements.apply(cur, int(org["id"]), plan_code=plan_code, source="default",
+                           reason="organization created", actor_id=user_id)
         audit.write(cur, "ORGANIZATION_CREATED", organization_id=int(org["id"]), actor_id=user_id,
                     resource_type="organization", resource_id=org["uid"],
-                    metadata={"name": name, "plan_type": plan_type})
+                    metadata={"name": name, "plan_type": plan_type, "plan_code": plan_code})
         bump_versions(cur, f"org:{org['id']}", f"user:{user_id}")
-    return org
+        return org
+
+    # Provisioning passes its own step transaction; everything else gets one.
+    if cur is not None:
+        return run(cur)
+    with db_cursor(commit=True) as owned:
+        return run(owned)
 
 
 _platform_id: int | None = None
@@ -218,6 +242,11 @@ def list_contexts(user_id: int) -> list[dict[str, Any]]:
     rows = fetch_all(
         """
         SELECT o.id, o.org_uid::text AS uid, o.name, o.org_type, o.plan_type, o.status, o.owner_user_id,
+               -- `context_is_usable` weighs the organization's own lifecycle, so
+               -- it has to be selected here: without it a suspended or
+               -- half-provisioned organization would still be offered in the
+               -- context switcher.
+               o.lifecycle_state, o.access_mode,
                m.status AS membership_status, m.seat_status, m.starts_at, m.ends_at,
                r.key AS role_key, r.name AS role_name
         FROM organization_members m
@@ -239,6 +268,7 @@ def list_contexts(user_id: int) -> list[dict[str, Any]]:
             "type": "personal" if personal else "organization",
             "role": "owner" if personal else r.get("role_key"),
             "role_name": "Owner" if personal else r.get("role_name"),
+            "access_mode": r.get("access_mode") or "full",
             "_id": int(r["id"]),
         })
     return out
@@ -247,7 +277,10 @@ def list_contexts(user_id: int) -> list[dict[str, Any]]:
 def context_by_uid(uid: str) -> dict | None:
     try:
         return fetch_one(
-            "SELECT id, org_uid::text AS uid, name, org_type, plan_type, status, owner_user_id "
-            "FROM organizations WHERE org_uid::text = %s", [uid])
+            # lifecycle_state and access_mode travel with the row, because
+            # `context_is_usable` weighs the first and the switch response
+            # reports the second.
+            "SELECT id, org_uid::text AS uid, name, org_type, plan_type, status, owner_user_id, "
+            "lifecycle_state, access_mode FROM organizations WHERE org_uid::text = %s", [uid])
     except Exception:
         return None

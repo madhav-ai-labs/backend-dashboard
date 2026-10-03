@@ -34,8 +34,13 @@ def context_payload(p: Principal) -> dict:
         return {}
     role_key = "owner" if p.personal_owner else (p.snapshot.role_key if p.snapshot else None)
     role_name = "Owner" if p.personal_owner else ((p.snapshot.membership or {}).get("role_name") if p.snapshot else None)
+    # `access_mode` and `lifecycle_state` travel with the active context so the
+    # interface can say "this workspace is read-only, and your data is safe"
+    # without a second request on every page. They shape what is shown; the
+    # engine is still what refuses.
     return {"uid": ctx.uid, "name": "Personal" if ctx.personal else ctx.name,
-            "type": "personal" if ctx.personal else "organization", "role": role_key, "role_name": role_name}
+            "type": "personal" if ctx.personal else "organization", "role": role_key, "role_name": role_name,
+            "access_mode": ctx.access_mode or "full", "lifecycle_state": ctx.lifecycle_state or "active"}
 
 
 def set_context_cookie(response: Response, uid: str) -> None:
