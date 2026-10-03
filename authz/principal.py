@@ -42,7 +42,15 @@ CONTEXT_COOKIE = "madhav_context"
 
 def bump_versions(cur, *scopes: str) -> None:
     """Invalidate every cached decision for these scopes. Call inside the
-    transaction that makes the security change."""
+    transaction that makes the security change.
+
+    The bump is what every cache keys on, so a change is effective on the next
+    request everywhere, including other processes. This also schedules a local
+    sweep **after the transaction commits** — the versioned keys already make
+    the old entries unreachable, so the sweep is hygiene rather than
+    correctness, and doing it after the commit means a rolled-back change never
+    clears a cache it did not make.
+    """
     for scope in scopes:
         cur.execute(
             """
@@ -51,15 +59,49 @@ def bump_versions(cur, *scopes: str) -> None:
             """,
             [scope],
         )
+    _sweep_after_commit(scopes)
+
+
+def _sweep_after_commit(scopes: tuple[str, ...]) -> None:
+    """Drop this process's cached snapshots and L2 entries once the change lands."""
+    from Backend.db import after_commit
+
+    def sweep() -> None:
+        clear_cache()
+        from Backend.authz import entitlements
+        from Backend.orchestration import cache as l2
+
+        entitlements.clear_cache()
+        for scope in scopes:
+            kind, _, ident = scope.partition(":")
+            if kind == "org" and ident:
+                for prefix in ("plan", "role", "identity", "external_llm", "permissions"):
+                    l2.invalidate(f"{prefix}:t{ident}")
+
+    after_commit(sweep)
 
 
 def read_versions(org_id: int | None, user_id: int | None) -> tuple[int, int]:
+    """The (organization, user) authorization versions.
+
+    Memoized for the duration of one request. Several things now key a cache on
+    these — the permission snapshot, and the orchestration control plane's
+    plan, role, identity and external-model entries — and they must all agree
+    within a request, as well as cost one read rather than five.
+    """
+    holder = _request_holder.get()
+    cache_key = ("versions", org_id, user_id)
+    if holder is not None and cache_key in holder:
+        return holder[cache_key]
     rows = fetch_all(
         "SELECT scope, version FROM authz_versions WHERE scope = ANY(%s)",
         [[f"org:{org_id}", f"user:{user_id}"]],
     )
     by = {r["scope"]: int(r["version"]) for r in rows}
-    return by.get(f"org:{org_id}", 1), by.get(f"user:{user_id}", 1)
+    versions = (by.get(f"org:{org_id}", 1), by.get(f"user:{user_id}", 1))
+    if holder is not None:
+        holder[cache_key] = versions
+    return versions
 
 
 # ---------------------------------------------------------------------------
@@ -76,10 +118,22 @@ class ContextInfo:
     plan_type: str
     status: str
     owner_user_id: int | None
+    #: The commercial mirror, read in the same query as the rest of the row.
+    #: `plan_type` resolves to COALESCE(plan_code, plan_type), so the
+    #: orchestration control plane keeps reading one field for quotas, fair
+    #: share and SLO while the catalogue becomes the source of it.
+    lifecycle_state: str = "active"
+    access_mode: str = "full"
+    seat_limit: int | None = None
+    entitlement_version: int = 0
 
     @property
     def personal(self) -> bool:
         return self.org_type == "individual"
+
+    @property
+    def read_only(self) -> bool:
+        return self.access_mode in ("read_only", "frozen")
 
 
 @dataclass
@@ -137,7 +191,7 @@ class Snapshot:
 
 @dataclass
 class Principal:
-    kind: str                               # user | service | external | anonymous
+    kind: str                               # user | service | external | support | anonymous
     user_id: int | None = None
     user_uid: str | None = None
     email: str | None = None
@@ -151,6 +205,10 @@ class Principal:
     # external principals
     identity_id: int | None = None
     external_session_uid: str | None = None
+    # support principals: the approved grant this request acts under. Present
+    # only for kind == "support", and the engine refuses every resource action
+    # for such a principal regardless of what the grant says.
+    support_grant: dict | None = None
     snapshot: Snapshot | None = None
     correlation_id: str | None = None
 
@@ -169,7 +227,13 @@ class Principal:
 
     @property
     def actor_type(self) -> str:
-        return {"user": "human", "service": "service", "external": "external"}.get(self.kind, "anonymous")
+        return {"user": "human", "service": "service", "external": "external",
+                "support": "support"}.get(self.kind, "anonymous")
+
+    @property
+    def support_capabilities(self) -> frozenset[str]:
+        grant = self.support_grant or {}
+        return frozenset(grant.get("granted_capabilities") or ())
 
     @property
     def org_id(self) -> int | None:
@@ -182,7 +246,8 @@ ANONYMOUS = Principal(kind="anonymous")
 # Context resolution
 # ---------------------------------------------------------------------------
 
-_CONTEXT_COLS = "id, org_uid::text AS uid, name, org_type, plan_type, status, owner_user_id"
+_CONTEXT_COLS = ("id, org_uid::text AS uid, name, org_type, COALESCE(plan_code, plan_type) AS plan_type, "
+                 "status, owner_user_id, lifecycle_state, access_mode, seat_limit, entitlement_version")
 
 
 def _context_row(org_id: int | None = None, *, uid: str | None = None) -> dict | None:
@@ -198,7 +263,19 @@ def _context_row(org_id: int | None = None, *, uid: str | None = None) -> dict |
 
 def _to_context(row: dict) -> ContextInfo:
     return ContextInfo(int(row["id"]), str(row["uid"]), row.get("name") or "", row.get("org_type") or "firm",
-                       row.get("plan_type") or "default", row.get("status") or "active", row.get("owner_user_id"))
+                       row.get("plan_type") or "default", row.get("status") or "active", row.get("owner_user_id"),
+                       row.get("lifecycle_state") or "active", row.get("access_mode") or "full",
+                       row.get("seat_limit"), int(row.get("entitlement_version") or 0))
+
+
+#: Organization lifecycle states whose context can be entered at all.
+#:
+#: Only the provisioning states are excluded: a half-built organization is not
+#: a workspace. Suspended, archived and terminated organizations DO resolve —
+#: what they allow once inside is the engine's business
+#: (`registry.LIFECYCLE_ACCESS`), because an owner who cannot reach their
+#: suspended workspace cannot export from it or lift the suspension either.
+USABLE_LIFECYCLE: frozenset[str] = frozenset({"ready", "active", "suspended", "archived", "terminated"})
 
 
 def _membership_valid(row: dict | None, now: datetime) -> bool:
@@ -231,6 +308,10 @@ def context_is_usable(ctx_row: dict | None, user_id: int) -> bool:
         return False
     org_type = ctx_row.get("org_type")
     if org_type == "platform":
+        return False
+    if (ctx_row.get("lifecycle_state") or "active") not in USABLE_LIFECYCLE:
+        # Provisioning, provisioning_failed, suspended, archived, terminated:
+        # not a context anyone works in, however their membership looks.
         return False
     if org_type == "individual":
         return ctx_row.get("owner_user_id") == user_id and ctx_row.get("status") in ("active", None)
@@ -487,6 +568,21 @@ def service_principal(service: str, org_id: int | None = None, *, acting_for: in
 
 def external_principal(identity_id: int, session_uid: str | None) -> Principal:
     return Principal(kind="external", identity_id=identity_id, external_session_uid=session_uid)
+
+
+def support_principal(user_id: int, org_row: dict, grant: dict) -> Principal:
+    """A Madhav.ai staff member acting under an approved support grant.
+
+    Not a context switch and not a membership: it exists for one request
+    against one named organization, carries only the capabilities that grant
+    was approved for, and the engine refuses every resource action for it.
+    """
+    row = fetch_one("SELECT user_uid::text AS uid, email, status FROM app_users WHERE id = %s", [user_id])
+    return Principal(kind="support", user_id=int(user_id),
+                     user_uid=(row or {}).get("uid"), email=(row or {}).get("email"),
+                     account_status=(row or {}).get("status"),
+                     context=_to_context(org_row), support_grant=dict(grant),
+                     platform_role=_platform_role(int(user_id)))
 
 
 # Request-scoped cache. The auth middleware opens a holder per request; the

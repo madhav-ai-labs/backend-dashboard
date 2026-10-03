@@ -87,6 +87,22 @@ def require_in_context(resource_type: str, verb: str, *, feature: str | None = N
             who=p, not_found=False)
 
 
+def require_active_principal(who: Principal | None = None) -> Principal:
+    """May this caller work in its context at all?
+
+    The check for paths with no resource row of their own — corpus search, the
+    AI surfaces, the public-corpus diagnostics. Without it those paths answer
+    to the session cookie alone, so a suspended seat, a lapsed membership or
+    (once the commercial layer lands) an expired plan still reaches the model.
+    """
+    p = who or current_principal()
+    decision = engine.principal_state(p)
+    if not decision.allowed:
+        authz_audit.decision(p, decision)
+        raise AccessDenied(decision, not_found=False)
+    return p
+
+
 def require_capability(capability: str, *, who: Principal | None = None,
                        audit_metadata: dict | None = None) -> Decision:
     p = who or current_principal()
