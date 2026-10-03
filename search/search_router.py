@@ -72,28 +72,35 @@ def research_search(request: SearchRequest, http_request: Request = None):
 @router.get("/suggest")
 def suggest(q: str = Query(..., min_length=1), limit: int = Query(10, ge=1, le=25)):
     # Lightweight suggestions from case title, citation, parties, and aliases.
-    from Backend.db import fetch_all, rows_to_jsonable
+    # Outside the Request Manager (no job, no queue), so it carries its own two
+    # guards: the caller must be able to work in their context, and the trigram
+    # scan gets a statement timeout instead of a pooled connection indefinitely.
+    from Backend.authz import guard
+    from Backend.db import fetch_all, rows_to_jsonable, statement_timeout
+
+    guard.require_active_principal()
     try:
-        rows = fetch_all(
-            """
-            SELECT label, value, type, score FROM (
-              SELECT case_title AS label, case_uid AS value, 'case_title' AS type, similarity(COALESCE(case_title,''), %s)::float AS score
-              FROM legal_cases WHERE case_title ILIKE %s OR case_title %% %s
-              UNION ALL
-              SELECT primary_citation AS label, case_uid AS value, 'citation' AS type, 0.95::float AS score
-              FROM legal_cases WHERE primary_citation ILIKE %s
-              UNION ALL
-              SELECT alias_text AS label, case_uid AS value, 'alias' AS type, confidence::float AS score
-              -- Only reviewed aliases: a pending one is unverified text another
-              -- customer's searches taught the system, and must not surface.
-              FROM case_aliases WHERE alias_text ILIKE %s AND status IN ('approved','auto_approved')
-            ) s
-            WHERE label IS NOT NULL
-            ORDER BY score DESC NULLS LAST
-            LIMIT %s
-            """,
-            [q, f"%{q}%", q, f"%{q}%", f"%{q}%", limit],
-        )
+        with statement_timeout(3000):
+            rows = fetch_all(
+                """
+                SELECT label, value, type, score FROM (
+                  SELECT case_title AS label, case_uid AS value, 'case_title' AS type, similarity(COALESCE(case_title,''), %s)::float AS score
+                  FROM legal_cases WHERE case_title ILIKE %s OR case_title %% %s
+                  UNION ALL
+                  SELECT primary_citation AS label, case_uid AS value, 'citation' AS type, 0.95::float AS score
+                  FROM legal_cases WHERE primary_citation ILIKE %s
+                  UNION ALL
+                  SELECT alias_text AS label, case_uid AS value, 'alias' AS type, confidence::float AS score
+                  -- Only reviewed aliases: a pending one is unverified text another
+                  -- customer's searches taught the system, and must not surface.
+                  FROM case_aliases WHERE alias_text ILIKE %s AND status IN ('approved','auto_approved')
+                ) s
+                WHERE label IS NOT NULL
+                ORDER BY score DESC NULLS LAST
+                LIMIT %s
+                """,
+                [q, f"%{q}%", q, f"%{q}%", f"%{q}%", limit],
+            )
         return {"query": q, "suggestions": rows_to_jsonable(rows)}
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc))

@@ -38,6 +38,24 @@ _LADDER = (DegradationLevel.FULL, DegradationLevel.FALLBACK_MODEL, DegradationLe
            DegradationLevel.CORE_NON_AI, DegradationLevel.CONTROLLED_FAILURE)
 
 
+def _authorize_corpus(tenant, payload: dict[str, Any]) -> None:
+    """The corpus is public, but spending a model slot on it is still work.
+
+    Admission checked who the caller is; this checks whether they may work in
+    the context at all — an inactive account, a suspended seat, a lapsed
+    membership or (with the commercial layer) a plan without the AI surfaces
+    gets no generation. Platform prefetch runs as the system tenant and has no
+    membership to weigh; the requester who triggered it is authorized where the
+    job is submitted (`research/loader.py`).
+    """
+    from Backend.authz import guard
+    from Backend.orchestration import control_plane
+
+    if tenant.system:
+        return
+    guard.require_active_principal(control_plane.principal_for(tenant))
+
+
 def _validate_research(payload: dict[str, Any], tenant) -> dict[str, Any]:
     from Backend.research.presets import PRESET_IDS, resolve as resolve_preset
 
@@ -101,7 +119,8 @@ registry.register(Operation(
     stale_policy=StalePolicy.SNAPSHOT, version_inputs=("case",),
     resource_profile=_AI_PROFILE, timeout_s=600.0, max_attempts=1,
     soft_requires=("ollama", "pgvector"), ladder=_LADDER,
-    validate=_validate_research, executor=_research, retrieval_method="preset_hybrid",
+    validate=_validate_research, authorize=_authorize_corpus, executor=_research,
+    retrieval_method="preset_hybrid",
 ))
 
 
@@ -192,7 +211,8 @@ registry.register(Operation(
     stale_policy=StalePolicy.SNAPSHOT, version_inputs=("case",),
     resource_profile=_AI_PROFILE, timeout_s=900.0, max_attempts=2, queue_ttl_s=6 * 3600.0,
     soft_requires=("ollama", "pgvector"), ladder=_LADDER,
-    validate=_validate_generate, executor=_generate_preset, retrieval_method="preset_hybrid",
+    validate=_validate_generate, authorize=_authorize_corpus, executor=_generate_preset,
+    retrieval_method="preset_hybrid",
     # One active generation per (case, preset); once it finishes the preset may be
     # generated again — a refresh, or a retry after a failure.
     dedupe_key=lambda payload, tenant: generate_dedupe_key(payload["case_uid"], payload["preset"]),
@@ -262,12 +282,14 @@ registry.register(Operation(
     resource_profile=_AI_PROFILE, timeout_s=600.0, max_attempts=1, soft_requires=("ollama",),
     ladder=(DegradationLevel.FULL, DegradationLevel.FALLBACK_MODEL, DegradationLevel.CORE_NON_AI,
             DegradationLevel.CONTROLLED_FAILURE),
-    validate=_validate_query, executor=_rag, retrieval_method="corpus_hybrid",
+    validate=_validate_query, authorize=_authorize_corpus, executor=_rag,
+    retrieval_method="corpus_hybrid",
 ))
 registry.register(Operation(
     name="rag.answer_stream", feature="rag", queue_class=QueueClass.AI, mode=ExecutionMode.ATTACHED,
     slo_class=SLOClass.ATTACHED_AI, priority_class=PriorityClass.NORMAL, grounding=GroundingKind.EVIDENCE_GROUNDED,
     resource_profile=_AI_PROFILE, timeout_s=600.0, max_attempts=1, soft_requires=("ollama",),
     ladder=(DegradationLevel.FULL, DegradationLevel.FALLBACK_MODEL, DegradationLevel.CONTROLLED_FAILURE),
-    validate=_validate_query, executor=_rag_stream, retrieval_method="corpus_hybrid",
+    validate=_validate_query, authorize=_authorize_corpus, executor=_rag_stream,
+    retrieval_method="corpus_hybrid",
 ))

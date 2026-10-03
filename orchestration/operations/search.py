@@ -27,6 +27,21 @@ from Backend.orchestration.runtime import ExecutorResult, JobContext
 _PROFILE = ResourceProfile(cpu=1.0, ram_gb=0.5, db_connections=2, heavy_db_slots=1, estimated_duration_s=20.0)
 
 
+def _authorize(tenant, payload: dict) -> None:
+    """The corpus is public; the heavy database slot a search holds is not.
+
+    An inactive account, a suspended seat or a lapsed membership does not get
+    to spend one — and once the commercial layer lands, neither does a context
+    whose plan excludes search.
+    """
+    from Backend.authz import guard
+    from Backend.orchestration import control_plane
+
+    if tenant.system:
+        return
+    guard.require_active_principal(control_plane.principal_for(tenant))
+
+
 def _search(ctx: JobContext) -> ExecutorResult:
     from Backend.models import SearchRequest
     from Backend.search.search_router import perform_search
@@ -65,5 +80,5 @@ for _name, _executor in (("search.normal", _search), ("search.research", _search
         slo_class=SLOClass.ATTACHED_HEAVY, priority_class=PriorityClass.NORMAL,
         resource_profile=_PROFILE, timeout_s=300.0, max_attempts=1, hard_requires=("postgres",),
         ladder=(DegradationLevel.FULL, DegradationLevel.CONTROLLED_FAILURE),
-        executor=_executor,
+        authorize=_authorize, executor=_executor,
     ))
