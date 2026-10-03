@@ -64,6 +64,25 @@ class Settings(BaseSettings):
     # Where invitation and external-share links point (the web app).
     app_base_url: str = Field(default="http://localhost:3000", alias="APP_BASE_URL")
     invitation_ttl_days: int = Field(default=7, alias="INVITATION_TTL_DAYS")
+
+    # -- Billing (Razorpay) --------------------------------------------------
+    # Off by default: with this false the local fake provider is used, which
+    # models order creation, payment, signatures, subscription lifecycle and
+    # webhook delivery (including duplicates and out-of-order events) so the
+    # whole flow is testable with no account and no network.
+    razorpay_enabled: bool = Field(default=False, alias="RAZORPAY_ENABLED")
+    # Which Razorpay environment. Part of every provider key in the database,
+    # so test and live records can never be mistaken for each other.
+    razorpay_mode: str = Field(default="test", alias="RAZORPAY_MODE")
+    razorpay_key_id: str | None = Field(default=None, alias="RAZORPAY_KEY_ID")
+    # Server-side only. Never returned by an endpoint, never logged.
+    razorpay_key_secret: str | None = Field(default=None, alias="RAZORPAY_KEY_SECRET")
+    razorpay_webhook_secret: str | None = Field(default=None, alias="RAZORPAY_WEBHOOK_SECRET")
+    razorpay_api_base: str = Field(default="https://api.razorpay.com/v1", alias="RAZORPAY_API_BASE")
+    razorpay_timeout_s: float = Field(default=15.0, alias="RAZORPAY_TIMEOUT_S")
+    # How long a past-due subscription keeps working before the context becomes
+    # read-only. A platform setting overrides this per plan or per organization.
+    billing_grace_days: int = Field(default=7, alias="BILLING_GRACE_DAYS")
     # Outbound email. Unset host = messages stay queued in `outbound_messages`.
     smtp_host: str | None = Field(default=None, alias="SMTP_HOST")
     smtp_port: int = Field(default=587, alias="SMTP_PORT")

@@ -46,6 +46,11 @@ EXEMPT_PREFIXES: tuple[str, ...] = (
     # An invitation can be previewed before signing in; accepting it needs a
     # session, which the route itself requires.
     "/invitations/",
+    # The payment provider's webhook. It has no session and cannot have one:
+    # its authentication is the HMAC signature over the raw body, checked
+    # before anything else happens, and the uniqueness of the provider's event
+    # id. It does no work and echoes nothing before that check passes.
+    "/billing/webhooks/",
 )
 EXEMPT_EXACT: tuple[str, ...] = ("/", "/auth")
 

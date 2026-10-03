@@ -33,6 +33,18 @@ from Backend.auth.context import NotAuthenticated
 from Backend.auth.middleware import AuthMiddleware
 from Backend.authz.admin import AdminError
 from Backend.authz.admin_router import router as org_admin_router
+from Backend.billing.router import router as billing_router
+from Backend.billing.service import BillingError
+from Backend.provisioning.router import router as provisioning_router
+from Backend.provisioning.service import ProvisioningError
+from Backend.exports.router import router as exports_router
+from Backend.provisioning.bulk import BulkError
+from Backend.exports.service import ExportError
+from Backend.retention.holds import HoldError
+from Backend.retention.router import router as retention_router
+from Backend.retention.service import RetentionError
+from Backend.support.router import router as support_router
+from Backend.support.service import SupportError
 from Backend.authz.guard import AccessDenied
 from Backend.authz.router import router as authz_router
 from Backend.config import get_settings
@@ -163,6 +175,18 @@ app.include_router(notifications_router)
 # external viewer; the middleware gives it no member identity at all.
 app.include_router(authz_router)
 app.include_router(org_admin_router)
+# Self-serve billing. Its webhook is exempt from the session middleware and
+# authenticates with the provider's HMAC instead (see billing/webhooks.py).
+app.include_router(billing_router)
+# Platform provisioning: the one service the console, the API and the CLI share.
+app.include_router(provisioning_router)
+# Support access: staff-only, two-person, and refused every resource action.
+app.include_router(support_router)
+# Retention, deletion and legal hold: a data lifecycle of its own, never
+# driven by billing.
+app.include_router(retention_router)
+# Durable, expiring data exports.
+app.include_router(exports_router)
 app.include_router(sharing_router)
 app.include_router(external_router)
 
@@ -223,6 +247,41 @@ async def not_authenticated(_: Request, __: NotAuthenticated):
 @app.exception_handler(AdminError)
 async def admin_error(_: Request, err: AdminError):
     return _error({"invalid": 422, "conflict": 409, "not_found": 404}.get(err.code, 400), err.code, err.message)
+
+
+@app.exception_handler(BulkError)
+async def bulk_error(_: Request, err: BulkError):
+    return _error(err.status, err.code, err.message)
+
+
+@app.exception_handler(ExportError)
+async def export_error(_: Request, err: ExportError):
+    return _error(err.status, err.code, err.message)
+
+
+@app.exception_handler(RetentionError)
+async def retention_error(_: Request, err: RetentionError):
+    return _error(err.status, err.code, err.message)
+
+
+@app.exception_handler(HoldError)
+async def hold_error(_: Request, err: HoldError):
+    return _error(err.status, err.code, err.message)
+
+
+@app.exception_handler(SupportError)
+async def support_error(_: Request, err: SupportError):
+    return _error(err.status, err.code, err.message)
+
+
+@app.exception_handler(ProvisioningError)
+async def provisioning_error(_: Request, err: ProvisioningError):
+    return _error(err.status, err.code, err.message)
+
+
+@app.exception_handler(BillingError)
+async def billing_error(_: Request, err: BillingError):
+    return _error(err.status, err.code, err.message)
 
 
 @app.exception_handler(ShareError)
