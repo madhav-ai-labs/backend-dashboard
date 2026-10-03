@@ -120,12 +120,31 @@ def _issue_session(request: Request, response: Response, user: Dict[str, Any]) -
         organization_id=int(user["organization_id"]),
         user_id=int(user["id"]),
     )
+    _notify_sign_in(int(user["id"]), int(user["organization_id"]))
     return {
         "authenticated": True,
         "user_uid": user["user_uid"],
         "email": user["email"],
         "full_name": user.get("full_name"),
     }
+
+
+def _notify_sign_in(user_id: int, organization_id: int) -> None:
+    """Tell the person they signed in — the one notice that is about them
+    rather than about a workspace.
+
+    Best-effort, and deliberately not a blocker: a notification failing must
+    never stop somebody logging in.
+    """
+    from Backend.db import db_cursor
+    from Backend.notifications.security import notify_security
+
+    try:
+        with db_cursor(commit=True) as cur:
+            notify_security(cur, "new_login", organization_id=organization_id, user_ids=[user_id],
+                            email=False)
+    except Exception:                                      # pragma: no cover
+        return
 
 
 @router.post("/register")

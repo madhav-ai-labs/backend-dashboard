@@ -27,19 +27,24 @@ import logging
 from typing import Any, Dict, List, Optional
 
 from Backend.auth.context import NotAuthenticated, get_current_context
-from Backend.db import execute, fetch_all, fetch_one, to_jsonable
+from Backend.db import db_cursor, execute, fetch_all, fetch_one, to_jsonable
 
 log = logging.getLogger("madhav.notifications")
 
 # Must match the CHECK constraint in schema/notifications.sql and the keys of
 # NOTIFICATION_TYPES in the frontend. scratchpad/contract-check.mjs guards the
 # other direction.
-TYPES = ("hearing", "deadline", "case-update", "mention", "document", "system")
+TYPES = ("hearing", "deadline", "case-update", "mention", "document", "system", "security", "billing")
 
 _SELECT = """
     notification_uid::text AS notification_uid,
     type, title, body, href, entity_type, entity_uid,
-    read_at, created_at
+    -- This viewer's read state, not the row's: a broadcast is read per person.
+    CASE WHEN user_id IS NULL
+         THEN (SELECT r.read_at FROM notification_reads r
+               WHERE r.notification_id = notifications.id AND r.user_id = %s)
+         ELSE read_at END AS read_at,
+    created_at
 """
 
 
@@ -159,20 +164,30 @@ def _visible(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 
 # -- Reading ----------------------------------------------------------------
 
+#: Has this viewer read the row? A personally addressed row carries its own
+#: `read_at`; a broadcast's read state is per viewer, in `notification_reads`.
+_READ_SQL = ("(CASE WHEN user_id IS NULL THEN EXISTS (SELECT 1 FROM notification_reads r "
+             "WHERE r.notification_id = notifications.id AND r.user_id = %s) "
+             "ELSE read_at IS NOT NULL END)")
+
+
 def _filters(status: str) -> tuple[str, List[Any]]:
     """The WHERE shared by the list and the count, so the two cannot disagree."""
     ctx = get_current_context()
     where = "organization_id = %s AND (user_id = %s OR user_id IS NULL)"
     params: List[Any] = [ctx["organization_id"], ctx["user_id"]]
     if status == "unread":
-        where += " AND read_at IS NULL"
+        where += f" AND NOT {_READ_SQL}"
+        params.append(ctx["user_id"])
     elif status == "read":
-        where += " AND read_at IS NOT NULL"
+        where += f" AND {_READ_SQL}"
+        params.append(ctx["user_id"])
     return where, params
 
 
 def list_items(status: str = "all", limit: int = 50, offset: int = 0) -> List[Dict[str, Any]]:
     where, params = _filters(status)
+    viewer = get_current_context()["user_id"]      # the `%s` inside _SELECT, bound first
     # Filtered after reading, so page through the candidates until the page is full.
     out: List[Dict[str, Any]] = []
     skipped = 0
@@ -181,7 +196,7 @@ def list_items(status: str = "all", limit: int = 50, offset: int = 0) -> List[Di
     while len(out) < limit:
         rows = fetch_all(
             f"SELECT {_SELECT} FROM notifications WHERE {where} ORDER BY created_at DESC, id DESC LIMIT %s OFFSET %s",
-            params + [batch, cursor],
+            [viewer] + params + [batch, cursor],
         )
         if not rows:
             break
@@ -203,32 +218,42 @@ def count_items(status: str = "all") -> int:
     return len(_visible([dict(r) for r in rows]))
 
 
+def _mark(where: str, params: List[Any]) -> int:
+    """Mark the matching rows read for this viewer only.
+
+    A row addressed to the caller gets its own `read_at`; a broadcast gets a
+    `notification_reads` row, so marking it read never changes what anyone else
+    in the organization sees. `uids` are matched inside the caller's own
+    organization, so an id from another tenant selects nothing.
+    """
+    ctx = get_current_context()
+    org, user = ctx["organization_id"], ctx["user_id"]
+    with db_cursor(commit=True) as cur:
+        cur.execute(
+            f"UPDATE notifications SET read_at = NOW() WHERE organization_id = %s AND user_id = %s "
+            f"AND read_at IS NULL AND {where} RETURNING id",
+            [org, user, *params],
+        )
+        mine = len(cur.fetchall())
+        cur.execute(
+            f"""
+            INSERT INTO notification_reads (notification_id, user_id)
+            SELECT n.id, %s FROM notifications n
+            WHERE n.organization_id = %s AND n.user_id IS NULL AND {where.replace('notification_uid', 'n.notification_uid')}
+            ON CONFLICT (notification_id, user_id) DO NOTHING
+            RETURNING notification_id
+            """,
+            [user, org, *params],
+        )
+        shared = len(cur.fetchall())
+    return mine + shared
+
+
 def mark_read(uids: List[str]) -> int:
     if not uids:
         return 0
-    ctx = get_current_context()
-    rows = execute(
-        """
-        UPDATE notifications SET read_at = NOW()
-        WHERE organization_id = %s AND (user_id = %s OR user_id IS NULL)
-          AND read_at IS NULL AND notification_uid::text = ANY(%s)
-        RETURNING id
-        """,
-        [ctx["organization_id"], ctx["user_id"], list(uids)],
-        returning=True,
-    )
-    return len(rows or [])
+    return _mark("notification_uid::text = ANY(%s)", [list(uids)])
 
 
 def mark_all_read() -> int:
-    ctx = get_current_context()
-    rows = execute(
-        """
-        UPDATE notifications SET read_at = NOW()
-        WHERE organization_id = %s AND (user_id = %s OR user_id IS NULL) AND read_at IS NULL
-        RETURNING id
-        """,
-        [ctx["organization_id"], ctx["user_id"]],
-        returning=True,
-    )
-    return len(rows or [])
+    return _mark("TRUE", [])

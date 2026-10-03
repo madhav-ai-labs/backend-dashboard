@@ -34,7 +34,11 @@ CREATE TABLE IF NOT EXISTS notifications (
     -- scratchpad/contract-check.mjs guards the same list from the other side.
     type                TEXT NOT NULL CHECK (type IN (
                             'hearing', 'deadline', 'case-update',
-                            'mention', 'document', 'system')),
+                            'mention', 'document', 'system',
+                            -- Security and billing notices (notifications/security.py).
+                            -- They carry a kind, an actor's display name and a
+                            -- link, and never a matter or client name.
+                            'security', 'billing')),
 
     title               TEXT NOT NULL,
     body                TEXT NOT NULL DEFAULT '',
@@ -66,3 +70,31 @@ CREATE INDEX IF NOT EXISTS notifications_unread_idx
 -- Lets a producer ask "have I already announced this?" without a scan.
 CREATE INDEX IF NOT EXISTS notifications_entity_idx
     ON notifications (organization_id, entity_type, entity_uid);
+
+-- Per-viewer read state for broadcast rows.
+--
+-- `notifications.read_at` works for a row addressed to one person, but a
+-- broadcast (`user_id IS NULL`) is shown to everyone in the organization, so
+-- one person pressing "mark read" used to mark it read for the whole firm.
+-- A broadcast's read state therefore lives here, one row per viewer, and
+-- `notifications.read_at` stays the state of a personally addressed row.
+CREATE TABLE IF NOT EXISTS notification_reads (
+    notification_id  BIGINT NOT NULL REFERENCES notifications(id) ON DELETE CASCADE,
+    user_id          BIGINT NOT NULL REFERENCES app_users(id) ON DELETE CASCADE,
+    read_at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (notification_id, user_id)
+);
+
+-- "Which of these has this viewer read?" on every feed page and badge read.
+CREATE INDEX IF NOT EXISTS notification_reads_user_idx
+    ON notification_reads (user_id, notification_id);
+
+
+-- Existing databases: widen the constraint in place.
+DO $$
+BEGIN
+    ALTER TABLE notifications DROP CONSTRAINT IF EXISTS notifications_type_check;
+    ALTER TABLE notifications ADD CONSTRAINT notifications_type_check
+        CHECK (type IN ('hearing', 'deadline', 'case-update', 'mention', 'document', 'system',
+                        'security', 'billing'));
+END $$;
