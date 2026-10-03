@@ -82,6 +82,12 @@ def decision(principal: Principal, decision_obj, *, force: bool = False, metadat
         meta = dict(metadata or {})
         if principal.kind == "external":
             meta["external_identity_id"] = principal.identity_id
+        if decision_obj.authz_version:
+            # Which state of the organization's permissions produced this
+            # decision. The engine has always populated it; recording it is
+            # what makes "the cached decision was not stale" checkable after
+            # the fact rather than merely asserted.
+            meta.setdefault("authz_version", list(decision_obj.authz_version))
         audit_stream.record(
             "ACCESS_GRANTED" if decision_obj.allowed else "ACCESS_DENIED",
             organization_id=org_id,

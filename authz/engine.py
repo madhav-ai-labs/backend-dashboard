@@ -2,6 +2,7 @@
 
     authorize(principal, action, resource)   -> Decision
     authorize_capability(principal, cap)     -> Decision       (administration)
+    principal_state(principal)               -> Decision       (no resource: corpus search, AI)
     effective_verbs(principal, resource)     -> set[str]       (UI shaping)
     visible_matter_ids(principal, verb)      -> list[int]|None (None = all in context)
     scope_sql(principal, rtype, verb, alias) -> (sql, params)  (lists, counts, search)
@@ -12,8 +13,10 @@ Decision order for a user in a firm (first match wins, then default deny):
      2  resource missing                         RESOURCE_NOT_FOUND
      3  resource in another context              CONTEXT_MISMATCH
      4  private to another user                  RESOURCE_ACCESS_DENIED
+     4a organization not usable                  ORG_LIFECYCLE
+     4b plan does not include the feature        ENTITLEMENT_MISSING
+     4c context restricted to reading            ENTITLEMENT_READ_ONLY / ACCESS_FROZEN
      5  membership / seat not active             MEMBERSHIP_INACTIVE / SEAT_INACTIVE
-     6  plan does not include the feature        ENTITLEMENT_MISSING
      7  ethical wall                             ETHICAL_WALL
      8  explicit deny                            EXPLICIT_DENY
      9  classification above clearance          CONFIDENTIALITY_RESTRICTED
@@ -34,7 +37,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Iterable
 
-from Backend.authz import clock, registry, resources as res
+from Backend.authz import clock, entitlements, principal as principal_mod, registry, resources as res
 from Backend.authz.principal import Principal, Snapshot, _membership_valid
 from Backend.authz.resources import Resource
 from Backend.db import fetch_all
@@ -49,6 +52,10 @@ _SHARED_VERBS = frozenset({"view", "comment"})
 
 #: Verbs a finalized draft no longer accepts.
 _FROZEN_VERBS = frozenset({"edit", "suggest", "delete", "classify"})
+
+#: What a closed or archived matter still accepts on its own row — otherwise
+#: nothing could reopen or clear it.
+_MATTER_LIFECYCLE_VERBS = frozenset({"archive", "restore", "delete"})
 
 
 @dataclass
@@ -159,6 +166,11 @@ def authorize(principal: Principal, action: str, resource: Resource | None) -> D
         # Services act on the public corpus and on their own bookkeeping only.
         # Work on a tenant's resources runs as the user who asked for it.
         return _deny(action, "SERVICE_SCOPE", resource, trace)
+    if principal.kind == "support":
+        # Support access reaches diagnostics, never content — unconditionally,
+        # whatever the grant was approved for. Reading a customer's matters is
+        # not something an incident needs, and an approval cannot grant it.
+        return _deny(action, "SUPPORT_SCOPE", resource, trace)
 
     if principal.account_status not in (None, "active"):
         return _deny(action, "IDENTITY_INACTIVE", resource, trace)
@@ -173,29 +185,25 @@ def authorize(principal: Principal, action: str, resource: Resource | None) -> D
         return _deny(action, "RESOURCE_ACCESS_DENIED", resource, trace)
 
     feature = resource.feature
+    snap = principal.snapshot
+    # 5, 6 identity, membership, seat — and from the commercial layer, the
+    # organization's lifecycle, its plan's features and its access mode.
+    block = _principal_block(principal, feature=feature, verb=verb, trace=trace)
+    if block:
+        return _deny(action, block, resource, trace, snap)
+
     if principal.personal_owner:
         trace.append("personal context owner")
         state = _state_block(resource, verb)
         if state:
             return _deny(action, state, resource, trace)
         return _allow(action, "ownership:personal", resource, trace)
-    if context.personal:
-        return _deny(action, "CONTEXT_MISMATCH", resource, trace)
 
-    snap = principal.snapshot
-    if snap is None or snap.membership is None:
+    if snap is None or snap.membership is None:          # pragma: no cover - _principal_block covers it
         return _deny(action, "MEMBERSHIP_REQUIRED", resource, trace)
-    m = snap.membership
-    if (m.get("seat_status") or "active") != "active" and m.get("status") == "active":
-        return _deny(action, "SEAT_INACTIVE", resource, trace, snap)
-    if not _membership_valid(m, clock.now()):
-        # suspended, departed, not started yet, or past its end date
-        return _deny(action, "MEMBERSHIP_INACTIVE", resource, trace, snap)
     if snap.role_key is None:
         # An active membership without a role grants no work by itself.
         trace.append("membership has no role")
-    if not registry.entitled(context.plan_type, feature):
-        return _deny(action, "ENTITLEMENT_MISSING", resource, trace, snap)
 
     # 7 ethical wall
     if resource.matter_id is not None and resource.matter_id in snap.walled_matters:
@@ -244,12 +252,192 @@ def authorize(principal: Principal, action: str, resource: Resource | None) -> D
     return _allow(action, sources[0][2], resource, trace, snap)
 
 
+def _principal_block(principal: Principal, *, feature: str | None = None, verb: str | None = None,
+                     capability: str | None = None, trace: list[str] | None = None) -> str | None:
+    """What stops this principal before any resource or capability is weighed.
+
+    Identity, context, membership and seat — and, once the commercial layer
+    lands, the organization's lifecycle state, its plan's feature set and its
+    access mode. Extracted so `authorize`, `authorize_capability` and
+    `principal_state` cannot drift apart: there is one copy of the rule.
+    """
+    if principal.account_status not in (None, "active"):
+        return "IDENTITY_INACTIVE"
+    context = principal.context
+    if context is None:
+        return "CONTEXT_MISMATCH"
+    lifecycle_block = _lifecycle_block(context, verb=verb, capability=capability)
+    if lifecycle_block:
+        return lifecycle_block
+    commercial = _commercial_block(context, feature=feature, verb=verb)
+    if commercial:
+        return commercial
+    if principal.personal_owner:
+        return None
+    if context.personal:
+        # Somebody else's Personal context is never reachable, by any role.
+        return "CONTEXT_MISMATCH"
+    snap = principal.snapshot
+    if snap is None or snap.membership is None:
+        return "MEMBERSHIP_REQUIRED"
+    m = snap.membership
+    if (m.get("seat_status") or "active") != "active" and m.get("status") == "active":
+        return "SEAT_INACTIVE"
+    if not _membership_valid(m, clock.now()):
+        # suspended, departed, not started yet, or past its end date
+        return "MEMBERSHIP_INACTIVE"
+    return None
+
+
+def _lifecycle_block(context, *, verb: str | None = None, capability: str | None = None) -> str | None:
+    """What the organization's own state stops.
+
+    Independent of billing and of membership. A suspended organization refuses
+    content outright, while still letting its owner read the audit trail,
+    export and lift the suspension — an owner locked out of their own
+    workspace could do none of those. An archived or terminated one keeps every
+    read verb, so the work stays readable and exportable while it is wound
+    down. Nothing here deletes anything: retention is a separate lifecycle.
+
+    With neither a verb nor a capability (the no-resource paths: corpus search,
+    the AI surfaces) the question is "may anything be done here at all?", which
+    a suspended organization answers no.
+    """
+    rules = registry.LIFECYCLE_ACCESS.get(context.lifecycle_state or "active")
+    if rules is None:
+        return "ORG_LIFECYCLE"                      # an unknown state fails closed
+    if capability is not None:
+        allowed_caps = rules["capabilities"]
+        if allowed_caps is None:
+            return None
+        return None if capability in allowed_caps else "ORG_LIFECYCLE"
+    allowed = rules["verbs"]
+    if allowed is None:
+        return None
+    if verb is None:
+        return None if allowed else "ORG_LIFECYCLE"
+    return None if verb in allowed else "ORG_LIFECYCLE"
+
+
+def _support_capability(principal: Principal, capability: str, trace: list[str]) -> Decision:
+    """What an approved support grant allows.
+
+    Only the capabilities that grant was approved for, and only the
+    administrative ones — `export.create` is deliberately absent from every
+    grant's set, so taking a copy of a customer's data is never something
+    support access quietly includes. The grant's own expiry was checked when
+    the principal was built, in the same query that found it.
+    """
+    if capability.startswith("platform."):
+        # Staff keep their own platform capabilities through their normal
+        # principal; a support principal is scoped to one customer.
+        return _deny(capability, "SUPPORT_SCOPE", None, trace)
+    if capability not in registry.CAPABILITIES:
+        return _deny(capability, "ACTION_NOT_PERMITTED", None, trace)
+    if principal.account_status not in (None, "active"):
+        return _deny(capability, "IDENTITY_INACTIVE", None, trace)
+    if capability not in principal.support_capabilities:
+        return _deny(capability, "SUPPORT_SCOPE", None, trace)
+    grant = principal.support_grant or {}
+    return _allow(capability, f"support:{grant.get('kind', 'support')}", None, trace)
+
+
+def _capability_commercial_block(principal: Principal, capability: str) -> str | None:
+    """What the plan stops an administrative capability doing.
+
+    Two rules. A capability whose allowance the plan does not include is an
+    entitlement refusal (so the answer can say "your plan does not include
+    this" rather than "you are not permitted"). And in a restricted context
+    only the capabilities that let a customer see, export and fix things keep
+    working — notably not inviting people or changing permissions.
+    """
+    context = principal.context
+    if context is None:
+        return None
+    ent = entitlements.of(context)
+    needed = registry.CAPABILITY_ALLOWANCES.get(capability)
+    if needed is not None and not ent.has_allowance(needed):
+        return "ENTITLEMENT_MISSING"
+    if ent.access_mode != "full" and capability not in registry.CAPABILITIES_WHEN_RESTRICTED:
+        return "ACCESS_FROZEN" if ent.access_mode == "frozen" else "ENTITLEMENT_READ_ONLY"
+    return None
+
+
+def _commercial_block(context, *, feature: str | None, verb: str | None) -> str | None:
+    """What the context's plan and access mode stop.
+
+    Applies to the Personal owner too — a self-serve plan is exactly that
+    path's commercial relationship. Two separate questions:
+
+    * does the plan include this feature at all (a plan change),
+    * and is the context restricted to reading (a billing state).
+
+    A restricted context keeps every read verb, so a firm whose card failed can
+    still open, read and export the work it already has. Only new work stops.
+    """
+    ent = entitlements.of(context)
+    if feature is not None and not ent.has_feature(feature):
+        return "ENTITLEMENT_MISSING"
+    if verb is not None and ent.access_mode != "full" and verb not in registry.READ_VERBS:
+        return "ACCESS_FROZEN" if ent.access_mode == "frozen" else "ENTITLEMENT_READ_ONLY"
+    return None
+
+
+def principal_state(principal: Principal) -> Decision:
+    """May this principal work in its context at all?
+
+    For the paths that have no resource row to authorize — corpus search, the
+    AI surfaces, diagnostics — so they still answer to account state,
+    membership, seat and (later) the plan, instead of to the session cookie
+    alone.
+    """
+    action = "context.use"
+    trace = [f"{principal.kind}:{principal.user_id or principal.service or principal.identity_id} {action}"]
+    if principal.kind == "anonymous":
+        return _deny(action, "AUTHENTICATION_REQUIRED", None, trace)
+    if principal.kind == "external":
+        # An external recipient reaches one shared resource, never a context.
+        return _deny(action, "CONTEXT_MISMATCH", None, trace)
+    if principal.kind == "service":
+        # Corpus workers act for the platform and have no membership to weigh.
+        return _allow(action, f"service:{principal.service}", None, trace)
+    block = _principal_block(principal, trace=trace)
+    if block:
+        return _deny(action, block, None, trace, principal.snapshot)
+    source = "ownership:personal" if principal.personal_owner else f"role:{principal.snapshot.role_key}"
+    return _allow(action, source, None, trace, principal.snapshot)
+
+
 def _state_block(resource: Resource, verb: str) -> str | None:
     state = resource.state or {}
     if resource.type == "artifact" and state.get("workflow_state") == "finalized" and verb in _FROZEN_VERBS:
         return "RESOURCE_STATE"
     if state.get("deleted") and verb != "restore":
         return "RESOURCE_NOT_FOUND"
+    # A closed or archived matter freezes its contents: the work stays readable
+    # and exportable, and stops accepting changes until it is restored. The
+    # matter row keeps its own lifecycle verbs, or nothing could reopen it.
+    if state.get("matter_status") in registry.FROZEN_MATTER_STATUSES:
+        allowed = registry.READ_VERBS | (_MATTER_LIFECYCLE_VERBS if resource.type == "matter" else {"restore"})
+        if verb not in allowed:
+            return "RESOURCE_STATE"
+
+    # Retention. `archived` keeps reading and export; `marked_for_deletion`
+    # keeps only reading and the restore that cancels it; `deleted` means the
+    # payload is gone and the row is a tombstone.
+    retention = state.get("retention_state") or "active"
+    if retention == "deleted":
+        return "RETENTION_DELETED"
+    if retention == "marked_for_deletion" and verb not in (registry.READ_VERBS | {"restore"}):
+        return "RETENTION_SCHEDULED"
+    if retention == "archived" and verb not in (registry.READ_VERBS | {"restore", "archive"}):
+        return "RESOURCE_STATE"
+
+    # A legal hold is a preservation obligation, so it blocks exactly one thing:
+    # destroying the item. Reading and exporting are unaffected — a hold must
+    # never become a way to hide evidence.
+    if state.get("legal_hold") and verb == "delete":
+        return "LEGAL_HOLD"
     return None
 
 
@@ -277,33 +465,39 @@ def effective_verbs(principal: Principal, resource: Resource | None) -> set[str]
 
 def authorize_capability(principal: Principal, capability: str) -> Decision:
     trace = [f"{principal.kind}:{principal.user_id} capability {capability}"]
+    if principal.kind == "support":
+        return _support_capability(principal, capability, trace)
     if capability.startswith("platform."):
         if capability not in registry.PLATFORM_CAPABILITIES:
             return _deny(capability, "ACTION_NOT_PERMITTED", None, trace)
         if principal.kind != "user" or not principal.platform_staff:
             return _deny(capability, "PLATFORM_STAFF_REQUIRED", None, trace)
-        if capability == "platform.settings.manage" and principal.platform_role != "admin":
+        if capability in registry.PLATFORM_ADMIN_CAPABILITIES and principal.platform_role != "admin":
+            # Staff read; admins change. Editing prices, provisioning a customer
+            # or approving support access is not a read.
             return _deny(capability, "PLATFORM_STAFF_REQUIRED", None, trace)
         return _allow(capability, f"platform:{principal.platform_role}", None, trace)
     if capability not in registry.CAPABILITIES:
         return _deny(capability, "ACTION_NOT_PERMITTED", None, trace)
     if principal.kind != "user":
         return _deny(capability, "AUTHENTICATION_REQUIRED", None, trace)
-    if principal.account_status not in (None, "active"):
-        return _deny(capability, "IDENTITY_INACTIVE", None, trace)
-    if principal.context is None:
-        return _deny(capability, "CONTEXT_MISMATCH", None, trace)
+    snap = principal.snapshot
+    # Identity, context, lifecycle and membership. The commercial part of
+    # `_principal_block` is skipped here (no feature, no verb) because a
+    # capability is administration, and administration is how a customer puts a
+    # lapsed subscription right — it is weighed separately just below.
+    block = _principal_block(principal, capability=capability, trace=trace)
+    if block:
+        return _deny(capability, block, None, trace, snap)
+    commercial = _capability_commercial_block(principal, capability)
+    if commercial:
+        return _deny(capability, commercial, None, trace, snap)
     if principal.personal_owner:
         if capability in _PERSONAL_CAPABILITIES:
             return _allow(capability, "ownership:personal", None, trace)
         return _deny(capability, "PERSONAL_CONTEXT", None, trace)
-    snap = principal.snapshot
-    if snap is None or snap.membership is None:
+    if snap is None or snap.membership is None:          # pragma: no cover - _principal_block covers it
         return _deny(capability, "MEMBERSHIP_REQUIRED", None, trace, snap)
-    if (snap.membership.get("seat_status") or "active") != "active" and snap.membership.get("status") == "active":
-        return _deny(capability, "SEAT_INACTIVE", None, trace, snap)
-    if not _membership_valid(snap.membership, clock.now()):
-        return _deny(capability, "MEMBERSHIP_INACTIVE", None, trace, snap)
     if capability == "export.create" and not snap.policy.get("export_enabled", True):
         return _deny(capability, "POLICY_DENIED", None, trace, snap)
     if capability in snap.rules.get("capabilities", ()):
@@ -361,6 +555,10 @@ def scope_sql(principal: Principal, resource_type: str, verb: str, alias: str) -
     spec = _LIST_SPECS[resource_type]
     if principal.kind != "user" or principal.context is None:
         return "FALSE", []
+    if _commercial_block(principal.context, feature=None, verb=verb):
+        # A restricted context cannot write, so no row is a candidate for a
+        # write verb. The same answer `authorize` gives, in SQL.
+        return "FALSE", []
     org = principal.context.id
     creator_col = f"{alias}.{spec['creator']}"
     # Resource state, as `_state_block` applies it per row.
@@ -369,6 +567,14 @@ def scope_sql(principal: Principal, resource_type: str, verb: str, alias: str) -
         state_sql += f" AND {alias}.workflow_state <> 'finalized'"
     if resource_type == "document" and verb != "restore":
         state_sql += f" AND {alias}.is_deleted = false"
+    # Retention, as `_state_block` applies it per row: a purged item is gone
+    # from every list, and one scheduled for deletion is readable but not
+    # workable. The matter's own state counts too, through the join below.
+    state_sql += f" AND {alias}.retention_state <> 'deleted'"
+    if verb not in (registry.READ_VERBS | {"restore"}):
+        state_sql += (f" AND {alias}.retention_state = 'active'"
+                      f" AND NOT EXISTS (SELECT 1 FROM workspace_matters rm WHERE rm.id = {alias}.matter_id"
+                      f" AND rm.retention_state <> 'active')")
     if principal.personal_owner:
         sql = f"{alias}.organization_id = %s{state_sql}"
         return sql, [org]
@@ -467,5 +673,11 @@ def _clearance_rank(principal: Principal, probe: Resource, verb: str) -> int:
     return registry.class_rank(max(clearances, key=registry.class_rank))
 
 
-def authorize_many(principal: Principal, action: str, resources: Iterable[Resource | None]) -> list[Decision]:
-    return [authorize(principal, action, r) for r in resources]
+def authorize_many(principal: Principal, pairs: Iterable[tuple[str, Resource | None]]) -> list[Decision]:
+    """Several decisions for one principal, in order.
+
+    The principal's snapshot is loaded once and reused, so a review screen
+    asking "what can this person do here?" costs one snapshot rather than one
+    per verb — and answers with the same procedure as a single request.
+    """
+    return [authorize(principal, action, resource) for action, resource in pairs]

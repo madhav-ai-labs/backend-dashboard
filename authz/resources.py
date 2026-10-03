@@ -44,11 +44,56 @@ def _uuid_or_none(value: str | None) -> str | None:
     return text if 8 <= len(text) <= 64 else None
 
 
+#: Retention states, worst last. An item is treated as the furthest along of
+#: its own state and its matter's: a document inside a matter marked for
+#: deletion is marked for deletion too.
+_RETENTION_ORDER = ("active", "archived", "marked_for_deletion", "deleted")
+
+
+def _worst_retention(row: dict) -> str:
+    own = row.get("retention_state") or "active"
+    parent = row.get("matter_retention_state") or "active"
+    return max(own, parent, key=lambda state: _RETENTION_ORDER.index(state)
+               if state in _RETENTION_ORDER else len(_RETENTION_ORDER))
+
+
+def _hold_active(row: dict) -> bool:
+    """Is a legal hold in force over this item right now?
+
+    Two sources, both already in the row: the matter's mirrored hold (every
+    resolver joins the matter, so it is free) and an item-level hold, which the
+    resolvers ask for as one EXISTS against an indexed table. The engine needs
+    both — an item-level hold that only the purge path honoured would still
+    allow the ordinary delete route to destroy held material.
+    """
+    if row.get("item_hold"):
+        return True
+    if not row.get("legal_hold_id"):
+        return False
+    until = row.get("legal_hold_until")
+    if until is None:
+        return True
+    from Backend.authz import clock
+
+    return until > clock.now()
+
+
+#: One EXISTS against `legal_hold_items`, indexed by (resource_type, resource_id).
+def _item_hold_sql(kind: str, alias: str) -> str:
+    return (f"EXISTS (SELECT 1 FROM legal_hold_items i JOIN legal_holds h ON h.id = i.hold_id "
+            f"WHERE i.resource_type = '{kind}' AND i.resource_id = {alias}.id AND h.status = 'active' "
+            f"AND (h.until IS NULL OR h.until > NOW())) AS item_hold")
+
+
 # ---------------------------------------------------------------------------
 # Matters
 # ---------------------------------------------------------------------------
 
-_MATTER_COLS = "id, matter_uid::text AS uid, organization_id, classification, status, created_by_user_id"
+_MATTER_COLS = ("id, matter_uid::text AS uid, organization_id, classification, status, created_by_user_id, "
+                "retention_state, legal_hold_id, legal_hold_until, "
+                "EXISTS (SELECT 1 FROM legal_hold_items i JOIN legal_holds h ON h.id = i.hold_id "
+                "WHERE i.resource_type = 'matter' AND i.resource_id = workspace_matters.id "
+                "AND h.status = 'active' AND (h.until IS NULL OR h.until > NOW())) AS item_hold")
 
 
 def _matter_resource(row: dict) -> Resource:
@@ -56,7 +101,11 @@ def _matter_resource(row: dict) -> Resource:
         type="matter", id=int(row["id"]), uid=row["uid"], org_id=int(row["organization_id"]),
         matter_id=int(row["id"]), feature="matter", classification=row.get("classification") or "internal",
         matter_classification=row.get("classification") or "internal",
-        created_by=row.get("created_by_user_id"), state={"matter_status": row.get("status")},
+        created_by=row.get("created_by_user_id"),
+        state={"matter_status": row.get("status"), "retention_state": row.get("retention_state"),
+               # A hold is a preservation obligation: it blocks deletion and
+               # nothing else, so it rides along rather than hiding the row.
+               "legal_hold": _hold_active(row)},
     )
 
 
@@ -85,8 +134,9 @@ def matters_by_id(ids: list[int]) -> dict[int, Resource]:
 
 def document(uid: str | None = None, *, id: int | None = None, include_deleted: bool = False) -> Resource | None:
     cols = """d.id, d.document_uid::text AS uid, d.organization_id, d.matter_id, d.feature, d.classification,
-              d.uploaded_by_user_id, d.is_deleted, m.classification AS matter_classification,
-              m.status AS matter_status"""
+              d.uploaded_by_user_id, d.is_deleted, d.retention_state, m.classification AS matter_classification,
+              m.status AS matter_status, m.legal_hold_id, m.legal_hold_until,
+              m.retention_state AS matter_retention_state, """ + _item_hold_sql("document", "d")
     base = f"SELECT {cols} FROM workspace_documents d LEFT JOIN workspace_matters m ON m.id = d.matter_id"
     if id is not None:
         row = fetch_one(base + " WHERE d.id = %s", [id])
@@ -100,14 +150,17 @@ def document(uid: str | None = None, *, id: int | None = None, include_deleted: 
         matter_id=row.get("matter_id"), feature=row.get("feature") or "documents",
         classification=row.get("classification") or "internal",
         matter_classification=row.get("matter_classification"), created_by=row.get("uploaded_by_user_id"),
-        state={"deleted": bool(row.get("is_deleted")), "matter_status": row.get("matter_status")},
+        state={"deleted": bool(row.get("is_deleted")), "matter_status": row.get("matter_status"),
+               "retention_state": _worst_retention(row), "legal_hold": _hold_active(row)},
     )
 
 
 def artifact(uid: str | None = None, *, id: int | None = None) -> Resource | None:
     cols = """a.id, a.artifact_uid::text AS uid, a.organization_id, a.matter_id, a.classification,
-              a.created_by_user_id, a.workflow_state, a.status, m.classification AS matter_classification,
-              m.status AS matter_status"""
+              a.created_by_user_id, a.workflow_state, a.status, a.retention_state,
+              m.classification AS matter_classification, m.status AS matter_status,
+              m.legal_hold_id, m.legal_hold_until, m.retention_state AS matter_retention_state,
+              """ + _item_hold_sql("artifact", "a")
     base = f"SELECT {cols} FROM workspace_artifacts a LEFT JOIN workspace_matters m ON m.id = a.matter_id"
     if id is not None:
         row = fetch_one(base + " WHERE a.id = %s", [id])
@@ -120,13 +173,16 @@ def artifact(uid: str | None = None, *, id: int | None = None) -> Resource | Non
         type="artifact", id=int(row["id"]), uid=row["uid"], org_id=int(row["organization_id"]),
         matter_id=row.get("matter_id"), feature="drafting", classification=row.get("classification") or "internal",
         matter_classification=row.get("matter_classification"), created_by=row.get("created_by_user_id"),
-        state={"workflow_state": row.get("workflow_state"), "matter_status": row.get("matter_status")},
+        state={"workflow_state": row.get("workflow_state"), "matter_status": row.get("matter_status"),
+               "retention_state": _worst_retention(row), "legal_hold": _hold_active(row)},
     )
 
 
 def session(uid: str | None = None, *, id: int | None = None) -> Resource | None:
     cols = """s.id, s.session_uid::text AS uid, s.organization_id, s.matter_id, s.classification, s.user_id,
-              m.classification AS matter_classification, m.status AS matter_status"""
+              s.retention_state, m.classification AS matter_classification, m.status AS matter_status,
+              m.legal_hold_id, m.legal_hold_until, m.retention_state AS matter_retention_state,
+              """ + _item_hold_sql("session", "s")
     base = f"SELECT {cols} FROM workspace_sessions s LEFT JOIN workspace_matters m ON m.id = s.matter_id"
     if id is not None:
         row = fetch_one(base + " WHERE s.id = %s", [id])
@@ -142,7 +198,8 @@ def session(uid: str | None = None, *, id: int | None = None) -> Resource | None
         matter_classification=row.get("matter_classification"), created_by=row.get("user_id"),
         # A research session that belongs to no matter is its author's own history.
         private_owner=row.get("user_id") if matter_id is None else None,
-        state={"matter_status": row.get("matter_status")},
+        state={"matter_status": row.get("matter_status"), "retention_state": _worst_retention(row),
+               "legal_hold": _hold_active(row)},
     )
 
 
@@ -153,7 +210,12 @@ def event(uid: str | None = None) -> Resource | None:
     row = fetch_one(
         """
         SELECT e.id, e.event_uid::text AS uid, e.organization_id, e.matter_id, e.classification,
-               e.created_by_user_id, m.classification AS matter_classification, m.status AS matter_status
+               e.created_by_user_id, e.retention_state, m.classification AS matter_classification,
+               m.status AS matter_status, m.legal_hold_id, m.legal_hold_until,
+               m.retention_state AS matter_retention_state,
+               EXISTS (SELECT 1 FROM legal_hold_items i JOIN legal_holds h ON h.id = i.hold_id
+                        WHERE i.resource_type = 'event' AND i.resource_id = e.id AND h.status = 'active'
+                          AND (h.until IS NULL OR h.until > NOW())) AS item_hold
         FROM workspace_events e LEFT JOIN workspace_matters m ON m.id = e.matter_id
         WHERE e.event_uid::text = %s
         """,
@@ -165,7 +227,8 @@ def event(uid: str | None = None) -> Resource | None:
         type="event", id=int(row["id"]), uid=row["uid"], org_id=int(row["organization_id"]),
         matter_id=row.get("matter_id"), feature="calendar", classification=row.get("classification") or "internal",
         matter_classification=row.get("matter_classification"), created_by=row.get("created_by_user_id"),
-        state={"matter_status": row.get("matter_status")},
+        state={"matter_status": row.get("matter_status"), "retention_state": _worst_retention(row),
+               "legal_hold": _hold_active(row)},
     )
 
 
