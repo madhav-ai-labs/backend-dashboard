@@ -79,10 +79,29 @@ def _document(payload: dict[str, Any], tenant: TenantContext) -> dict[str, Any] 
     return {"document_uid": document_uid, "exists": True, "storage_hash": row["storage_hash"]}
 
 
+def _authz(payload: dict[str, Any], tenant: TenantContext) -> dict[str, Any] | None:
+    """The authorization version the job was admitted under.
+
+    A job re-authorizes at start and again before it commits, so a revoked
+    permission already stops it. Recording the version makes that visible
+    afterwards: the audit trail and the job row say which state of the
+    organization's permissions the work was authorized against, which is what
+    "previously cached authorization decisions must not remain valid
+    indefinitely" needs in order to be provable rather than asserted.
+    """
+    if tenant.organization_id is None:
+        return None
+    from Backend.authz.principal import read_versions
+
+    org_version, user_version = read_versions(tenant.organization_id, tenant.user_id)
+    return {"organization": int(org_version), "user": int(user_version)}
+
+
 RESOLVERS: dict[str, Callable[[dict[str, Any], TenantContext], dict[str, Any] | None]] = {
     "case": _case,
     "artifact": _artifact,
     "document": _document,
+    "authz": _authz,
 }
 
 
@@ -101,6 +120,10 @@ def snapshot(op, payload: dict[str, Any], tenant: TenantContext) -> dict[str, An
     models = control_plane.local_models()
     return {
         "inputs": inputs,
+        # Always recorded, never compared: a permission change is handled by
+        # re-authorizing (which refuses outright), not by staleness — cancelling
+        # a job because an unrelated member's role changed would be noise.
+        "authz_version": _authz(payload, tenant),
         "model_version": models[0] if models else None,
         "pipeline_version": op.pipeline_version,
     }

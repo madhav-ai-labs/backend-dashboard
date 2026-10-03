@@ -20,12 +20,35 @@ from Backend.orchestration import cache
 from Backend.orchestration.contracts import OrchestrationError, TenantContext
 
 
+def _authz_version(organization_id: int | None, user_id: int | None = None) -> str:
+    """The organization's (and optionally the member's) authorization version.
+
+    Every cache key below carries it, so a permission, plan or policy change
+    makes the old entries unreachable immediately instead of lingering for a
+    TTL. Reading it is one indexed row that the request has already paid for.
+    """
+    from Backend.authz.principal import read_versions
+
+    if organization_id is None:
+        return "0"
+    try:
+        org_version, user_version = read_versions(int(organization_id), user_id)
+    except Exception:
+        # Fail closed: no version means no cache entry is reused.
+        import secrets as _secrets
+
+        return f"unknown-{_secrets.token_hex(4)}"
+    return f"{org_version}.{user_version}" if user_id is not None else str(org_version)
+
+
 def plan_for(organization_id: int) -> str:
     def load() -> str:
-        row = fetch_one("SELECT plan_type FROM organizations WHERE id = %s", [organization_id])
-        return (row or {}).get("plan_type") or "default"
+        row = fetch_one("SELECT COALESCE(plan_code, plan_type) AS plan FROM organizations WHERE id = %s",
+                        [organization_id])
+        return (row or {}).get("plan") or "default"
 
-    return cache.cached(cache.key("plan", tenant=organization_id), 60.0, load)
+    return cache.cached(cache.key("plan", tenant=organization_id, version=_authz_version(organization_id)),
+                        60.0, load)
 
 
 def role_for(organization_id: int, user_id: int | None) -> str | None:
@@ -45,7 +68,9 @@ def role_for(organization_id: int, user_id: int | None) -> str | None:
         )
         return (row or {}).get("role")
 
-    return cache.cached(cache.key("role", tenant=organization_id, user=user_id), cache.PERMISSION_TTL_S, load)
+    return cache.cached(cache.key("role", tenant=organization_id, user=user_id,
+                                  version=_authz_version(organization_id, user_id)),
+                        cache.PERMISSION_TTL_S, load)
 
 
 def tenant_from_request(*, matter_id: int | None = None, case_uid: str | None = None) -> TenantContext:
@@ -97,7 +122,9 @@ def identity_for(tenant: TenantContext) -> dict[str, Any]:
         return identity
 
     return dict(cache.cached(cache.key("identity", tenant=tenant.organization_id, user=tenant.user_id,
-                                       system=tenant.system), cache.PERMISSION_TTL_S, load))
+                                       system=tenant.system,
+                                       version=_authz_version(tenant.organization_id, tenant.user_id)),
+                             cache.PERMISSION_TTL_S, load))
 
 
 def principal_for(tenant: TenantContext):
@@ -142,7 +169,9 @@ def quota_limits(plan_type: str) -> list[dict[str, Any]]:
             chosen[(r["scope"], r["metric"], r["queue_class"])] = {**r, "limit_value": float(r["limit_value"])}
         return list(chosen.values())
 
-    return cache.cached(cache.key("quota_limits", tenant=plan_type), 60.0, load)
+    # Keyed by the plan rather than an organization: the rows are the plan's.
+    # A plan's limits changing is a catalogue edit, which the 60s TTL covers.
+    return cache.cached(cache.key("quota_limits", tenant=plan_type, version="plan"), 60.0, load)
 
 
 def plan_weight(plan_type: str) -> float:
@@ -195,7 +224,9 @@ def external_llm_authorization(organization_id: int) -> dict[str, Any]:
         meta = (row or {}).get("metadata") or {}
         return dict(meta.get("external_llm") or {})
 
-    return cache.cached(cache.key("external_llm", tenant=organization_id), cache.PERMISSION_TTL_S, load)
+    return cache.cached(cache.key("external_llm", tenant=organization_id,
+                                  version=_authz_version(organization_id)),
+                        cache.PERMISSION_TTL_S, load)
 
 
 def local_models() -> list[str]:

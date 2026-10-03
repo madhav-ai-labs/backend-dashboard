@@ -139,9 +139,32 @@ def statement_timeout(ms: int | None):
         _statement_timeout_ms.reset(token)
 
 
+# Work to do once the current transaction has actually committed — dropping a
+# cache entry, say. Registering it inside the transaction and running it after
+# the commit is what stops a rolled-back change from clearing a cache it never
+# made, and stops a committed one from being missed.
+_after_commit: contextvars.ContextVar[list | None] = contextvars.ContextVar("db_after_commit", default=None)
+
+
+def after_commit(fn) -> None:
+    """Run `fn` when the innermost committing `db_cursor` commits.
+
+    Outside such a block (a read, or no transaction at all) it runs at once:
+    the caller asked for work to happen after its change landed, and there is
+    no change pending.
+    """
+    hooks = _after_commit.get()
+    if hooks is None:
+        fn()
+        return
+    hooks.append(fn)
+
+
 @contextmanager
 def db_cursor(commit: bool = False):
     conn = get_connection()
+    hooks: list = []
+    token = _after_commit.set(hooks) if commit else None
     try:
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
             limit = _statement_timeout_ms.get()
@@ -158,7 +181,14 @@ def db_cursor(commit: bool = False):
         conn.rollback()
         raise
     finally:
+        if token is not None:
+            _after_commit.reset(token)
         release_connection(conn)
+    for hook in hooks:
+        try:
+            hook()
+        except Exception:                 # pragma: no cover - a cache sweep must never fail a request
+            log.debug("after-commit hook failed", exc_info=True)
 
 
 def fetch_all(sql: str, params: Sequence[Any] | None = None) -> list[dict[str, Any]]:

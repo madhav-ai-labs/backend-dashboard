@@ -171,6 +171,33 @@ def check(cur, tenant: TenantContext, *, queue_class: QueueClass, profile: Resou
     return checked
 
 
+def take_rate(cur, tenant: TenantContext, metric: str, *, scope: str = "user",
+              default_per_minute: float, cost: float = 1.0, message: str | None = None) -> None:
+    """Debit one named per-minute allowance outside a job submission.
+
+    For a path where a single human action fans out into several jobs — opening
+    a judgment queues up to nine prefetch generations — the limit belongs to
+    the action, not to each job it becomes. The limit comes from
+    `quota_limits` when the plan declares one, so it is configurable like every
+    other, and falls back to `default_per_minute`.
+    """
+    key = _scope_key(scope, tenant)
+    if key is None:
+        return
+    value = default_per_minute
+    for limit in control_plane.quota_limits(tenant.plan_type):
+        if limit["scope"] == scope and limit["metric"] == metric:
+            value = float(limit["limit_value"])
+            break
+    wait = _bucket_take(cur, f"{metric}:{key}", capacity=value, per_second=value / 60.0, cost=cost)
+    if wait is not None:
+        raise OrchestrationError(
+            "quota_exceeded", message or "Too many requests in a short time. Please try again in a moment.",
+            retry_after_s=max(1.0, wait),
+            data={"quota": QuotaCheck(scope, metric, "*", value, value).as_dict()},
+        )
+
+
 def usage(tenant: TenantContext) -> list[dict[str, Any]]:
     """Current usage against every limit, for the operations screen. Read-only."""
     from Backend.db import fetch_one

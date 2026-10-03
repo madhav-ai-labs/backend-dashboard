@@ -18,7 +18,16 @@ from typing import Any, Callable, Protocol
 
 #: Kinds whose value depends on a version of something. Building one of these
 #: keys without a version is a programming error, raised immediately.
-VERSIONED_KINDS = frozenset({"case", "case_context", "document", "artifact", "research_preset"})
+#:
+#: The authorization-adjacent kinds are here deliberately. They used to rely on
+#: a 30-second TTL alone, which meant a role change, a plan change or a revoked
+#: external-model authorization could still be served from this cache for half
+#: a minute after the engine had already stopped honouring it. Keyed by
+#: `authz_versions`, a change is visible on the very next request instead — and
+#: a call site that forgets the version now fails immediately rather than
+#: serving stale authorization.
+VERSIONED_KINDS = frozenset({"case", "case_context", "document", "artifact", "research_preset",
+                             "permissions", "role", "plan", "identity", "external_llm"})
 
 #: Kinds that must always name a tenant.
 TENANT_KINDS = frozenset({"permissions", "role", "plan", "quota_limits", "external_llm", "case",
