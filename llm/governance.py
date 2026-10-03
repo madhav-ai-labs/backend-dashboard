@@ -41,7 +41,64 @@ from typing import Any
 from Backend.config import get_settings
 
 CASE_DATA = "case_data"
+CONFIDENTIAL = "confidential"
+PRIVILEGED = "privileged"
 EXTERNAL_DEPENDENCY = "external_llm"
+
+#: A resource's classification decides which data class governs sending it
+#: outside this deployment. Before this map every transfer was declared
+#: `case_data`, so an organization that allowed case data externally had
+#: unknowingly allowed its privileged work product too.
+_DATA_CLASS_BY_CLASSIFICATION = {
+    "client_shareable": CASE_DATA,
+    "internal": CASE_DATA,
+    "confidential": CONFIDENTIAL,
+    "privileged": PRIVILEGED,
+    "highly_restricted": PRIVILEGED,
+}
+
+#: Never leaves this deployment, whatever an organization has approved.
+#: Privileged work product and anything above it is not a policy choice.
+NEVER_EXTERNAL: frozenset[str] = frozenset({PRIVILEGED})
+
+
+def data_class_for(classification: str | None) -> str:
+    """The data class governing content of this classification. Unknown
+    classifications are treated as the most restrictive, so a new tier added
+    later fails closed."""
+    if classification is None:
+        return CASE_DATA
+    return _DATA_CLASS_BY_CLASSIFICATION.get(classification, PRIVILEGED)
+
+
+def data_class_for_job(payload: dict | None) -> str:
+    """The data class for the resource a job is working on.
+
+    Resolved from the payload's own resource — never from a caller-supplied
+    label. Work with no tenant resource is corpus work, which is published
+    case law.
+    """
+    from Backend.authz import resources as res
+
+    payload = payload or {}
+    for key, resolver in (("artifact_uid", res.artifact), ("document_uid", res.document),
+                          ("matter_uid", res.matter)):
+        uid = payload.get(key)
+        if not uid:
+            continue
+        try:
+            target = resolver(uid)
+        except Exception:                                   # pragma: no cover - resolver guards its own input
+            target = None
+        if target is None:
+            continue
+        worst = max([c for c in (target.classification, target.matter_classification) if c],
+                    key=lambda c: _RANK.index(c) if c in _RANK else len(_RANK), default=None)
+        return data_class_for(worst)
+    return CASE_DATA
+
+
+_RANK = ("client_shareable", "internal", "confidential", "privileged", "highly_restricted")
 
 
 @dataclass
@@ -86,6 +143,9 @@ def status(organization_id: int, *, data_class: str = CASE_DATA) -> ExternalStat
     if auth.get("enabled") and provider and provider not in approved:
         reasons.append(f"the configured provider '{provider}' is not one this organisation approved")
     allowed = [str(c) for c in auth.get("allowed_data_classes") or []]
+    if data_class in NEVER_EXTERNAL:
+        # Not a policy question: privileged work product stays in this deployment.
+        reasons.append(f"{data_class.replace('_', ' ')} work product is never sent to an external model")
     if auth.get("enabled") and data_class not in allowed:
         reasons.append(f"this organisation has not allowed {data_class.replace('_', ' ')} to be sent externally")
     if auth.get("enabled") and not auth.get("approved_by"):

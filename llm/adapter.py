@@ -562,8 +562,12 @@ def _external_prompts(ctx: Any, system_prompt: str, user_prompt: str) -> tuple[s
 
     cost_velocity().check(ctx.tenant.organization_id)  # paid calls only
 
+    # The data class comes from the resource this job is working on, resolved
+    # from the database — so a confidential or privileged draft is governed as
+    # what it is, not as ordinary case data.
     return governance.prepare_transfer(ctx.tenant, system_prompt, user_prompt, operation=ctx.op.name,
-                                       job_id=ctx.job.get("id"))
+                                       job_id=ctx.job.get("id"),
+                                       data_class=governance.data_class_for_job(ctx.payload))
 
 
 def _no_model(reasons: list[str]) -> Exception:

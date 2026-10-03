@@ -7,6 +7,13 @@ from Backend.db import execute, fetch_all, rows_to_jsonable, table_exists, as_js
 from Backend.utils.text import normalize_query
 
 
+#: An alias or query mapping is only usable once a human has reviewed it.
+#: Unreviewed rows are text one customer's searches taught the system; the
+#: corpus is shared, so surfacing them would show one firm's phrasing of a
+#: case to every other firm.
+REVIEWED = ("approved", "auto_approved")
+
+
 def find_alias_matches(query: str, limit: int = 10) -> list[dict[str, Any]]:
     normalized = normalize_query(query)
     if not normalized:
@@ -30,13 +37,16 @@ def find_alias_matches(query: str, limit: int = 10) -> list[dict[str, Any]]:
             END AS match_type,
             NULL::text AS snippet
         FROM v_case_search_aliases v
-        WHERE v.normalized_query = fn_normalize_case_query(%s)
-           OR v.normalized_alias = fn_normalize_case_query(%s)
-           OR v.normalized_resolved_title = fn_normalize_case_query(%s)
+        WHERE (
+                 (v.normalized_query = fn_normalize_case_query(%s) AND v.query_mapping_status = ANY(%s))
+              OR (v.normalized_alias = fn_normalize_case_query(%s) AND v.alias_status = ANY(%s))
+              -- The resolved title is the judgment's own metadata, not learned text.
+              OR v.normalized_resolved_title = fn_normalize_case_query(%s)
+        )
         ORDER BY score DESC
         LIMIT %s
         """,
-        [query, query, query, query, query, limit],
+        [query, query, query, list(REVIEWED), query, list(REVIEWED), query, limit],
     )
     return rows_to_jsonable(rows)
 
@@ -51,7 +61,11 @@ def learn_opened_case(query: str, case_id: int | None, case_uid: str | None, *, 
         execute(
             """
             INSERT INTO query_case_mappings(mapping_uid, normalized_query, raw_query_example, case_id, case_uid, mapping_type, confidence, source_count, status, evidence)
-            VALUES (%s, %s, %s, %s, %s, 'user_open_signal', 0.70, %s, 'active', %s)
+            -- 'candidate' (the column's own default), never 'active': this is
+            -- one customer's raw query text, and the corpus it maps into is
+            -- shared by every tenant. It becomes usable when a reviewer
+            -- approves it, exactly like a case alias.
+            VALUES (%s, %s, %s, %s, %s, 'user_open_signal', 0.70, %s, 'candidate', %s)
             ON CONFLICT(normalized_query, case_uid) DO UPDATE SET
                 source_count = query_case_mappings.source_count + EXCLUDED.source_count,
                 confidence = LEAST(0.98, GREATEST(query_case_mappings.confidence, query_case_mappings.confidence + 0.03)),
