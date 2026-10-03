@@ -53,7 +53,13 @@ try:
             not offenders, offenders[:5])
     DOC_READERS = {"documents/service.py", "workspaces/service.py", "account/service.py", "authz/resources.py",
                    "authz/admin.py", "sharing/service.py", "sharing/external.py", "orchestration/versions.py",
-                   "admin/service.py", "scripts/authz_backfill.py", "scripts/backfill_notifications.py"}
+                   "admin/service.py", "scripts/authz_backfill.py", "scripts/backfill_notifications.py",
+                   # Counts only, for staff diagnostics under an approved grant.
+                   "support/service.py",
+                   # Retention schedules and exports read document ROWS (never
+                   # their chunks — that stays with documents/service.py), and
+                   # both authorize per item first.
+                   "retention/service.py", "exports/builder.py"}
     readers = set()
     for path in BACKEND.rglob("*.py"):
         rel = path.relative_to(BACKEND).as_posix()

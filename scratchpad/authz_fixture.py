@@ -44,7 +44,7 @@ for _stream in (sys.stdout, sys.stderr):
     except Exception:  # noqa: BLE001
         pass
 
-from Backend.db import as_jsonb, db_cursor, fetch_all, fetch_one  # noqa: E402
+from Backend.db import as_jsonb, db_cursor, fetch_all, fetch_one, to_jsonable  # noqa: E402
 
 #: Every fixture email ends with this domain; `sweep` relies on it.
 DOMAIN = "authz-fixture.madhav.test"
@@ -78,15 +78,22 @@ class Fixture:
         self.run = secrets.token_hex(4)
         self.users: list[U] = []
         self.orgs: list[Org] = []
+        self.contracts: list[int] = []
         self._closed = False
         atexit.register(self.cleanup)
 
     # -- people and contexts ---------------------------------------------------
 
-    def user(self, name: str, *, status: str = "active", password: bool = True) -> U:
+    def user(self, name: str, *, status: str = "active", password: bool = True,
+             email: str | None = None) -> U:
         from Backend.authz.principal import ensure_personal_context
 
-        email = f"{name.lower().replace(' ', '.')}.{self.run}.{secrets.token_hex(2)}@{DOMAIN}"
+        # A caller may name the address (a suite that needs "the account that
+        # did not exist a moment ago"); otherwise it is generated in the
+        # fixture's own domain so `purge` can recognise it.
+        email = (email or "").strip().lower() or             f"{name.lower().replace(' ', '.')}.{self.run}.{secrets.token_hex(2)}@{DOMAIN}"
+        if not email.endswith(f"@{DOMAIN}"):
+            raise RuntimeError(f"a fixture user must be in @{DOMAIN}, not {email!r}")
         with db_cursor(commit=True) as cur:
             cur.execute("INSERT INTO app_users (email, full_name, status, metadata) VALUES (%s, %s, %s, %s) "
                         "RETURNING id, user_uid::text AS uid",
@@ -138,6 +145,141 @@ class Fixture:
                  org.roles[role], profile_id, status, seat, starts_at, ends_at],
             )
             bump_versions(cur, f"org:{org.id}", f"user:{user.id}")
+
+    # -- the commercial layer -------------------------------------------------
+
+    def plan(self, code: str = "individual_monthly", *, provider_plan_id: str | None = None) -> dict:
+        """The seeded catalogue plan, with a provider reference for this mode.
+
+        The catalogue itself is global and shared (seeded idempotently), so the
+        fixture never creates or deletes a plan — it only ensures the provider
+        mapping a subscription needs exists.
+        """
+        from Backend.authz import plans as plan_catalogue
+        from Backend.billing import provider as provider_mod
+
+        with db_cursor(commit=True) as cur:
+            plan_catalogue.seed(cur)
+            cur.execute(
+                """
+                SELECT v.id, v.amount_paise, v.currency, v.per_seat, v.min_seats, c.plan_code
+                FROM plan_versions v JOIN plan_catalogue c ON c.id = v.plan_id
+                WHERE c.plan_code = %s AND v.status = 'active'
+                """,
+                [code],
+            )
+            version = dict(cur.fetchone())
+            cur.execute(
+                """
+                INSERT INTO plan_provider_refs (plan_version_id, provider, mode, provider_plan_id)
+                VALUES (%s, 'razorpay', %s, %s)
+                ON CONFLICT (plan_version_id, provider, mode) DO UPDATE
+                    SET provider_plan_id = EXCLUDED.provider_plan_id
+                """,
+                [version["id"], provider_mod.mode(), provider_plan_id or f"plan_fx_{code}"],
+            )
+        return version
+
+    def entitle(self, org: Org, code: str = "free", *, seats: int | None = None,
+                billing_status: str | None = "active", document: dict | None = None) -> dict:
+        """Put a context on a plan, the same way the product does."""
+        from Backend.authz import entitlements
+
+        with db_cursor(commit=True) as cur:
+            ent = entitlements.apply(cur, org.id, plan_code=code, source="platform",
+                                     reason="fixture", seats=seats, billing_status=billing_status,
+                                     document=document)
+        return ent.as_dict()
+
+    def subscription(self, org: Org, *, code: str = "individual_monthly", status: str = "active",
+                     quantity: int = 1, provider_subscription_id: str | None = None,
+                     period_days: int = 30, apply_entitlement: bool = True) -> dict:
+        """A subscription row in a chosen state, with its entitlement applied."""
+        from Backend.authz import entitlements
+        from Backend.billing import provider as provider_mod
+
+        version = self.plan(code)
+        sub_id = provider_subscription_id or f"sub_fx_{secrets.token_hex(5)}"
+        now = _now()
+        with db_cursor(commit=True) as cur:
+            cur.execute(
+                """
+                INSERT INTO billing_subscriptions (organization_id, plan_version_id, provider, mode,
+                                                   provider_subscription_id, status, quantity,
+                                                   current_period_start, current_period_end)
+                VALUES (%s, %s, 'razorpay', %s, %s, %s, %s, %s, %s)
+                RETURNING id, subscription_uid::text AS uid
+                """,
+                [org.id, version["id"], provider_mod.mode(), sub_id, status, quantity,
+                 now, now + timedelta(days=period_days)],
+            )
+            row = dict(cur.fetchone())
+            if apply_entitlement:
+                entitlements.apply(cur, org.id, plan_code=version["plan_code"],
+                                   plan_version_id=int(version["id"]), source="self_serve",
+                                   source_id=int(row["id"]), reason="fixture subscription",
+                                   billing_status=status, seats=quantity,
+                                   period_end=now + timedelta(days=period_days))
+        return {**row, "provider_subscription_id": sub_id, "plan_version_id": int(version["id"]),
+                "amount_paise": int(version["amount_paise"]), "quantity": quantity,
+                "plan_code": version["plan_code"]}
+
+    def contract(self, org: Org | None, *, name: str = "Contracted firm", status: str = "active",
+                 seat_limit: int | None = 20, features: list[str] | None = None,
+                 allowances: list[str] | None = None) -> dict:
+        """An enterprise contract, optionally not yet attached to an organization."""
+        from Backend.authz import registry
+
+        with db_cursor(commit=True) as cur:
+            cur.execute(
+                """
+                INSERT INTO commercial_contracts (organization_id, organization_name, contract_ref, status,
+                                                  seat_limit, enabled_features, enabled_allowances,
+                                                  billing_frequency, start_date)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, 'annual', CURRENT_DATE)
+                RETURNING id, contract_uid::text AS uid
+                """,
+                [org.id if org else None, f"{name} {self.run}", f"FX-{secrets.token_hex(4).upper()}", status,
+                 seat_limit, list(features or registry.FEATURES), list(allowances or registry.ALLOWANCES)],
+            )
+            row = dict(cur.fetchone())
+        self.contracts.append(int(row["id"]))
+        return row
+
+    def seat_limit(self, org: Org, limit: int | None) -> None:
+        from Backend.authz.principal import bump_versions
+
+        with db_cursor(commit=True) as cur:
+            cur.execute("UPDATE organizations SET seat_limit = %s WHERE id = %s", [limit, org.id])
+            bump_versions(cur, f"org:{org.id}")
+
+    def lifecycle(self, org: Org, state: str) -> None:
+        from Backend.authz.principal import bump_versions
+
+        with db_cursor(commit=True) as cur:
+            cur.execute("UPDATE organizations SET lifecycle_state = %s, lifecycle_changed_at = NOW() "
+                        "WHERE id = %s", [state, org.id])
+            bump_versions(cur, f"org:{org.id}")
+
+    def invitation(self, org: Org, email: str, *, role: str = "junior_lawyer", status: str = "pending",
+                   expires_in_days: float = 7) -> dict:
+        """A pending invitation — which holds a seat, so seat tests need one."""
+        import hashlib
+
+        token = secrets.token_urlsafe(24)
+        with db_cursor(commit=True) as cur:
+            cur.execute(
+                """
+                INSERT INTO org_invitations (organization_id, email, token_hash, role_id, team_ids, expires_at,
+                                             status, created_by)
+                VALUES (%s, %s, %s, %s, '{}', %s, %s, %s)
+                RETURNING id, invitation_uid::text AS uid
+                """,
+                [org.id, email.lower(), hashlib.sha256(token.encode()).hexdigest(), org.roles[role],
+                 _now() + timedelta(days=expires_in_days), status, self.owner_of(org).id],
+            )
+            row = dict(cur.fetchone())
+        return {**row, "token": token, "email": email.lower()}
 
     def set_member(self, org: Org, user: U, **fields: Any) -> None:
         from Backend.authz.principal import bump_versions
@@ -384,13 +526,17 @@ class Fixture:
         if self._closed:
             return
         self._closed = True
-        purge(user_ids=[u.id for u in self.users], org_ids=[o.id for o in self.orgs], run=self.run)
+        purge(user_ids=[u.id for u in self.users], org_ids=[o.id for o in self.orgs], run=self.run,
+              contract_ids=list(self.contracts))
+        from Backend.authz.entitlements import clear_cache as clear_entitlements
         from Backend.authz.principal import clear_cache
 
         clear_cache()
+        clear_entitlements()
 
 
-def purge(*, user_ids: list[int], org_ids: list[int], run: str | None) -> dict:
+def purge(*, user_ids: list[int], org_ids: list[int], run: str | None,
+          contract_ids: list[int] | None = None) -> dict:
     """Remove fixture users, their Personal contexts, fixture firms and every
     row hanging off them. Refuses to touch anything that is not a fixture."""
     if user_ids:
@@ -454,6 +600,51 @@ def purge(*, user_ids: list[int], org_ids: list[int], run: str | None) -> dict:
         cur.execute("DELETE FROM external_identities WHERE id = ANY(%s)", [identities])
         cur.execute("DELETE FROM outbound_messages WHERE organization_id = ANY(%s) OR recipient LIKE %s",
                     [orgs, f"%.{run}.%@{DOMAIN}" if run else f"%@{DOMAIN}"])
+        # The commercial layer, before the organization cascade. The plan
+        # catalogue itself is global and seeded, so it is never purged — only
+        # what a fixture run attached to its own organizations.
+        cur.execute("SELECT id FROM billing_subscriptions WHERE organization_id = ANY(%s)", [orgs])
+        sub_ids = [int(r["id"]) for r in cur.fetchall()]
+        cur.execute("DELETE FROM billing_events WHERE subscription_id = ANY(%s) "
+                    "OR (%s IS NOT NULL AND provider_event_id LIKE %s)",
+                    [sub_ids, run, f"%{run}%"])
+        cur.execute("DELETE FROM billing_payments WHERE organization_id = ANY(%s) OR subscription_id = ANY(%s)",
+                    [orgs, sub_ids])
+        cur.execute("DELETE FROM billing_subscriptions WHERE organization_id = ANY(%s)", [orgs])
+        cur.execute("DELETE FROM billing_customers WHERE organization_id = ANY(%s)", [orgs])
+        # A contract can exist before its organization does (that is what
+        # provisioning reads), so it is also matched by the run stamped into
+        # its name — otherwise an unattached one outlives the purge and trips
+        # every later suite's leftovers check.
+        contract_where = "organization_id = ANY(%s) OR id = ANY(%s) OR organization_name LIKE %s"
+        contract_params = [orgs, contract_ids or [-1], f"%{run}%" if run else "::none::"]
+        cur.execute(f"DELETE FROM contract_events WHERE contract_id IN "
+                    f"(SELECT id FROM commercial_contracts WHERE {contract_where})", contract_params)
+        cur.execute(f"DELETE FROM commercial_contracts WHERE {contract_where}", contract_params)
+        cur.execute("DELETE FROM enterprise_enquiries WHERE organization_id = ANY(%s) OR requested_by = ANY(%s)",
+                    [orgs, user_ids])
+        cur.execute("SELECT id FROM provisioning_runs WHERE organization_id = ANY(%s) OR requested_by = ANY(%s)",
+                    [orgs, user_ids])
+        run_ids = [int(r["id"]) for r in cur.fetchall()]
+        cur.execute("DELETE FROM provisioning_items WHERE run_id = ANY(%s)", [run_ids])
+        cur.execute("DELETE FROM provisioning_steps WHERE run_id = ANY(%s)", [run_ids])
+        cur.execute("DELETE FROM provisioning_runs WHERE id = ANY(%s)", [run_ids])
+        # Support access, retention and holds, before the organization cascade.
+        cur.execute("SELECT id FROM support_grants WHERE organization_id = ANY(%s) OR requested_by = ANY(%s)",
+                    [orgs, user_ids])
+        support_ids = [int(r["id"]) for r in cur.fetchall()]
+        cur.execute("DELETE FROM support_access_events WHERE grant_id = ANY(%s)", [support_ids])
+        cur.execute("DELETE FROM support_grants WHERE id = ANY(%s)", [support_ids])
+        cur.execute("DELETE FROM legal_hold_items WHERE hold_id IN "
+                    "(SELECT id FROM legal_holds WHERE organization_id = ANY(%s))", [orgs])
+        cur.execute("UPDATE workspace_matters SET legal_hold_id = NULL, legal_hold_until = NULL "
+                    "WHERE organization_id = ANY(%s)", [orgs])
+        cur.execute("DELETE FROM legal_holds WHERE organization_id = ANY(%s)", [orgs])
+        cur.execute("DELETE FROM retention_states WHERE organization_id = ANY(%s)", [orgs])
+        cur.execute("DELETE FROM purge_tombstones WHERE organization_id = ANY(%s)", [orgs])
+        cur.execute("DELETE FROM org_entitlement_versions WHERE organization_id = ANY(%s)", [orgs])
+        cur.execute("DELETE FROM org_entitlements WHERE organization_id = ANY(%s)", [orgs])
+        cur.execute("DELETE FROM notification_reads WHERE user_id = ANY(%s)", [user_ids])
         cur.execute("DELETE FROM platform_staff WHERE user_id = ANY(%s)", [user_ids])
         cur.execute("DELETE FROM authz_versions WHERE scope = ANY(%s)",
                     [[f"org:{o}" for o in orgs] + [f"user:{u}" for u in user_ids]])
@@ -485,6 +676,27 @@ def sweep() -> dict:
 def leftovers() -> dict:
     return {
         "users": fetch_one("SELECT count(*) AS n FROM app_users WHERE email LIKE %s", [f"%@{DOMAIN}"])["n"],
+        # The commercial rows a fixture run can leave behind. Each is matched by
+        # the fixture's own prefix, so real customer data is never counted here.
+        "subscriptions": fetch_one(
+            "SELECT count(*) AS n FROM billing_subscriptions WHERE provider_subscription_id LIKE %s",
+            ["sub_fx_%"])["n"],
+        "contracts": fetch_one(
+            "SELECT count(*) AS n FROM commercial_contracts WHERE contract_ref LIKE %s", ["FX-%"])["n"],
+        "provisioning": fetch_one(
+            "SELECT count(*) AS n FROM provisioning_runs WHERE idempotency_key LIKE %s", ["fx-%"])["n"],
+        "support_grants": fetch_one(
+            "SELECT count(*) AS n FROM support_grants g JOIN app_users u ON u.id = g.requested_by "
+            "WHERE u.email LIKE %s", [f"%@{DOMAIN}"])["n"],
+        "legal_holds": fetch_one(
+            "SELECT count(*) AS n FROM legal_holds h JOIN app_users u ON u.id = h.placed_by "
+            "WHERE u.email LIKE %s", [f"%@{DOMAIN}"])["n"],
+        "retention_rows": fetch_one(
+            "SELECT count(*) AS n FROM retention_states r JOIN app_users u ON u.id = r.scheduled_by "
+            "WHERE u.email LIKE %s", [f"%@{DOMAIN}"])["n"],
+        "billing_events": fetch_one(
+            "SELECT count(*) AS n FROM billing_events WHERE provider_event_id LIKE %s",
+            ["evt_fx_%"])["n"],
         "identities": fetch_one("SELECT count(*) AS n FROM external_identities WHERE email_normalized LIKE %s",
                                 [f"%@{DOMAIN}"])["n"],
         "messages": fetch_one("SELECT count(*) AS n FROM outbound_messages WHERE recipient LIKE %s",
@@ -597,6 +809,224 @@ def seed_ui() -> dict:
     }
 
 
+def seed_commercial() -> dict:
+    """A commercial scenario for the browser suites, left until `purge <run>`.
+
+    * **Chambers Billing** (alice, owner) — a firm on `firm_trial` with room to
+      grow, so the billing and seats screens have something true to show.
+    * **Chambers Full** (fiona, owner) — every seat taken, so the ceiling notice
+      is real rather than mocked.
+    * **Chambers Restricted** (rhea, owner) — read-only because its subscription
+      is suspended. This is the case the whole limit policy exists for: the work
+      is all there, reading and export still work, new work is blocked.
+    * **pat** — Personal-only on `free`, with the provider reference an upgrade
+      needs, so a plan can actually be started against the fake provider.
+    * **staffone / stafftwo** — two platform admins, because nobody may approve
+      their own support request.
+    * a **failed provisioning run** against a contract still in `draft`, so the
+      console's Resume has something to resume once the contract is signed.
+    """
+    fx = Fixture()
+    fx._closed = True              # the browser suite purges explicitly
+
+    alice, fiona, rhea, pat, staffone, stafftwo = (
+        fx.user(n) for n in ("Alice", "Fiona", "Rhea", "Pat", "Staffone", "Stafftwo"))
+    fx.platform_staff(staffone, role="admin")
+    fx.platform_staff(stafftwo, role="admin")
+
+    billing_firm = fx.firm("Chambers Billing", owner=alice)
+    fx.member(billing_firm, fiona, "partner")
+    fx.matter(billing_firm, alice, "Sharma v State")
+    fx.entitle(billing_firm, "firm_trial")
+
+    full_firm = fx.firm("Chambers Full", owner=fiona)
+    fx.member(full_firm, rhea, "junior_lawyer")
+    fx.entitle(full_firm, "firm_trial")
+    fx.seat_limit(full_firm, 2)    # exactly the two people in it
+
+    restricted = fx.firm("Chambers Restricted", owner=rhea)
+    fx.matter(restricted, rhea, "Preserved matter")
+    # A suspended subscription is what puts a workspace into read_only: the
+    # entitlement is re-derived from the billing status, never set by hand.
+    restricted_sub = fx.subscription(restricted, code="firm_monthly", status="suspended")
+
+    # Personal: on `free`, with a provider plan reference so an upgrade has
+    # something to charge against (the fake provider, in test mode).
+    personal_plan = fx.plan("individual_monthly")
+
+    draft_contract = fx.contract(None, name="Unsigned Chambers", status="draft", seat_limit=5)
+    run = None
+    try:
+        from Backend.provisioning import service as provisioning
+
+        run = provisioning.start(
+            fx.principal(staffone, None), kind="enterprise_org",
+            idempotency_key=f"fx-{fx.run}-console",
+            input_data={"contract_uid": draft_contract["uid"], "primary_admin_email": alice.email,
+                        "organization_name": f"Unsigned Chambers {fx.run}"},
+        )
+    except Exception as exc:                    # noqa: BLE001 - reported to the suite
+        run = {"error": str(exc)}
+
+    users = {"alice": alice, "fiona": fiona, "rhea": rhea, "pat": pat,
+             "staffone": staffone, "stafftwo": stafftwo}
+    orgs = {"alice": billing_firm, "fiona": full_firm, "rhea": restricted}
+    return {
+        "run": fx.run,
+        "billing_firm": {"uid": billing_firm.uid, "name": billing_firm.name},
+        "full_firm": {"uid": full_firm.uid, "name": full_firm.name},
+        "restricted": {"uid": restricted.uid, "name": restricted.name,
+                       "subscription": restricted_sub["uid"]},
+        "personal_plan": {"code": personal_plan["plan_code"],
+                          "amount_paise": int(personal_plan["amount_paise"])},
+        "contract": draft_contract,
+        "provisioning_run": run,
+        "users": {k: {"uid": u.uid, "email": u.email, "name": u.name, "personal_uid": u.personal_uid,
+                      "password": PASSWORD,
+                      "token": Fixture.login(u, orgs.get(k)), "personal_token": Fixture.login(u)}
+                  for k, u in users.items()},
+    }
+
+
+def pending_subscription(user_uid: str, org_uid: str, plan_code: str = "individual_monthly") -> dict:
+    """Start a subscription the way the product does, and leave it unpaid.
+
+    Through `billing.service.start_subscription` against the fake provider, so
+    what the forged-callback test tries to activate is a real subscription in a
+    real `pending_payment` state — not a row written by the fixture.
+    """
+    from Backend.authz import contexts
+    from Backend.authz.principal import user_principal
+    from Backend.billing import service as billing
+
+    user = fetch_one("SELECT id FROM app_users WHERE user_uid::text = %s", [user_uid])
+    org = contexts.context_by_uid(org_uid)
+    if user is None or org is None:
+        raise SystemExit("no such user or organization")
+    plan = Fixture.__new__(Fixture)              # only `plan` is needed; no run is created
+    Fixture.plan(plan, plan_code)
+    p = user_principal(int(user["id"]), int(org["id"]))
+    return billing.start_subscription(p, plan_code=plan_code, quantity=1)
+
+
+def matters_of(org_uid: str) -> dict:
+    """The matter uids in one organization, so a suite can open a real one."""
+    rows = fetch_all(
+        "SELECT m.matter_uid::text AS uid, m.title FROM workspace_matters m "
+        "JOIN organizations o ON o.id = m.organization_id WHERE o.org_uid::text = %s ORDER BY m.id",
+        [org_uid])
+    return {"uids": [r["uid"] for r in rows], "titles": [r["title"] for r in rows]}
+
+
+def provisioning_runs() -> dict:
+    """How many provisioning runs exist. A dry run must not change this."""
+    row = fetch_one("SELECT count(*) AS runs, count(*) FILTER (WHERE dry_run) AS dry FROM provisioning_runs")
+    return to_jsonable(dict(row))
+
+
+def provisioning_run(uid: str) -> dict:
+    """One run's state, and the two things a resume must not do: create a second
+    run for the same key, or a second organization."""
+    run = fetch_one(
+        "SELECT id, status, kind, idempotency_key, organization_id, error FROM provisioning_runs "
+        "WHERE run_uid::text = %s", [uid])
+    if run is None:
+        return {"status": None}
+    run = dict(run)
+    run_id = run.pop("id")
+    steps = fetch_all("SELECT step, status FROM provisioning_steps WHERE run_id = %s ORDER BY position",
+                      [run_id])
+    return to_jsonable({
+        **run,
+        "steps": {r["step"]: r["status"] for r in steps},
+        "runs_for_key": fetch_one(
+            "SELECT count(*) AS n FROM provisioning_runs WHERE kind = %s AND idempotency_key = %s "
+            "AND dry_run = false", [run["kind"], run["idempotency_key"]])["n"],
+        "organizations_for_run": 0 if run["organization_id"] is None else fetch_one(
+            "SELECT count(*) AS n FROM organizations WHERE id = %s", [run["organization_id"]])["n"],
+    })
+
+
+def support_grants(org_uid: str) -> dict:
+    """Every grant against one workspace, plus what the customer was told.
+
+    `all_expire` is the assertion that matters: no grant may be open-ended.
+    """
+    rows = fetch_all(
+        """
+        SELECT g.status, g.kind, g.expires_at, g.review_required, g.reviewed_at,
+               g.requested_by, g.approved_by
+        FROM support_grants g JOIN organizations o ON o.id = g.organization_id
+        WHERE o.org_uid::text = %s ORDER BY g.created_at
+        """,
+        [org_uid],
+    )
+    notices = fetch_one(
+        "SELECT count(*) AS n FROM notifications n JOIN organizations o ON o.id = n.organization_id "
+        "WHERE o.org_uid::text = %s AND n.type = 'security'", [org_uid])
+    return to_jsonable({
+        "statuses": [r["status"] for r in rows],
+        "kinds": [r["kind"] for r in rows],
+        "all_expire": all(r["expires_at"] is not None for r in rows) if rows else False,
+        "self_approved": any(r["approved_by"] is not None and r["approved_by"] == r["requested_by"]
+                             for r in rows),
+        "awaiting_review": sum(1 for r in rows if r["review_required"] and r["reviewed_at"] is None),
+        "customer_notices": int(notices["n"]),
+    })
+
+
+def members_of(org_uid: str) -> dict:
+    """Membership counts for one organization, read from the database.
+
+    So a suite can assert "nobody was removed" against the truth rather than
+    against the screen that just reported it.
+    """
+    row = fetch_one(
+        """
+        SELECT count(*) AS members,
+               count(*) FILTER (WHERE m.status = 'active') AS active,
+               count(*) FILTER (WHERE m.status = 'suspended') AS suspended,
+               count(*) FILTER (WHERE COALESCE(m.seat_status, 'active') = 'active') AS holding_seats
+        FROM organization_members m JOIN organizations o ON o.id = m.organization_id
+        WHERE o.org_uid::text = %s AND m.status IN ('active', 'suspended')
+        """,
+        [org_uid],
+    )
+    return to_jsonable(dict(row)) if row else {"members": 0}
+
+
+def subscription_status(uid: str) -> dict:
+    """What the database holds for one subscription, and the access it bought.
+
+    Read here rather than in the browser on purpose: a suite that has patched
+    `window.fetch` cannot be allowed to ask the page what happened.
+    """
+    row = fetch_one(
+        """
+        SELECT s.status, s.quantity, s.current_period_end,
+               o.org_uid::text AS organization_uid,
+               COALESCE(e.access_mode, o.access_mode, 'full') AS access_mode,
+               COALESCE(e.plan_code, o.plan_code) AS plan_code,
+               (SELECT count(*) FROM billing_payments p WHERE p.subscription_id = s.id
+                  AND p.status = 'captured') AS captured
+        FROM billing_subscriptions s
+        JOIN organizations o ON o.id = s.organization_id
+        LEFT JOIN org_entitlements e ON e.organization_id = s.organization_id
+        WHERE s.subscription_uid::text = %s
+        """,
+        [uid],
+    )
+    return to_jsonable(dict(row)) if row else {"status": None}
+
+
+def sign_contract(uid: str) -> dict:
+    """Move a fixture contract to `contracted`, so a failed run can resume."""
+    with db_cursor(commit=True) as cur:
+        cur.execute("UPDATE commercial_contracts SET status = 'contracted' WHERE contract_uid::text = %s",
+                    [uid])
+        return {"uid": uid, "status": "contracted", "changed": cur.rowcount}
+
+
 def seed_external() -> dict:
     """Three recipients for the external-viewer browser suite: a view-only
     document share, a view+comment draft share (revoked mid-suite), and a draft
@@ -676,6 +1106,24 @@ if __name__ == "__main__":
         print(json.dumps(leftovers()))
     elif command == "seed-ui":
         print(json.dumps(seed_ui()))
+    elif command == "seed-commercial":
+        print(json.dumps(seed_commercial()))
+    elif command == "pending-subscription":
+        print(json.dumps(pending_subscription(sys.argv[2], sys.argv[3])))
+    elif command == "matters":
+        print(json.dumps(matters_of(sys.argv[2])))
+    elif command == "provisioning-runs":
+        print(json.dumps(provisioning_runs()))
+    elif command == "provisioning-run":
+        print(json.dumps(provisioning_run(sys.argv[2])))
+    elif command == "support-grants":
+        print(json.dumps(support_grants(sys.argv[2])))
+    elif command == "members":
+        print(json.dumps(members_of(sys.argv[2])))
+    elif command == "subscription-status":
+        print(json.dumps(subscription_status(sys.argv[2])))
+    elif command == "sign-contract":
+        print(json.dumps(sign_contract(sys.argv[2])))
     elif command == "seed-external":
         print(json.dumps(seed_external()))
     elif command == "revoke-share":
