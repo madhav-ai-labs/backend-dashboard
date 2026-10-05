@@ -57,7 +57,14 @@ def create_workspace(title: str, description: str | None = None, court_name: str
     return created
 
 
-def list_workspaces(status: str | None = None, limit: int = 50, offset: int = 0) -> list[dict[str, Any]]:
+#: What `include=` may ask `list_workspaces` to add. Opt-in, because the matter
+#: list is also what the nav badge and every picker reads, and none of them
+#: should pay for a projection one screen wants.
+LIST_INCLUDES = ("document_count",)
+
+
+def list_workspaces(status: str | None = None, limit: int = 50, offset: int = 0,
+                    include: tuple[str, ...] | list[str] = ()) -> list[dict[str, Any]]:
     """The matters the caller may open in this context — never "all, then hide"."""
     ctx = get_current_context()
     visible, visible_params = _visible_filter()
@@ -88,6 +95,15 @@ def list_workspaces(status: str | None = None, limit: int = 50, offset: int = 0)
         row["metadata"] = {k: v for k, v in meta.items()
                            if m is not None and engine.authorize(p, "section.view", res.section(m, k)).allowed}
         out.append(row)
+    if "document_count" in include and out:
+        # One grouped query for the whole page, not one per matter. Imported
+        # here because `documents.service` pulls the parser and the chunker in
+        # with it, and the matter list must not carry that at import time.
+        from Backend.documents.service import count_documents_by_matter
+
+        counts = count_documents_by_matter([r["matter_uid"] for r in out])
+        for row in out:
+            row["document_count"] = counts.get(row["matter_uid"], 0)
     return out
 
 

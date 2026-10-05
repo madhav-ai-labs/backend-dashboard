@@ -273,6 +273,36 @@ def count_documents(matter_uid: str | None = None, feature: str | None = None) -
     return {"count": sum(by_type.values()), "by_type": by_type}
 
 
+def count_documents_by_matter(matter_uids: list[str]) -> dict[str, int]:
+    """How many readable documents each of these matters holds, in one query.
+
+    The Dashboard needs a number per matter, and asking for it a matter at a
+    time was one request each. The predicate here is the same `guard.scope`
+    + `is_deleted` pair `_document_filters` builds, so a per-matter count can
+    never include a document the caller may not read -- it is the single-matter
+    count, grouped.
+
+    A matter with nothing readable in it is absent from the result; callers
+    report it as 0 rather than as unknown.
+    """
+    uids = [u for u in dict.fromkeys(matter_uids) if u]
+    if not uids:
+        return {}
+    where, params = guard.scope("document", "view", "d")
+    params = [*params, uids]
+    rows = fetch_all(
+        f"""
+        SELECT m.matter_uid::text AS matter_uid, COUNT(*) AS count
+        FROM workspace_documents d
+        JOIN workspace_matters m ON m.id = d.matter_id
+        WHERE {where} AND d.is_deleted = false AND m.matter_uid::text = ANY(%s)
+        GROUP BY 1
+        """,
+        params,
+    )
+    return {str(r["matter_uid"]): int(r["count"]) for r in rows}
+
+
 def list_documents(matter_uid: str | None = None, limit: int = 50, offset: int = 0,
                    feature: str | None = None) -> list[dict[str, Any]]:
     where, params = _document_filters(matter_uid, feature)

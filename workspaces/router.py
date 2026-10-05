@@ -5,7 +5,7 @@ from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
 
 from Backend.authz import guard, registry, resources as res
-from Backend.workspaces.service import add_section_item, create_workspace, delete_workspace, get_workspace_detail, count_workspaces, get_workspace_sections, list_practice_items, list_practice_tasks, list_workspaces, readable_workspace, update_workspace_fields, update_workspace_metadata
+from Backend.workspaces.service import LIST_INCLUDES, add_section_item, create_workspace, delete_workspace, get_workspace_detail, count_workspaces, get_workspace_sections, list_practice_items, list_practice_tasks, list_workspaces, readable_workspace, update_workspace_fields, update_workspace_metadata
 from Backend.workspaces import practice
 from Backend.workspaces.worklist import (
     WorklistError,
@@ -84,6 +84,7 @@ def list_(
     limit: int = Query(50, ge=1, le=100),
     offset: int = Query(0, ge=0),
     count_only: bool = Query(False, description="Return only {'count': n}, with no rows and no limit"),
+    include: str | None = Query(None, description="Comma-separated extras: document_count"),
 ):
     """
     Matters the caller may open in this context.
@@ -91,10 +92,17 @@ def list_(
     `count_only` exists because a nav badge needs a number, not rows: the list is
     capped at 100, so counting the rows gave a floor rather than a count, and it
     transferred every matter's whole `metadata` blob to produce one integer.
+
+    `include=document_count` adds each matter's readable document count, so a
+    dashboard showing six matters makes one request instead of seven. It is
+    opt-in: an unknown name is ignored, and a caller that does not ask pays
+    nothing.
     """
     if count_only:
         return {"count": count_workspaces(status)}
-    return {"results": list_workspaces(status, limit, offset)}
+    asked = [name.strip() for name in (include or "").split(",")]
+    extras = tuple(name for name in asked if name in LIST_INCLUDES)
+    return {"results": list_workspaces(status, limit, offset, extras)}
 
 
 @router.get("/tasks")
