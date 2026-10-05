@@ -106,6 +106,16 @@ try:
     s.check("a forged context hint is ignored: the session's own context stays, never the other firm",
             forged_ctx.get("/contexts").json()["active"]["uid"] == firm_b.uid)
     s.check("…so the other firm's matter stays hidden", st(forged_ctx.get(f"/workspaces/{m1.uid}")) == 404)
+    # The streaming search routes are new POST endpoints in a default-deny app.
+    # They must answer to the session middleware exactly as the blocking routes
+    # they mirror do -- a stream that started before the guard ran would be a
+    # second path to the same heavy work.
+    for path in ("/search/normal", "/search/research", "/boolean/search"):
+        s.check(f"anonymous: {path} and {path}/stream refuse alike",
+                st(anon.post(path, json={"query": "x"})) == 401
+                and st(anon.post(f"{path}/stream", json={"query": "x"})) == 401,
+                (st(anon.post(path, json={"query": "x"})),
+                 st(anon.post(f"{path}/stream", json={"query": "x"}))))
     fx.set_member(firm_a, frank, status="suspended")
     F = api.as_user(frank, firm_a)
     s.check("a suspended member lands in Personal", F.get("/contexts").json()["active"]["uid"] == frank.personal_uid)
@@ -206,6 +216,25 @@ try:
     s.check("…and absent from others' lists", sess_bob.uid not in {
         x["session_uid"] for x in A.get("/sessions").json()["results"]})
     s.check("…and its messages", st(A.get(f"/sessions/{sess_bob.uid}/messages")) == 404)
+    # `session_type` is named after the column it filters. The Research history
+    # screen was asking for `?mode=research`, which FastAPI drops in silence, so
+    # it received every session type and could not tell it had not filtered.
+    own = B.get("/sessions?session_type=research").json()["results"]
+    s.check("a session type filter keeps the sessions of that type",
+            sess_bob.uid in {x["session_uid"] for x in own}, len(own))
+    s.check("…and excludes the others",
+            all(x["session_type"] == "research" for x in own),
+            sorted({x["session_type"] for x in own}))
+    s.check("an unknown type returns nothing rather than everything",
+            B.get("/sessions?session_type=not-a-type").json()["results"] == [])
+    s.check("the filtered count agrees with the filtered list",
+            B.get("/sessions?session_type=research&count_only=true").json()["count"] == len(own))
+    s.check("…and never exceeds the unfiltered count",
+            B.get("/sessions?session_type=research&count_only=true").json()["count"]
+            <= B.get("/sessions?count_only=true").json()["count"])
+    s.check("filtering is not a way round the scope: another's session stays hidden",
+            sess_bob.uid not in {x["session_uid"] for x in
+                                 A.get("/sessions?session_type=research").json()["results"]})
     s.check("the firm calendar is shared for reading", st(B.get(f"/events/{ev_gina.uid}")) == 200)
     s.check("…but only its author edits an entry",
             st(B.patch(f"/events/{ev_gina.uid}", json={"title": "x"})) == 403 and

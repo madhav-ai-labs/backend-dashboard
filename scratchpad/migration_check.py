@@ -18,6 +18,8 @@ routing, not the features. Self-cleaning.
 """
 from __future__ import annotations
 
+import re
+
 import ast
 import json
 
@@ -213,6 +215,17 @@ try:
         expect("POST /search/research", "post", "/search/research", "search.research", "heavy", "attached", json={"query": "bail"})
         expect("POST /boolean/search", "post", "/boolean/search", "search.boolean", "heavy", "attached", json={"query": "bail AND cruelty"})
         expect("POST /chat", "post", "/chat", "search.chat", "heavy", "attached", json={"query": "bail", "mode": "normal"})
+        # The streaming search routes are a new VIEW of the same operations, so
+        # each must still create exactly one job of the operation that already
+        # existed. A stream route that registered its own would have its own
+        # authorize hook and its own quota -- a second path to the same work.
+        # Phase reporting is asserted in `search_stream_check`, against the real
+        # search -- `run_search` is stubbed here, so a stub that ignores
+        # `on_phase` would make any assertion about stages meaningless.
+        expect("POST /search/research/stream", "post", "/search/research/stream", "search.research",
+               "heavy", "attached", json={"query": "bail"})
+        expect("POST /boolean/search/stream", "post", "/boolean/search/stream", "search.boolean",
+               "heavy", "attached", json={"query": "bail AND cruelty"})
 
         draft_request = {"draft_type": "bail_regular", "title": "Migration check draft",
                          "instructions": "Regular bail for the applicant.", "use_evidence": False}

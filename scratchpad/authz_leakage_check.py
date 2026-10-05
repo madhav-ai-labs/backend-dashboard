@@ -119,6 +119,46 @@ try:
     s.check("matter counts follow access", C.get("/workspaces?count_only=true").json()["count"] == 1)
     s.check("another firm counts none of it", E.get("/artifacts?count_only=true").json()["count"] == 0)
 
+    # `include=document_count` is one grouped query standing in for one
+    # `?count_only=true&matter_uid=` request per matter. It therefore has to
+    # agree with the request it replaces, matter for matter, for every caller --
+    # a projection that counts rows the list itself would not show is a leak
+    # that no amount of frontend care can undo.
+    for who, label in ((B, "the junior"), (C, "the intern")):
+        listed = who.get("/workspaces?include=document_count").json()["results"]
+        s.check(f"{label}'s matter list carries a count for every matter it shows",
+                all("document_count" in row for row in listed),
+                [sorted(r) for r in listed[:1]])
+        mismatched = []
+        for row in listed:
+            uid = row["matter_uid"]
+            alone = who.get(f"/documents?count_only=true&matter_uid={uid}").json()["count"]
+            if int(row["document_count"]) != int(alone):
+                mismatched.append((uid, row["document_count"], alone))
+        s.check(f"…and each one equals what {label} counts for that matter alone",
+                not mismatched, mismatched)
+
+    # The other direction: asking for the projection must not change WHICH
+    # matters come back. It is built from the rows the list already returned, so
+    # a join that widened or narrowed the list would show up here.
+    for who, label in ((B, "the junior"), (C, "the intern"), (E, "another firm")):
+        plain_uids = [r["matter_uid"] for r in who.get("/workspaces").json()["results"]]
+        counted_uids = [r["matter_uid"] for r in
+                        who.get("/workspaces?include=document_count").json()["results"]]
+        s.check(f"asking for counts does not change what {label} can list",
+                plain_uids == counted_uids, (plain_uids, counted_uids))
+    s.check("another firm's list is empty, so there is nothing to count",
+            E.get("/workspaces?include=document_count").json()["results"] == [])
+
+    # An unknown include is ignored rather than guessed at, so a typo cannot
+    # quietly turn a projection on or off.
+    plain = B.get("/workspaces").json()["results"]
+    s.check("a caller that does not ask gets no count",
+            all("document_count" not in row for row in plain))
+    s.check("an unknown include name is ignored",
+            all("document_count" not in row
+                for row in B.get("/workspaces?include=client_name_please").json()["results"]))
+
     # ------------------------------------------------------------ notifications
     s.section("notifications")
     from Backend.notifications import service as notes
