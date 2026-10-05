@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Callable
 
 from Backend.boolean.parser import BooleanQueryError, to_postgres_tsquery
 from Backend.db import fetch_all, rows_to_jsonable
@@ -9,7 +9,27 @@ from Backend.search.search_filters import build_case_filter_sql
 from Backend.utils.text import short_snippet
 
 
-def boolean_search(query: str, filters: SearchFilters | None = None, limit: int = 20, offset: int = 0) -> dict[str, Any]:
+def boolean_search(query: str, filters: SearchFilters | None = None, limit: int = 20, offset: int = 0,
+                   on_phase: Callable[[str], None] | None = None) -> dict[str, Any]:
+    """One boolean search over cases and paragraphs.
+
+    Unlike the research search, this is genuinely ONE statement: the union of
+    `case_hits` and `para_hits` is issued once, and the whole of a broad query's
+    ~116 s is spent inside it. So there are only three phases, and the middle one
+    is the entire search.
+
+    That has a consequence worth stating where it is visible: a caller passing
+    `JobContext.stage` as `on_phase` gets cancellation points either side of the
+    query but NOT inside it. A Stop pressed while `searching` is reported is
+    recorded and honoured, but it cannot free the database slot until the
+    statement finishes or the statement timeout ends it. Do not offer a Stop
+    here that claims otherwise.
+    """
+    def phase(name: str) -> None:
+        if on_phase is not None:
+            on_phase(name)
+
+    phase("parse")
     try:
         tsquery, terms = to_postgres_tsquery(query)
     except BooleanQueryError as exc:
@@ -22,6 +42,7 @@ def boolean_search(query: str, filters: SearchFilters | None = None, limit: int 
             "warnings": [str(exc)],
         }
 
+    phase("searching")
     case_filter_sql, case_filter_params = build_case_filter_sql(filters, "c")
     para_filter_sql, para_filter_params = build_case_filter_sql(filters, "c")
 
@@ -100,6 +121,7 @@ def boolean_search(query: str, filters: SearchFilters | None = None, limit: int 
             "warnings": [f"Boolean query could not be executed safely: {exc}"],
         }
 
+    phase("snippets")
     out = []
     for r in rows_to_jsonable(rows):
         r["snippet"] = short_snippet(r.get("snippet"))

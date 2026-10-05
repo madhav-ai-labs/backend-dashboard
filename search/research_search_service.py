@@ -1,7 +1,8 @@
 from __future__ import annotations
 
+import time
 from collections import OrderedDict
-from typing import Any
+from typing import Any, Callable
 
 
 from Backend.config import get_settings
@@ -186,7 +187,25 @@ def _paragraph_search(query: str, filters: SearchFilters | None, limit: int, off
     return out
 
 
-def search(query: str, filters: SearchFilters | None = None, *, mode: str = "research", limit: int = 20, offset: int = 0, include_paragraphs: bool = True) -> dict[str, Any]:
+def search(query: str, filters: SearchFilters | None = None, *, mode: str = "research", limit: int = 20,
+           offset: int = 0, include_paragraphs: bool = True,
+           on_phase: Callable[[str], None] | None = None) -> dict[str, Any]:
+    """One corpus search.
+
+    A search is not one query: it is this sequence of independent strategies,
+    any of which may be skipped for a given query. `on_phase` is called with the
+    name of each strategy as it starts, which is what lets a caller report which
+    part of the corpus is being searched instead of an elapsed second count.
+
+    Exceptions from `on_phase` are deliberately NOT swallowed. The reporter a job
+    passes is `JobContext.stage`, which raises `JobCancelled` once the user has
+    pressed Stop, and propagating it is how a cancel takes effect and releases
+    the heavy database slot. The phase boundaries are therefore also the
+    cancellation points.
+
+    Either way the timings land in `diagnostics["phase_ms"]`, so where the time
+    actually went is answerable from any response.
+    """
     normalized_query = normalize_research_query(query)
     parsed, effective_filters = parse_query(normalized_query, filters)
     rows: list[dict[str, Any]] = []
@@ -200,14 +219,31 @@ def search(query: str, filters: SearchFilters | None = None, *, mode: str = "res
         "looks_like_case_title": parsed.looks_like_case_title,
         "intent": detect_research_intent(normalized_query, case_name=None),
     }
+    # Held by reference in `diagnostics`, so every return path below reports the
+    # timings without having to remember to attach them.
+    phase_ms: dict[str, float] = {}
+    diagnostics["phase_ms"] = phase_ms
+    running: list[Any] = [None, 0.0]
+
+    def phase(name: str | None) -> None:
+        """Close the running strategy's timing and open `name` (None just closes)."""
+        previous, started = running
+        if previous is not None:
+            phase_ms[previous] = round((time.monotonic() - started) * 1000, 2)
+        running[0] = name
+        running[1] = time.monotonic()
+        if name is not None and on_phase is not None:
+            on_phase(name)
 
     # Self-healing alias/query mapping gets first priority.
+    phase("alias_lookup")
     try:
         alias_rows = find_alias_matches(query, limit=min(limit, 10))
         rows.extend(alias_rows)
         if offset == 0 and _has_confident_identity_hit(alias_rows):
             diagnostics["early_exit"] = "alias_or_query_mapping"
             final = _merge(rows, limit)
+            phase(None)
             return {
                 "query": query,
                 "mode": mode,
@@ -219,11 +255,13 @@ def search(query: str, filters: SearchFilters | None = None, *, mode: str = "res
         diagnostics["alias_lookup_error"] = str(exc)
 
     if parsed.looks_like_citation or effective_filters.citation:
+        phase("citation")
         citation_rows = citation_search(effective_filters.citation or query, effective_filters, limit=limit, offset=offset)
         rows.extend(citation_rows)
         if offset == 0 and _has_confident_identity_hit(citation_rows):
             diagnostics["early_exit"] = "exact_citation"
             final = _merge(rows, limit)
+            phase(None)
             return {
                 "query": query,
                 "mode": mode,
@@ -233,41 +271,52 @@ def search(query: str, filters: SearchFilters | None = None, *, mode: str = "res
             }
 
     if parsed.looks_like_case_title or len(query.split()) <= 8:
+        phase("fuzzy_title")
         try:
             rows.extend(fuzzy_title_search(query, effective_filters, limit=limit, offset=offset))
         except Exception as exc:
             diagnostics["fuzzy_title_error"] = str(exc)
 
     if effective_filters.party or effective_filters.petitioner or effective_filters.respondent:
+        phase("party")
         rows.extend(party_search(effective_filters.party or effective_filters.petitioner or effective_filters.respondent or query, effective_filters, limit=limit, offset=offset))
 
     if parsed.cleaned_query:
+        phase("metadata")
         try:
             rows.extend(_metadata_search(parsed.cleaned_query, effective_filters, limit=limit, offset=offset))
         except Exception as exc:
             diagnostics["metadata_search_error"] = str(exc)
         if include_paragraphs:
+            phase("paragraph")
             try:
                 rows.extend(_paragraph_search(parsed.cleaned_query, effective_filters, limit=limit, offset=offset))
             except Exception as exc:
                 diagnostics["paragraph_search_error"] = str(exc)
 
-    for phrase in parsed.phrases:
-        rows.extend(exact_phrase_search(phrase, effective_filters, limit=limit, offset=offset))
+    if parsed.phrases:
+        phase("exact_phrase")
+    for phrase_text in parsed.phrases:
+        rows.extend(exact_phrase_search(phrase_text, effective_filters, limit=limit, offset=offset))
 
+    if parsed.proximity:
+        phase("proximity")
     for left, right, dist, ordered in parsed.proximity:
         rows.extend(proximity_search(left, right, dist, ordered, effective_filters, limit=limit, offset=offset))
 
     if not rows and query:
         # Safe fallback for short/odd queries that websearch_to_tsquery may not like.
+        phase("fallback")
         try:
             rows.extend(fuzzy_title_search(query, effective_filters, limit=limit, offset=offset))
         except Exception as exc:
             diagnostics["fallback_error"] = str(exc)
 
+    phase("ranking")
     final = _merge(rows, limit)
     boosted = boost_case_name_matches(normalized_query, final)
     reranked = rerank_search_results(boosted)
+    phase(None)
     diagnostics["intent"] = detect_research_intent(normalized_query, case_name=(boosted[0].get("case_title") if boosted and isinstance(boosted[0], dict) else getattr(boosted[0], "case_name", None) if boosted else None))
     return {
         "query": query,
