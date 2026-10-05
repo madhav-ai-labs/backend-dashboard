@@ -27,19 +27,25 @@ def create_session(title: str, session_type: str = "research", matter_uid: str |
     return to_jsonable(rows[0])
 
 
-def _session_filters(matter_uid: str | None) -> tuple[str, list[Any]]:
+def _session_filters(matter_uid: str | None, session_type: str | None = None) -> tuple[str, list[Any]]:
     """The WHERE shared by the list and the count, so the two cannot disagree."""
     scope_sql, params = guard.scope("session", "view", "s")
     where = scope_sql
     if matter_uid:
         where += " AND m.matter_uid::text = %s"
         params = [*params, matter_uid]
+    if session_type:
+        # The column is `session_type`, not "mode": a caller filtering on a name
+        # the API does not have got every session back and looked like it had
+        # filtered, because an unknown query parameter is dropped in silence.
+        where += " AND s.session_type = %s"
+        params = [*params, session_type]
     return where, list(params)
 
 
-def count_sessions(matter_uid: str | None = None) -> int:
+def count_sessions(matter_uid: str | None = None, session_type: str | None = None) -> int:
     """An exact count for a nav badge -- no rows, no limit."""
-    where, params = _session_filters(matter_uid)
+    where, params = _session_filters(matter_uid, session_type)
     row = fetch_one(
         f"""
         SELECT COUNT(*) AS count
@@ -52,8 +58,9 @@ def count_sessions(matter_uid: str | None = None) -> int:
     return int(row["count"]) if row else 0
 
 
-def list_sessions(matter_uid: str | None = None, limit: int = 50, offset: int = 0) -> list[dict[str, Any]]:
-    where, params = _session_filters(matter_uid)
+def list_sessions(matter_uid: str | None = None, limit: int = 50, offset: int = 0,
+                  session_type: str | None = None) -> list[dict[str, Any]]:
+    where, params = _session_filters(matter_uid, session_type)
     params.extend([limit, offset])
     rows = fetch_all(
         f"""

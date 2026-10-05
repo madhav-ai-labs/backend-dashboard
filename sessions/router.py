@@ -32,13 +32,22 @@ def create(payload: SessionCreate):
 @router.get("")
 def list_(
     matter_uid: str | None = None,
+    session_type: str | None = Query(None, description="research | chat | ... — the stored session_type"),
     limit: int = Query(50, ge=1, le=100),
     offset: int = Query(0, ge=0),
     count_only: bool = Query(False, description="Return only the count, with no rows and no limit"),
 ):
+    """
+    Sessions the caller may read.
+
+    `session_type` is the filter the Research history screen needs, and it is
+    named after the column it filters. There is deliberately no `mode` alias:
+    FastAPI drops an unknown query parameter without complaint, so a caller
+    asking for `?mode=research` received every session type and could not tell.
+    """
     if count_only:
-        return {"count": count_sessions(matter_uid)}
-    return {"results": list_sessions(matter_uid, limit, offset)}
+        return {"count": count_sessions(matter_uid, session_type)}
+    return {"results": list_sessions(matter_uid, limit, offset, session_type)}
 
 
 @router.get("/{session_uid}")
