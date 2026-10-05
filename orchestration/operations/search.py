@@ -46,16 +46,21 @@ def _search(ctx: JobContext) -> ExecutorResult:
     from Backend.models import SearchRequest
     from Backend.search.search_router import perform_search
 
-    ctx.stage("searching")
-    return ExecutorResult(result=perform_search(SearchRequest(**ctx.payload)), emit_done=False)
+    # `ctx.stage` is the reporter: it emits a durable frame naming the strategy
+    # AND calls `ctx.checkpoint()`, so a search now renews its lease and honours
+    # a cancel at every strategy boundary instead of running blind to the end.
+    return ExecutorResult(result=perform_search(SearchRequest(**ctx.payload), on_phase=ctx.stage),
+                          emit_done=False)
 
 
 def _boolean(ctx: JobContext) -> ExecutorResult:
     from Backend.boolean.router import perform_boolean_search
     from Backend.models import BooleanSearchRequest
 
-    ctx.stage("searching")
-    return ExecutorResult(result=perform_boolean_search(BooleanSearchRequest(**ctx.payload)), emit_done=False)
+    # Only three boundaries here, and the middle phase is the whole statement.
+    return ExecutorResult(
+        result=perform_boolean_search(BooleanSearchRequest(**ctx.payload), on_phase=ctx.stage),
+        emit_done=False)
 
 
 def _chat(ctx: JobContext) -> ExecutorResult:
