@@ -51,6 +51,9 @@ EXEMPT_PREFIXES: tuple[str, ...] = (
     # before anything else happens, and the uniqueness of the provider's event
     # id. It does no work and echoes nothing before that check passes.
     "/billing/webhooks/",
+    # The terms and the privacy notice are read before there is an account.
+    # Accepting one needs a session, which that route itself requires.
+    "/policies",
 )
 EXEMPT_EXACT: tuple[str, ...] = ("/", "/auth")
 
@@ -74,11 +77,9 @@ def _cookie_value(headers: Iterable[tuple[bytes, bytes]], name: str) -> str:
 
 
 def _client_ip(scope) -> str | None:
-    for key, value in scope.get("headers", []):
-        if key.lower() == b"x-forwarded-for":
-            return value.decode("latin-1").split(",")[0].strip()
-    client = scope.get("client")
-    return client[0] if client else None
+    from Backend.security.request_context import client_address
+
+    return client_address(scope)
 
 
 def _user_agent(scope) -> str | None:

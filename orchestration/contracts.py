@@ -322,10 +322,16 @@ def classify_exception(exc: BaseException) -> OrchestrationError:
     name = type(exc).__name__
     text = str(exc)
     lowered = text.lower()
+    # The classified error's `detail` is what the client is shown, so for the
+    # three classes that come from infrastructure it is the taxonomy's own
+    # sentence. The exception's text (a host, a table, a provider's reply) goes
+    # to the log, where `_log_unclassified` puts it with the request reference.
     if name in {"ConnectError", "ConnectTimeout"} or "connection refused" in lowered:
-        return OrchestrationError("dependency_unavailable", text)
+        _log_unclassified("dependency_unavailable", exc)
+        return OrchestrationError("dependency_unavailable")
     if name in {"ReadTimeout", "TimeoutError", "QueryCanceled"} or "statement timeout" in lowered:
-        return OrchestrationError("timeout", text)
+        _log_unclassified("timeout", exc)
+        return OrchestrationError("timeout")
     if name == "AccessDenied":
         # Authorization refused inside a job: never retried, and worded exactly
         # like the API's refusal (the reason stays in the audit stream).
@@ -339,7 +345,21 @@ def classify_exception(exc: BaseException) -> OrchestrationError:
         code = {400: "invalid_input", 403: "permission_denied", 404: "not_found", 409: "conflict",
                 422: "invalid_input", 503: "dependency_unavailable"}.get(status, "internal")
         return OrchestrationError(code, message)
-    return OrchestrationError("internal", f"{name}: {text}"[:2000])
+    _log_unclassified("internal", exc)
+    return OrchestrationError("internal")
+
+
+def _log_unclassified(code: str, exc: BaseException) -> None:
+    import logging
+
+    try:
+        from Backend.security.errors import reference
+
+        ref = reference() or "-"
+    except Exception:       # pragma: no cover - logging must never be the failure
+        ref = "-"
+    logging.getLogger("madhav.orchestration").error(
+        "job failed as %s [ref %s]: %s: %s", code, ref, type(exc).__name__, exc)
 
 
 # ---------------------------------------------------------------------------
@@ -371,6 +391,22 @@ class AuditEventType(_StrEnum):
     STALE_JOB_DECISION = "STALE_JOB_DECISION"
     EXTERNAL_LLM_TRANSFER = "EXTERNAL_LLM_TRANSFER"
     CIRCUIT_OPENED = "CIRCUIT_OPENED"
+    AUTH_LOGIN = "AUTH_LOGIN"
+    AUTH_LOGIN_FAILED = "AUTH_LOGIN_FAILED"
+    AUTH_LOGOUT = "AUTH_LOGOUT"
+    ACCOUNT_REGISTERED = "ACCOUNT_REGISTERED"
+    PASSWORD_CHANGED = "PASSWORD_CHANGED"
+    MFA_ENABLED = "MFA_ENABLED"
+    MFA_DISABLED = "MFA_DISABLED"
+    BACKUP_CODES_REGENERATED = "BACKUP_CODES_REGENERATED"
+    SESSION_REVOKED = "SESSION_REVOKED"
+    ACCOUNT_CLOSED = "ACCOUNT_CLOSED"
+    PROFILE_UPDATED = "PROFILE_UPDATED"
+    MATTER_CREATED = "MATTER_CREATED"
+    DATA_DELETION_REQUESTED = "DATA_DELETION_REQUESTED"
+    DATA_DELETION_BLOCKED = "DATA_DELETION_BLOCKED"
+    DATA_DELETION_COMPLETED = "DATA_DELETION_COMPLETED"
+    POLICY_ACCEPTED = "POLICY_ACCEPTED"
     LEGACY = "LEGACY"
 
 

@@ -55,6 +55,13 @@ KINDS: dict[str, tuple[str, str, str]] = {
                           "Material in this workspace is now preserved and cannot be deleted."),
     "legal_hold_released": ("security", "A legal hold was released",
                             "The preservation requirement on that material has been lifted."),
+    "password_changed": ("security", "Your password was changed",
+                         "Other sessions were signed out. If this was not you, reset it and contact support."),
+    "two_factor_enabled": ("security", "Two-factor sign-in was turned on",
+                           "Signing in to your account now needs a code as well as your password."),
+    "two_factor_disabled": ("security", "Two-factor sign-in was turned off",
+                            "Your account is now protected by its password alone. If this was not you, "
+                            "change your password and turn it back on."),
     "api_key_created": ("security", "A service credential was created",
                         "A credential that can act on this workspace was issued."),
     "plan_changed": ("billing", "Your plan changed",
