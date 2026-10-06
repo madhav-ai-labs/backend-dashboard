@@ -84,6 +84,12 @@ def write(
     unknown = set(extra) - set(EXTRA_FIELDS)
     if unknown:
         raise ValueError(f"unknown audit fields: {sorted(unknown)}")
+    if extra.get("correlation_id") is None:
+        # Writers that have no principal to hand (a legacy `audit_event`, a
+        # refusal recorded outside a transaction) still belong to a request.
+        from Backend.security.request_context import get_request_id
+
+        extra["correlation_id"] = get_request_id()
     set_extra = {k: v for k, v in extra.items() if v is not None}
     fields.update(set_extra)
     digest = _digest(prev_hash, fields)

@@ -20,6 +20,20 @@ _EVENT_TYPES = {
     "member_added": "ORGANIZATION_MEMBER_ADDED",
     "role.changed": "PERMISSION_CHANGED",
     "member.role_changed": "PERMISSION_CHANGED",
+    # Authentication and account security: the events an incident review starts from.
+    "auth.login": "AUTH_LOGIN",
+    "auth.login_failed": "AUTH_LOGIN_FAILED",
+    "auth.logout": "AUTH_LOGOUT",
+    "auth.register": "ACCOUNT_REGISTERED",
+    "account.password_changed": "PASSWORD_CHANGED",
+    "account.2fa_enabled": "MFA_ENABLED",
+    "account.2fa_disabled": "MFA_DISABLED",
+    "account.backup_codes": "BACKUP_CODES_REGENERATED",
+    "account.session_revoked": "SESSION_REVOKED",
+    "account.close": "ACCOUNT_CLOSED",
+    "account.profile.update": "PROFILE_UPDATED",
+    "workspace.create": "MATTER_CREATED",
+    "policy.accepted": "POLICY_ACCEPTED",
 }
 
 
