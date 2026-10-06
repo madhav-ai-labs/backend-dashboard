@@ -28,11 +28,12 @@ from pydantic import BaseModel, Field
 from Backend.authz import admin, guard
 from Backend.support import service
 from Backend.support.service import SupportError
+from Backend.security.models import StrictModel
 
 router = APIRouter(prefix="/platform/support", tags=["Platform support"])
 
 
-class GrantRequest(BaseModel):
+class GrantRequest(StrictModel):
     organization_uid: str = Field(min_length=8, max_length=64)
     kind: str = Field(default="support", pattern="^(support|break_glass|emergency)$")
     reason: str = Field(min_length=20, max_length=2000)
@@ -46,7 +47,7 @@ class GrantRequest(BaseModel):
     totp: str | None = Field(default=None, max_length=12)
 
 
-class ApproveRequest(BaseModel):
+class ApproveRequest(StrictModel):
     capabilities: list[str] | None = None
     write: bool = False
     export: bool = False
@@ -55,11 +56,11 @@ class ApproveRequest(BaseModel):
     totp: str | None = Field(default=None, max_length=12)
 
 
-class ReasonRequest(BaseModel):
+class ReasonRequest(StrictModel):
     reason: str | None = Field(default=None, max_length=500)
 
 
-class ReviewRequest(BaseModel):
+class ReviewRequest(StrictModel):
     note: str = Field(min_length=20, max_length=2000)
 
 

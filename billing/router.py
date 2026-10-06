@@ -23,33 +23,34 @@ from pydantic import BaseModel, Field
 from Backend.authz import guard
 from Backend.billing import provider as provider_mod, reconcile, service, webhooks
 from Backend.billing.service import BillingError
+from Backend.security.models import StrictModel
 
 router = APIRouter(prefix="/billing", tags=["Billing"])
 
 
-class StartSubscription(BaseModel):
+class StartSubscription(StrictModel):
     plan_code: str = Field(..., min_length=1, max_length=64)
     # A per-seat plan's quantity. Validated against the plan's minimum; a plan
     # that is not per-seat ignores it entirely.
     quantity: int = Field(1, ge=1, le=1000)
 
 
-class VerifyPayment(BaseModel):
+class VerifyPayment(StrictModel):
     razorpay_payment_id: str | None = Field(None, max_length=120)
     razorpay_subscription_id: str | None = Field(None, max_length=120)
     razorpay_signature: str | None = Field(None, max_length=256)
 
 
-class CancelSubscription(BaseModel):
+class CancelSubscription(StrictModel):
     at_period_end: bool = True
     reason: str | None = Field(None, max_length=500)
 
 
-class SetSeats(BaseModel):
+class SetSeats(StrictModel):
     quantity: int = Field(..., ge=1, le=1000)
 
 
-class EnterpriseEnquiry(BaseModel):
+class EnterpriseEnquiry(StrictModel):
     organization_name: str = Field(..., min_length=2, max_length=200)
     email: str = Field(..., min_length=3, max_length=254)
     contact_name: str = Field("", max_length=200)

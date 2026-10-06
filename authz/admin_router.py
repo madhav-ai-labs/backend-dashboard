@@ -21,6 +21,7 @@ from Backend.auth.context import get_current_context
 from Backend.authz import admin, contexts
 from Backend.authz.guard import principal as current
 from Backend.authz.router import switch_to
+from Backend.security.models import StrictModel
 
 router = APIRouter(tags=["Organization administration"])
 
@@ -41,7 +42,7 @@ def _run(fn, *args, **kwargs) -> Any:
 
 # -- organizations ------------------------------------------------------------
 
-class OrganizationCreate(BaseModel):
+class OrganizationCreate(StrictModel):
     name: str = Field(min_length=2, max_length=120)
 
 
@@ -64,7 +65,7 @@ def members():
     return {"results": _run(admin.list_members, current())}
 
 
-class InviteRequest(BaseModel):
+class InviteRequest(StrictModel):
     email: str = Field(min_length=3, max_length=254)
     role: str
     team_uids: list[str] = Field(default_factory=list, max_length=20)
@@ -88,7 +89,7 @@ def revoke_invitation(uid: str):
     return Response(status_code=204)
 
 
-class MemberPatch(BaseModel):
+class MemberPatch(StrictModel):
     role: str | None = None
     title: str | None = Field(default=None, max_length=120)
     seat_status: Literal["active", "inactive"] | None = None
@@ -107,7 +108,7 @@ def update_member(user_uid: str, payload: MemberPatch):
                 seat_status=payload.seat_status, ends_at=ends)
 
 
-class StatusRequest(BaseModel):
+class StatusRequest(StrictModel):
     status: Literal["active", "suspended"]
     reason: str | None = Field(default=None, max_length=500)
 
@@ -117,7 +118,7 @@ def member_status(user_uid: str, payload: StatusRequest):
     return _run(admin.set_member_status, current(), user_uid, payload.status, reason=payload.reason)
 
 
-class OffboardRequest(BaseModel):
+class OffboardRequest(StrictModel):
     successor_uid: str | None = None
     revoke_shares: bool = False
     reason: str | None = Field(default=None, max_length=500)
@@ -136,7 +137,7 @@ def invitation_preview(token: str):
     return _run(admin.invitation_preview, token)
 
 
-class InvitationResponse(BaseModel):
+class InvitationResponse(StrictModel):
     accept: bool
 
 
@@ -157,7 +158,7 @@ def roles():
     return {"results": _run(admin.list_roles, current())}
 
 
-class RoleCreate(BaseModel):
+class RoleCreate(StrictModel):
     name: str = Field(min_length=2, max_length=60)
     based_on: str
     description: str | None = Field(default=None, max_length=300)
@@ -169,7 +170,7 @@ def create_role(payload: RoleCreate):
                 description=payload.description)
 
 
-class ProfilePatch(BaseModel):
+class ProfilePatch(StrictModel):
     rules: dict
     reason: str | None = Field(default=None, max_length=500)
 
@@ -186,7 +187,7 @@ def teams():
     return {"results": _run(admin.list_teams, current())}
 
 
-class TeamCreate(BaseModel):
+class TeamCreate(StrictModel):
     name: str = Field(min_length=2, max_length=80)
     description: str | None = Field(default=None, max_length=300)
     kind: Literal["team", "practice_group"] = "team"
@@ -228,7 +229,7 @@ def participants(matter_uid: str):
     return {"results": _run(admin.list_participants, current(), matter_uid)}
 
 
-class AssignRequest(BaseModel):
+class AssignRequest(StrictModel):
     subject_type: Literal["user", "team"]
     subject_uid: str
     role: str
@@ -257,7 +258,7 @@ def grants():
     return {"results": _run(admin.list_grants, current())}
 
 
-class GrantCreate(BaseModel):
+class GrantCreate(StrictModel):
     subject_type: Literal["user", "team", "role"]
     subject_uid: str
     effect: Literal["allow", "deny"]
@@ -288,12 +289,12 @@ def walls():
     return {"results": _run(admin.list_walls, current())}
 
 
-class WallMember(BaseModel):
+class WallMember(StrictModel):
     subject_type: Literal["user", "team"]
     uid: str
 
 
-class WallCreate(BaseModel):
+class WallCreate(StrictModel):
     title: str = Field(min_length=2, max_length=120)
     matter_uid: str
     members: list[WallMember] = Field(min_length=1, max_length=100)
@@ -319,7 +320,7 @@ def policy():
     return _run(admin.get_policy, current())
 
 
-class PolicyPatch(BaseModel):
+class PolicyPatch(StrictModel):
     changes: dict
     reason: str | None = Field(default=None, max_length=500)
 
@@ -360,7 +361,7 @@ def seats():
     return _run(admin.seat_summary, current())
 
 
-class SeatLimitRequest(BaseModel):
+class SeatLimitRequest(StrictModel):
     # None means unlimited, and is only accepted when the plan says so.
     limit: int | None = Field(default=None, ge=0, le=100000)
     reason: str | None = Field(default=None, max_length=500)
@@ -377,7 +378,7 @@ def entitlement():
     return _run(admin.entitlement, current())
 
 
-class LifecycleRequest(BaseModel):
+class LifecycleRequest(StrictModel):
     state: Literal["active", "suspended", "archived"]
     reason: str | None = Field(default=None, max_length=500)
 
@@ -387,7 +388,7 @@ def lifecycle(payload: LifecycleRequest):
     return _run(admin.change_lifecycle, current(), payload.state, reason=payload.reason)
 
 
-class OwnershipTransfer(BaseModel):
+class OwnershipTransfer(StrictModel):
     successor_uid: str = Field(min_length=8, max_length=64)
     # The person transferring stays an admin by default, so they are not left
     # unable to work in the organization they just handed over.
@@ -417,7 +418,7 @@ def diagnose_user(user_uid: str):
 
 # -- bulk administration ------------------------------------------------------
 
-class BulkRequest(BaseModel):
+class BulkRequest(StrictModel):
     """Many items, one operation, per-item results.
 
     Each item goes through the same function the single-item endpoint calls, so

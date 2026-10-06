@@ -26,6 +26,7 @@ from Backend.authz import guard, plans as plan_catalogue
 from Backend.db import as_jsonb, db_cursor, fetch_all, fetch_one, to_jsonable
 from Backend.provisioning import diagnostics, service
 from Backend.provisioning.service import ProvisioningError
+from Backend.security.models import StrictModel
 
 router = APIRouter(prefix="/platform", tags=["Platform provisioning"])
 
@@ -34,7 +35,7 @@ def _current():
     return guard.principal()
 
 
-class RunRequest(BaseModel):
+class RunRequest(StrictModel):
     kind: Literal["enterprise_org", "self_serve_signup"]
     # The caller's stable key. The same key never provisions twice.
     idempotency_key: str = Field(min_length=3, max_length=200)
@@ -65,7 +66,7 @@ def resume_run(uid: str):
     return service.resume(_current(), uid)
 
 
-class PlanRequest(BaseModel):
+class PlanRequest(StrictModel):
     kind: Literal["enterprise_org", "self_serve_signup"]
     input: dict[str, Any] = Field(default_factory=dict)
 
@@ -81,7 +82,7 @@ def plan_run(payload: PlanRequest):
 # Contracts
 # ---------------------------------------------------------------------------
 
-class ContractCreate(BaseModel):
+class ContractCreate(StrictModel):
     organization_name: str = Field(min_length=2, max_length=200)
     contract_ref: str | None = Field(default=None, max_length=120)
     seat_limit: int | None = Field(default=None, ge=0, le=100000)
@@ -100,7 +101,7 @@ class ContractCreate(BaseModel):
     enquiry_uid: str | None = None
 
 
-class ContractPatch(BaseModel):
+class ContractPatch(StrictModel):
     status: Literal["draft", "quoted", "contracted", "pending_payment", "active", "renewal_due",
                     "past_due", "grace_period", "suspended", "cancelled", "expired", "terminated"] | None = None
     seat_limit: int | None = Field(default=None, ge=0, le=100000)
@@ -231,7 +232,7 @@ def list_enquiries(status: str | None = Query(default=None, max_length=24),
 # The plan catalogue
 # ---------------------------------------------------------------------------
 
-class PlanVersionCreate(BaseModel):
+class PlanVersionCreate(StrictModel):
     """A new version of a plan. Prices and contents are data; changing them
     never moves a customer who is already subscribed to an earlier version."""
     amount_paise: int = Field(ge=0)
