@@ -246,8 +246,12 @@ def _members_invited(ctx: StepContext) -> dict:
             role = admin.role_by_key(org_id, role_key)
             created = admin.create_invitation(org_id, email=email, role=role, actor=ctx.actor)
             results.append({"email": created["email"], "role": role_key, "uid": created["uid"]})
+        except admin.AdminError as exc:
+            # Written for the person reading it ("that address is already a member").
+            failures.append({"email": email, "error": exc.message})
         except Exception as exc:                            # noqa: BLE001 - reported per item
-            failures.append({"email": email, "error": str(exc)})
+            # Anything else is a fault, and its text is the database's, not ours.
+            failures.append({"email": email, "error": f"could not be invited ({type(exc).__name__})"})
     if failures and not results:
         raise StepFailed(f"No invitation could be created: {failures[0]['error']}")
     return {"invited": results, "failed": failures}

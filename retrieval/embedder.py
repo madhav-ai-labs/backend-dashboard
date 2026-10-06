@@ -76,7 +76,8 @@ def embed_query(text: str) -> Optional[List[float]]:
             embedding = model.encode(text, normalize_embeddings=True)
         return embedding.tolist()
     except Exception as e:
-        log.error(f"[EMBED] Failed to embed query '{text[:50]}...': {e}")
+        # The length, never the words: a query is what somebody was looking for.
+        log.error("[EMBED] Failed to embed a query of %d characters: %s", len(text or ""), type(e).__name__)
         return None
 
 

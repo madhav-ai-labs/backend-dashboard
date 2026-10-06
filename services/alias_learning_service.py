@@ -13,6 +13,22 @@ from Backend.utils.text import normalize_query
 #: case to every other firm.
 REVIEWED = ("approved", "auto_approved")
 
+#: The platform setting that lets a customer's query teach the shared corpus.
+#: Off unless set. The table it writes is global: a row there is one firm's
+#: wording of what it was looking for, kept where every other firm's searches
+#: are resolved. Review before use (above) limits who *sees* it; this decides
+#: whether it is *collected* at all, which is the question a customer asks.
+LEARNING_SETTING = "search.learn_from_queries"
+
+
+def learning_enabled() -> bool:
+    from Backend.authz import settings as platform_settings
+
+    try:
+        return platform_settings.get_bool(LEARNING_SETTING, False)
+    except Exception:
+        return False        # if the setting cannot be read, nothing is collected
+
 
 def find_alias_matches(query: str, limit: int = 10) -> list[dict[str, Any]]:
     normalized = normalize_query(query)
@@ -52,7 +68,7 @@ def find_alias_matches(query: str, limit: int = 10) -> list[dict[str, Any]]:
 
 
 def learn_opened_case(query: str, case_id: int | None, case_uid: str | None, *, source_count_increment: int = 1) -> None:
-    if not query or not case_uid or not table_exists("query_case_mappings"):
+    if not query or not case_uid or not learning_enabled() or not table_exists("query_case_mappings"):
         return
     normalized = normalize_query(query)
     if not normalized:
