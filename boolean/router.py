@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import time
 from fastapi import APIRouter, HTTPException, Request
 
@@ -7,8 +8,10 @@ from Backend.boolean.executor import boolean_search
 from Backend.models import BooleanSearchRequest
 from Backend.search.search_learning import record_search_event
 from Backend.auth.context import get_current_context
+from Backend.security.errors import report
 
 router = APIRouter(prefix="/boolean", tags=["Boolean Search"])
+log = logging.getLogger("madhav.search")
 
 
 def perform_boolean_search(request: BooleanSearchRequest, on_phase=None) -> dict:
@@ -33,7 +36,7 @@ def search_boolean(request: BooleanSearchRequest, http_request: Request = None):
         try:
             return perform_boolean_search(request)
         except Exception as exc:
-            raise HTTPException(status_code=500, detail=str(exc))
+            raise HTTPException(status_code=500, detail=report(log, exc, "boolean search"))
     _, outcome = rm.run("search.boolean", request.model_dump(mode="json"),
                         idempotency_key=rm.idempotency_key_from(http_request))
     return outcome.get("result") if outcome.get("result") is not None else outcome

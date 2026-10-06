@@ -25,6 +25,21 @@ from Backend.utils.text import short_snippet
 settings = get_settings()
 
 
+def _strategy_failed(diagnostics: dict[str, Any], strategy: str, exc: BaseException) -> None:
+    """Record that one strategy failed, without handing the client its error.
+
+    A driver message names tables, columns and sometimes the query text. The
+    response says which strategy did not run; the log says why.
+    """
+    import logging
+
+    from Backend.security.errors import reference
+
+    logging.getLogger("madhav.search").warning(
+        "search strategy %s failed [ref %s]: %s: %s", strategy, reference() or "-", type(exc).__name__, exc)
+    diagnostics[f"{strategy}_error"] = "failed"
+
+
 def _row_key(row: dict[str, Any]) -> str:
     return f"{row.get('case_uid')}:{row.get('paragraph_id') or ''}:{row.get('match_type') or ''}"
 
@@ -252,7 +267,7 @@ def search(query: str, filters: SearchFilters | None = None, *, mode: str = "res
                 "diagnostics": diagnostics,
             }
     except Exception as exc:
-        diagnostics["alias_lookup_error"] = str(exc)
+        _strategy_failed(diagnostics, "alias_lookup", exc)
 
     if parsed.looks_like_citation or effective_filters.citation:
         phase("citation")
@@ -275,7 +290,7 @@ def search(query: str, filters: SearchFilters | None = None, *, mode: str = "res
         try:
             rows.extend(fuzzy_title_search(query, effective_filters, limit=limit, offset=offset))
         except Exception as exc:
-            diagnostics["fuzzy_title_error"] = str(exc)
+            _strategy_failed(diagnostics, "fuzzy_title", exc)
 
     if effective_filters.party or effective_filters.petitioner or effective_filters.respondent:
         phase("party")
@@ -286,13 +301,13 @@ def search(query: str, filters: SearchFilters | None = None, *, mode: str = "res
         try:
             rows.extend(_metadata_search(parsed.cleaned_query, effective_filters, limit=limit, offset=offset))
         except Exception as exc:
-            diagnostics["metadata_search_error"] = str(exc)
+            _strategy_failed(diagnostics, "metadata_search", exc)
         if include_paragraphs:
             phase("paragraph")
             try:
                 rows.extend(_paragraph_search(parsed.cleaned_query, effective_filters, limit=limit, offset=offset))
             except Exception as exc:
-                diagnostics["paragraph_search_error"] = str(exc)
+                _strategy_failed(diagnostics, "paragraph_search", exc)
 
     if parsed.phrases:
         phase("exact_phrase")
@@ -310,7 +325,7 @@ def search(query: str, filters: SearchFilters | None = None, *, mode: str = "res
         try:
             rows.extend(fuzzy_title_search(query, effective_filters, limit=limit, offset=offset))
         except Exception as exc:
-            diagnostics["fallback_error"] = str(exc)
+            _strategy_failed(diagnostics, "fallback", exc)
 
     phase("ranking")
     final = _merge(rows, limit)

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import time
 
 from fastapi import APIRouter, HTTPException, Query, Request
@@ -8,8 +9,10 @@ from Backend.models import SearchRequest
 from Backend.search.research_search_service import search as run_search
 from Backend.search.search_learning import record_search_event
 from Backend.auth.context import get_current_context
+from Backend.security.errors import report
 
 router = APIRouter(prefix="/search", tags=["Search"])
+log = logging.getLogger("madhav.search")
 
 
 def perform_search(request: SearchRequest, on_phase=None) -> dict:
@@ -50,7 +53,7 @@ def _submit(operation: str, request: SearchRequest, http_request: Request | None
         try:
             return perform_search(request)
         except Exception as exc:
-            raise HTTPException(status_code=500, detail=str(exc))
+            raise HTTPException(status_code=500, detail=report(log, exc, "corpus search"))
     _, outcome = rm.run(operation, request.model_dump(mode="json"),
                         idempotency_key=rm.idempotency_key_from(http_request))
     return outcome.get("result") if outcome.get("result") is not None else outcome
@@ -148,4 +151,4 @@ def suggest(q: str = Query(..., min_length=1), limit: int = Query(10, ge=1, le=2
             )
         return {"query": q, "suggestions": rows_to_jsonable(rows)}
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc))
+        raise HTTPException(status_code=500, detail=report(log, exc, "search suggestions"))

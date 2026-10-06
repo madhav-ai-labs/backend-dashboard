@@ -1,12 +1,16 @@
 from __future__ import annotations
 
+import logging
 from typing import Any, Callable
 
 from Backend.boolean.parser import BooleanQueryError, to_postgres_tsquery
 from Backend.db import fetch_all, rows_to_jsonable
 from Backend.models import SearchFilters
 from Backend.search.search_filters import build_case_filter_sql
+from Backend.security.errors import report, safe_message
 from Backend.utils.text import short_snippet
+
+log = logging.getLogger("madhav.search")
 
 
 def boolean_search(query: str, filters: SearchFilters | None = None, limit: int = 20, offset: int = 0,
@@ -112,13 +116,16 @@ def boolean_search(query: str, filters: SearchFilters | None = None, limit: int 
             [tsquery, *case_filter_params, *para_filter_params, limit, offset],
         )
     except Exception as exc:
+        # The driver's message names tables and columns. The caller is told the
+        # search did not run; the log is told why.
+        report(log, exc, "boolean search statement")
         return {
             "query": query,
             "tsquery": tsquery,
             "terms": terms,
             "total_returned": 0,
             "results": [],
-            "warnings": [f"Boolean query could not be executed safely: {exc}"],
+            "warnings": [safe_message(exc, "The search could not be completed.")],
         }
 
     phase("snippets")
