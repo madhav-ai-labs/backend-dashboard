@@ -8,14 +8,15 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
 from Backend.account import service
-from Backend.auth import credentials, sessions
+from Backend.auth import credentials, events as auth_events, sessions
 from Backend.auth.context import get_current_context
 from Backend.auth.credentials import CredentialError
+from Backend.security.models import StrictModel
 
 router = APIRouter(prefix="/account", tags=["Account"])
 
 
-class ProfilePatch(BaseModel):
+class ProfilePatch(StrictModel):
     """Partial update -- every field optional, omitted fields untouched."""
 
     full_name: Optional[str] = None
@@ -29,22 +30,22 @@ class ProfilePatch(BaseModel):
     monogram_color: Optional[str] = None
 
 
-class PreferencesBody(BaseModel):
+class PreferencesBody(StrictModel):
     # Opaque on purpose: AppPreferences is a UI shape, and validating it here
     # would mean a backend release for every new toggle.
     preferences: Dict[str, Any]
 
 
-class PasswordChange(BaseModel):
+class PasswordChange(StrictModel):
     current_password: Optional[str] = None
     new_password: str
 
 
-class CodeBody(BaseModel):
+class CodeBody(StrictModel):
     code: str
 
 
-class PasswordBody(BaseModel):
+class PasswordBody(StrictModel):
     password: str
 
 
@@ -91,7 +92,10 @@ def avatar(user_uid: str):
         found = service.avatar_file(user_uid)
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
-    return FileResponse(found["path"], media_type=found["mime"], filename=Path(found["path"]).name)
+    return FileResponse(found["path"], media_type=found["mime"], filename=Path(found["path"]).name,
+                        content_disposition_type="inline",
+                        headers={"Cache-Control": "private, max-age=300", "X-Content-Type-Options": "nosniff",
+                                 "Content-Security-Policy": "sandbox; default-src 'none'"})
 
 
 # -- Preferences ------------------------------------------------------------
@@ -134,6 +138,8 @@ def change_password(payload: PasswordChange):
     # Changing a password ends every other session; the one making the change
     # keeps working, which is what a user expects.
     revoked = sessions.revoke_all(user_id, except_session_uid=ctx.get("session_uid"))
+    auth_events.record("account.password_changed", user_id=user_id, organization_id=ctx.get("organization_id"),
+                       metadata={"other_sessions_ended": revoked})
     return {"updated": True, "other_sessions_ended": revoked}
 
 
@@ -150,6 +156,8 @@ def verify_2fa(payload: CodeBody):
         codes = credentials.confirm_enrolment(int(ctx["user_id"]), payload.code)
     except CredentialError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
+    auth_events.record("account.2fa_enabled", user_id=int(ctx["user_id"]),
+                       organization_id=ctx.get("organization_id"))
     # Shown exactly once. They are stored only as hashes.
     return {"enabled": True, "backup_codes": codes}
 
@@ -164,6 +172,7 @@ def disable_2fa(payload: PasswordBody):
         if not credentials.verify_password(payload.password or "", existing["password_hash"]):
             raise HTTPException(status_code=400, detail="That password is not right.")
     credentials.disable_totp(user_id)
+    auth_events.record("account.2fa_disabled", user_id=user_id, organization_id=ctx.get("organization_id"))
     return {"enabled": False}
 
 
@@ -174,7 +183,9 @@ def new_backup_codes():
     existing = credentials.get_credentials(user_id)
     if not existing or not existing.get("totp_enabled"):
         raise HTTPException(status_code=400, detail="Two-factor authentication is not enabled.")
-    return {"backup_codes": credentials.regenerate_backup_codes(user_id)}
+    codes = credentials.regenerate_backup_codes(user_id)
+    auth_events.record("account.backup_codes", user_id=user_id, organization_id=ctx.get("organization_id"))
+    return {"backup_codes": codes}
 
 
 # -- Sessions ---------------------------------------------------------------
@@ -194,6 +205,8 @@ def revoke_session(session_uid: str):
     ctx = get_current_context()
     if not sessions.revoke_session(session_uid, int(ctx["user_id"])):
         raise HTTPException(status_code=404, detail="Session not found")
+    auth_events.record("account.session_revoked", user_id=int(ctx["user_id"]),
+                       organization_id=ctx.get("organization_id"), metadata={"sessions": 1})
     return {"revoked": True, "session_uid": session_uid}
 
 
@@ -201,6 +214,8 @@ def revoke_session(session_uid: str):
 def revoke_other_sessions():
     ctx = get_current_context()
     revoked = sessions.revoke_all(int(ctx["user_id"]), except_session_uid=ctx.get("session_uid"))
+    auth_events.record("account.session_revoked", user_id=int(ctx["user_id"]),
+                       organization_id=ctx.get("organization_id"), metadata={"sessions": revoked})
     return {"revoked": revoked}
 
 

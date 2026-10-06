@@ -21,6 +21,7 @@ from fastapi import UploadFile
 from Backend.auth.context import get_current_context
 from Backend.config import get_settings
 from Backend.db import as_jsonb, execute, fetch_all, fetch_one, to_jsonable
+from Backend.security import filetype
 from Backend.services.audit import audit_event
 
 # Small on purpose. An avatar is displayed at 36px in the header and 96px in
@@ -168,15 +169,20 @@ async def save_avatar(file: UploadFile) -> Dict[str, Any]:
     other devices.
     """
     ctx = get_current_context()
-    mime = (file.content_type or "").lower()
-    if mime not in ALLOWED_AVATAR_MIME:
-        raise AccountError("Choose a PNG, JPEG, WebP or GIF image.")
-
-    content = await file.read()
+    content = await file.read(MAX_AVATAR_BYTES + 1)
     if len(content) > MAX_AVATAR_BYTES:
         raise AccountError("That image is too large. Please use one under 4 MB.")
     if not content:
         raise AccountError("That file is empty.")
+    # Judged by its bytes: the declared type is whatever the sender chose.
+    try:
+        detected = filetype.sniff(content, file.filename)
+    except filetype.BlockedFile:
+        raise AccountError("Choose a PNG, JPEG, WebP or GIF image.") from None
+    if detected.mime not in ALLOWED_AVATAR_MIME:
+        raise AccountError("Choose a PNG, JPEG, WebP or GIF image.")
+    content = _clean_image(content)
+    mime = "image/png"
 
     s = get_settings()
     dest_dir = s.storage_path / "avatars"
@@ -184,7 +190,7 @@ async def save_avatar(file: UploadFile) -> Dict[str, Any]:
     # Digest in the name so a replaced photo lands on a new URL and no cache
     # anywhere keeps showing the old face.
     digest = hashlib.sha256(content).hexdigest()[:16]
-    path = dest_dir / f"{ctx['user_uid']}-{digest}{ALLOWED_AVATAR_MIME[mime]}"
+    path = dest_dir / f"{ctx['user_uid']}-{digest}.png"
     path.write_bytes(content)
 
     user_id = int(ctx["user_id"])
@@ -196,6 +202,32 @@ async def save_avatar(file: UploadFile) -> Dict[str, Any]:
     )
     _remove_file((previous or {}).get("avatar_path"), keep=str(path))
     return get_profile()
+
+
+def _clean_image(content: bytes) -> bytes:
+    """Re-encode the photo, keeping the pixels and nothing else.
+
+    A phone photo carries where and when it was taken, and on what device. An
+    avatar is shown to every colleague, so it is decoded and written out again
+    as a plain PNG: no EXIF, no embedded profile, no trailing bytes after the
+    image. The size cap is on pixels as well as bytes, because a few kilobytes
+    can declare an image that takes gigabytes to decode.
+    """
+    import io
+
+    from PIL import Image
+
+    Image.MAX_IMAGE_PIXELS = 40_000_000
+    try:
+        with Image.open(io.BytesIO(content)) as image:
+            image.load()
+            frame = image.convert("RGBA" if image.mode in ("RGBA", "LA", "P") else "RGB")
+            frame.thumbnail((1024, 1024))
+            out = io.BytesIO()
+            frame.save(out, format="PNG", optimize=True)
+            return out.getvalue()
+    except Exception:
+        raise AccountError("That image could not be read. Please try another.") from None
 
 
 def delete_avatar() -> Dict[str, Any]:

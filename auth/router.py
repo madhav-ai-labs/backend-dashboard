@@ -23,7 +23,11 @@ from Backend.auth.middleware import request_meta
 from Backend.authz.principal import CONTEXT_COOKIE, ensure_personal_context
 from Backend.config import get_settings
 from Backend.db import as_jsonb, execute, fetch_one
+from Backend.auth import events as auth_events
+from Backend.policies import service as policies
+from Backend.security.request_context import get_request_id
 from Backend.services.audit import audit_event
+from Backend.security.models import StrictModel
 
 router = APIRouter(prefix="/auth", tags=["Authentication"])
 
@@ -37,29 +41,39 @@ BAD_CREDENTIALS = "That email and password combination is not right."
 # and nothing here sends mail yet. The UNIQUE index on app_users.email is what
 # actually keeps the column honest.
 def _looks_like_email(value: str) -> str:
-    cleaned = (value or "").strip()
+    # Lowercased: an address is one identity however it was typed, and two
+    # accounts differing only in case would each be found by the other's sign-in.
+    cleaned = (value or "").strip().lower()
     if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", cleaned):
         raise ValueError("Enter a valid email address.")
     return cleaned
 
 
 
-class RegisterRequest(BaseModel):
+class PolicyAcceptance(StrictModel):
+    key: str = Field(max_length=40)
+    version: str = Field(max_length=40)
+
+
+class RegisterRequest(StrictModel):
     email: str
     password: str
     full_name: str = Field(min_length=1)
+    # The notices the form showed and the person ticked. Required only when a
+    # notice that needs acceptance has been published (`policies/service.py`).
+    accepted_policies: list[PolicyAcceptance] = Field(default_factory=list, max_length=20)
 
     _check_email = field_validator("email")(_looks_like_email)
 
 
-class LoginRequest(BaseModel):
+class LoginRequest(StrictModel):
     email: str
     password: str
 
     _check_email = field_validator("email")(_looks_like_email)
 
 
-class SecondFactorRequest(BaseModel):
+class SecondFactorRequest(StrictModel):
     challenge: str
     code: str
     # A backup code is accepted in the same field the authenticator code uses,
@@ -160,6 +174,9 @@ def register(payload: RegisterRequest, request: Request, response: Response):
         credentials.validate_password(payload.password)
     except CredentialError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
+    # Before the account exists: an account without its acceptances on record
+    # is the state this is here to prevent. Raises, naming what is missing.
+    required = policies.check_registration([a.model_dump() for a in payload.accepted_policies])
 
     # A new account gets its own Personal context and nothing else. Joining an
     # organization happens only by accepting that organization's invitation.
@@ -175,6 +192,10 @@ def register(payload: RegisterRequest, request: Request, response: Response):
     user = rows[0]
     user["organization_id"] = ensure_personal_context(int(user["id"]), display_name=payload.full_name)
     credentials.set_password(int(user["id"]), payload.password)
+    for policy in required:
+        policies.accept(int(user["id"]), policy["key"], policy["version"],
+                        organization_id=int(user["organization_id"]), request_ref=get_request_id())
+    auth_events.record("auth.register", user_id=int(user["id"]), organization_id=int(user["organization_id"]))
     return _issue_session(request, response, user)
 
 
@@ -182,16 +203,22 @@ def register(payload: RegisterRequest, request: Request, response: Response):
 def login(payload: LoginRequest, request: Request, response: Response):
     user = _find_user(payload.email)
     if not user or user.get("status") == "deleted" or not user.get("organization_id"):
+        # Recorded without the address typed: a failure for no known account.
+        auth_events.record("auth.login_failed", user_id=None, metadata={"known_account": False})
         raise HTTPException(status_code=401, detail=BAD_CREDENTIALS)
 
     row = credentials.get_credentials(int(user["id"]))
     if credentials.is_locked(row):
+        auth_events.record("auth.login_failed", user_id=int(user["id"]),
+                           organization_id=int(user["organization_id"]), metadata={"locked": True})
         raise HTTPException(
             status_code=429,
             detail="Too many attempts. Try again in a few minutes.",
         )
     if not row or not credentials.verify_password(payload.password, row.get("password_hash")):
         credentials.record_failure(int(user["id"]))
+        auth_events.record("auth.login_failed", user_id=int(user["id"]),
+                           organization_id=int(user["organization_id"]), metadata={"stage": "password"})
         raise HTTPException(status_code=401, detail=BAD_CREDENTIALS)
 
     if row.get("totp_enabled"):
@@ -223,6 +250,8 @@ def login_second_factor(payload: SecondFactorRequest, request: Request, response
     )
     if not ok:
         credentials.record_failure(user_id)
+        auth_events.record("auth.login_failed", user_id=int(user_id),
+                           organization_id=int(claim["organization_id"]), metadata={"stage": "second_factor"})
         raise HTTPException(status_code=401, detail="That code is not right.")
 
     user = fetch_one(
@@ -240,6 +269,8 @@ def logout(response: Response):
     ctx = current_context_or_none()
     if ctx and ctx.get("session_uid"):
         sessions.revoke_session(str(ctx["session_uid"]), int(ctx["user_id"]))
+        auth_events.record("auth.logout", user_id=int(ctx["user_id"]),
+                           organization_id=ctx.get("organization_id"))
     # Cleared regardless, so a stale or already-revoked cookie still goes away.
     response.delete_cookie(sessions.SESSION_COOKIE, path="/")
     response.delete_cookie(CONTEXT_COOKIE, path="/")
@@ -264,4 +295,6 @@ def session():
         "user_uid": ctx.get("user_uid"),
         "email": ctx.get("user_email"),
         "session_uid": ctx.get("session_uid"),
+        # Notices published since this person last accepted. Empty until one is.
+        "pending_policies": policies.pending(int(ctx["user_id"])),
     }

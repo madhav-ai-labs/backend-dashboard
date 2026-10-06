@@ -19,3 +19,7 @@ pytest>=8.2.0
 bcrypt>=4.1.0
 pyotp>=2.9.0
 qrcode[pil]>=7.4.2
+# Avatars are decoded and re-encoded (account/service.py), which drops EXIF and
+# anything that is not an image. Present through qrcode[pil]; declared because
+# the upload path now depends on it directly.
+Pillow>=10.0
