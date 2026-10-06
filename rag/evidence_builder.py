@@ -1,20 +1,26 @@
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 from Backend.search.research_search_service import search as run_search
+
+log = logging.getLogger("madhav.rag")
 
 
 def build_evidence(query: str, *, filters=None, limit: int = 12) -> dict[str, Any]:
     try:
         payload = run_search(query, filters, mode="research", limit=limit, include_paragraphs=True)
     except Exception as exc:
+        from Backend.security.errors import report
+
+        report(log, exc, "evidence search")
         payload = {
             "query": query,
             "mode": "research",
             "total_returned": 0,
             "results": [],
-            "diagnostics": {"search_error": str(exc)},
+            "diagnostics": {"search_error": "failed"},
         }
 
     evidence = []

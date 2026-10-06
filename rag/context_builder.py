@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import re
 from typing import Any
 
@@ -18,6 +19,8 @@ CHANGES vs original:
   in-memory dict while building evidence. Same output shape, same fallback
   behavior — just one query instead of N.
 """
+
+log = logging.getLogger("madhav.rag")
 
 CASE_UID_PATTERN = re.compile(r"\bcase\s+([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b", re.I)
 
@@ -62,12 +65,15 @@ def build_context_pack(
     try:
         payload = run_search(query, filters, mode="research", limit=limit, include_paragraphs=True)
     except Exception as exc:
+        from Backend.security.errors import report
+
+        report(log, exc, "evidence search")
         payload = {
             "query": query,
             "mode": "research",
             "total_returned": 0,
             "results": [],
-            "diagnostics": {"search_error": str(exc)},
+            "diagnostics": {"search_error": "failed"},
         }
 
     results = payload.get("results", [])

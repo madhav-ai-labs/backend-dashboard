@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import logging
 from typing import Any
 import re
 
 from Backend.config import get_settings
 from Backend.llm.adapter import generate_llm_answer
+
+log = logging.getLogger("madhav.rag")
 
 
 def generate_answer(query: str, evidence: list[dict[str, Any]], *, style: str = "research") -> str:
@@ -24,7 +27,10 @@ def generate_answer(query: str, evidence: list[dict[str, Any]], *, style: str = 
             return _ensure_source_labels(answer, evidence) if style == "case_analysis" else answer
         except Exception as exc:
             # Keep the API responsive when the LLM backend is down or misconfigured.
-            return _build_evidence_fallback(query, evidence, reason=str(exc))
+            # The reason stays in the log. The answer text is shown to the user,
+            # and a provider's error message is not written for them.
+            log.warning("answer generation fell back to evidence: %s: %s", type(exc).__name__, exc)
+            return _build_evidence_fallback(query, evidence, reason="model unavailable")
 
     return _build_evidence_fallback(query, evidence)
 

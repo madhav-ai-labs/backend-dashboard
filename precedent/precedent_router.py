@@ -325,8 +325,9 @@ async def get_precedent_status(case_id: str):
     except HTTPException:
         raise
     except Exception as e:
-        log.error(f"[PRECEDENT STATUS] Error for {case_id}: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        from Backend.security.errors import report
+
+        raise HTTPException(status_code=500, detail=report(log, e, "precedent status"))
 
 
 # ─────────────────────────────────────────────
@@ -459,8 +460,9 @@ async def get_citation_context(case_id: str, use_ai: bool = False):
     except HTTPException:
         raise
     except Exception as e:
-        log.error(f"[CITATION CONTEXT] Error for {case_id}: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        from Backend.security.errors import report
+
+        raise HTTPException(status_code=500, detail=report(log, e, "citation context"))
 
 
 def _extract_fallback_proposition(snippet: str, citation_str: str) -> str:
@@ -546,5 +548,6 @@ async def bulk_precedent_status(req: BulkStatusRequest):
         }
 
     except Exception as e:
-        log.error(f"[BULK STATUS] Error: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        from Backend.security.errors import report
+
+        raise HTTPException(status_code=500, detail=report(log, e, "bulk precedent status"))
