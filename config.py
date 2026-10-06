@@ -126,6 +126,34 @@ class Settings(BaseSettings):
     storage_dir: str = Field(default="./storage", alias="STORAGE_DIR")
     max_upload_mb: int = Field(default=50, alias="MAX_UPLOAD_MB")
     enable_ocr: bool = Field(default=False, alias="ENABLE_OCR")
+    # --- Reading an uploaded file (documents/sandbox.py) ---
+    # A document is parsed in a child process that is killed at the timeout, so
+    # one hostile file cannot hold a worker. Past the character ceiling the
+    # text is cut and the document is marked as truncated, never refused.
+    max_upload_pages: int = Field(default=3000, alias="MAX_UPLOAD_PAGES")
+    max_extract_chars: int = Field(default=5_000_000, alias="MAX_EXTRACT_CHARS")
+    extract_timeout_seconds: float = Field(default=120.0, alias="EXTRACT_TIMEOUT_SECONDS")
+    # What a zip-based document (DOCX) may expand to before it is refused unread.
+    max_archive_uncompressed_mb: int = Field(default=200, alias="MAX_ARCHIVE_UNCOMPRESSED_MB")
+
+    # --- Request hardening (security/middleware.py) ---
+    # Sign-in, registration, the external viewer and invitation links are
+    # reachable without a session, so they are limited per client address.
+    # Zero switches the limit off (the check suites do, for their own sign-ins).
+    anonymous_rate_per_minute: int = Field(default=30, alias="ANONYMOUS_RATE_PER_MINUTE")
+    # How many reverse proxies this API sits behind. `X-Forwarded-For` is only
+    # read when this is above zero, because otherwise the caller writes it.
+    trusted_proxy_hops: int = Field(default=0, alias="TRUSTED_PROXY_HOPS")
+    # Madhav.ai staff must have two-factor enabled before a platform capability
+    # answers. Only weighed when authentication is on.
+    platform_require_2fa: bool = Field(default=True, alias="PLATFORM_REQUIRE_2FA")
+    # Who a person writes to about their data. Shown in the app when set.
+    privacy_contact_email: str | None = Field(default=None, alias="PRIVACY_CONTACT_EMAIL")
+
+    # --- Maintenance (orchestration/maintenance.py) ---
+    # How often the retention, export and job-record sweeps run. Zero disables
+    # them, which leaves expired exports on disk and due deletions unpurged.
+    maintenance_interval_seconds: float = Field(default=900.0, alias="MAINTENANCE_INTERVAL_SECONDS")
 
     default_limit: int = Field(default=20, alias="DEFAULT_LIMIT")
     max_limit: int = Field(default=100, alias="MAX_LIMIT")
