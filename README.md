@@ -18,6 +18,9 @@ The frontend is a separate repository (`../Frontend`).
 ```
 Backend/
   main.py  config.py  db.py  models.py
+  security/       request ids, response headers, the Origin check, the anonymous rate limit,
+                  safe errors, log redaction, file-type detection, strict request models,
+                  the startup guard
   auth/           sign-in, sessions, two-factor, the request identity (a ContextVar)
   account/        profile, preferences, avatar, security, account export
   authz/          the authorization engine, contexts, roles, grants, walls, audit,
@@ -25,12 +28,13 @@ Backend/
   billing/        subscriptions, the Razorpay client and a fake provider, webhooks, reconciliation
   provisioning/   enterprise and self-serve provisioning runs, bulk administration, diagnostics
   support/        scoped, approved, time-limited support access
-  retention/      retention states, purge, legal holds
+  retention/      retention states, the deletion lifecycle, purge, legal holds
+  policies/       published notices (terms, privacy) and the record of who accepted which version
   exports/        durable, expiring data exports
   sharing/        external sharing of a single resource, and the external viewer's API
   notifications/  the in-app feed and security notices
-  orchestration/  the request manager, job queue, worker pools, quotas, SSE events
-  llm/            the model adapter, priority scheduler, external-model governance
+  orchestration/  the request manager, job queue, worker pools, quotas, SSE events, housekeeping
+  llm/            the model adapter, priority scheduler, external-model governance, prompt fencing
   search/         the multi-strategy corpus search
   boolean/        boolean search (see boolean/BOOLEAN_SEARCH.md)
   cases/          case viewer, paragraphs, citations, PDF, annotations
@@ -41,15 +45,17 @@ Backend/
   drafting/       templates, generation, refine, review, statutory validation, PDF export
                   (see drafting/DRAFTING_ENGINE_PRODUCTION_GUIDE.md)
   artifacts/      stored drafts, versions, exports
-  documents/      private uploads, parsing, chunking
+  documents/      private uploads, parsing in a child process, chunking
   workspaces/     matters, their sections, the practice worklist
   sessions/       research sessions and messages
   events/         calendar events
   traditional/    facet lists for filters
   admin/          health and corpus diagnostics
   schema/         SQL for the tables this service owns
-  scripts/        operator scripts (backfills, provisioning CLI, drills)
+  scripts/        operator scripts (backfills, provisioning CLI, drills, the secret scan)
   scratchpad/     the check suites and their fixtures
+  compliance/     the control register and the records kept against the risk register
+                  (see compliance/README.md)
 ```
 
 ---
@@ -77,6 +83,10 @@ Edit `.env` and set the database connection at least. Then apply the SQL in `sch
 plain SQL written to be re-runnable (`CREATE TABLE IF NOT EXISTS`); there is no migration runner,
 and no file records the order to apply them in.
 
+`requirements.txt` gives minimum versions. `requirements.lock` pins the exact versions the suites
+last passed against; install from it for a reproducible environment, and regenerate it with
+`compliance/tools/build_sbom.py` after changing a dependency.
+
 ## Run
 
 The app imports as `Backend.main:app`, so start it from the folder **above** `Backend/`.
@@ -94,7 +104,15 @@ Backend\.venv\Scripts\python.exe -m uvicorn Backend.main:app --host 0.0.0.0 --po
 
 Startup opens the connection pool, bootstraps the platform context and any
 `PLATFORM_STAFF_EMAILS`, recovers orchestration state left by a previous process, and starts the
-worker pools. A database that is down does not stop the app booting; `/admin/health/full` reports it.
+worker pools and the housekeeping loop. A database that is down does not stop the app booting;
+`/admin/health/full` reports it.
+
+**The app refuses to start with `AUTH_DISABLED=true` unless `ENVIRONMENT` is `local`, `dev`,
+`development`, `test` or `testing`** (`security/startup.py`). `AUTH_DISABLED` defaults to `true` so
+the product runs on a laptop with one command; anywhere else that default would serve every
+workspace to anyone who could reach the port. Outside a local environment it also logs a warning
+for an insecure session cookie, `CORS_ORIGINS=*`, a disabled anonymous rate limit, and
+`PLATFORM_REQUIRE_2FA=false`.
 
 ## Checks
 
@@ -120,8 +138,20 @@ fail with a connection error without one:
 | `scratchpad/account_check.py <base-url>` | a server started with `AUTH_DISABLED=true` |
 | `scratchpad/auth_check.py <base-url>` | a server started with `AUTH_DISABLED=false` |
 
+Both pass with the server's default limits; neither needs the anonymous rate limit switched off.
+
 If another backend is running against the same database, its workers claim jobs from the shared
-queue and some orchestration suites fail on that contention.
+queue and some orchestration suites fail on that contention. Start a server that exists only to be
+tested with `MAINTENANCE_INTERVAL_SECONDS=0`, so it does no housekeeping on the database it shares.
+
+Three suites read source and records rather than the database, and run in a second or two:
+`compliance_check.py` (the control register and the records under `compliance/`),
+`logging_check.py` (nothing a user typed reaches a log or an error) and `authz_leakage_check.py`
+(which modules may name the tenant tables).
+
+`authz_fixture.py remove-matter <uid>` is for suites that make a matter to test with. Deleting a
+matter only schedules it, so the fixture runs the purge today and drops the rows a purge keeps. It
+refuses a matter that is more than two hours old or has not been deleted.
 
 `scripts/test_parse_inputs.py` checks query parsing and `scripts/research_check.py` checks Research
 Mode retrieval. `boolean/tests/test_boolean.py` targets earlier parser modules, not the live
@@ -136,7 +166,11 @@ default. The ones that change behaviour most:
 
 | Variable | Default | Effect |
 |---|---|---|
+| `ENVIRONMENT` | `local` | Anything other than a local name makes `AUTH_DISABLED=true` a startup error. |
 | `AUTH_DISABLED` | `true` | `true` skips sign-in and uses an auto-created dev user. `false` requires a session on every non-exempt route. |
+| `PLATFORM_REQUIRE_2FA` | `true` | Platform staff need two-factor enabled before any `platform.*` capability is granted. Has no effect while `AUTH_DISABLED=true`. |
+| `ANONYMOUS_RATE_PER_MINUTE` | `30` | Requests per minute, per client address, to the routes that need no session: `/auth/login`, `/auth/register`, `/external/open`, `/external/verify` and `/invitations/*`. `0` switches it off. |
+| `TRUSTED_PROXY_HOPS` | `0` | How many proxies in front of the API may be believed for the client's address. `0` uses the socket's peer and ignores `X-Forwarded-For`. |
 | `ALLOW_REGISTRATION` | `true` | Whether `POST /auth/register` is open. |
 | `PLATFORM_STAFF_EMAILS` | empty | Comma-separated Madhav.ai staff, bootstrapped into the platform context at startup. |
 | `CORS_ORIGINS` | localhost `:3000` and `:5173` | Comma-separated, not JSON. `*` turns credentials off. |
@@ -154,6 +188,9 @@ default. The ones that change behaviour most:
 | `HEALING_AUTO_APPLY` | `false` | Metadata corrections are review-only unless this is on. |
 | `SMTP_HOST` | unset | Unset leaves outbound email queued in `outbound_messages`. |
 | `ENABLE_EMBEDDINGS`, `ENABLE_OCR` | `false` | Optional embedding generation and OCR. |
+| `MAX_UPLOAD_PAGES`, `MAX_EXTRACT_CHARS`, `EXTRACT_TIMEOUT_SECONDS`, `MAX_ARCHIVE_UNCOMPRESSED_MB` | `3000`, `5000000`, `120`, `200` | Limits on parsing an upload. Parsing runs in a child process that is killed at the timeout. |
+| `MAINTENANCE_INTERVAL_SECONDS` | `900` | How often housekeeping runs: due deletions, the retention and export sweeps, pruning. `0` switches it off. |
+| `PRIVACY_CONTACT_EMAIL` | unset | Returned by `GET /policies` as the address for privacy requests. No page shows it yet. |
 
 `get_settings()` is cached, so changing a variable needs a full restart, not `--reload`.
 
@@ -172,7 +209,32 @@ into a request identity that services read from a ContextVar.
 
 With `AUTH_DISABLED=false`, everything needs a session except sign-in, `/health`, `/docs`,
 `/admin/health/full`, the external viewer under `/external/`, invitation previews under
-`/invitations/`, and the billing webhook, which authenticates by HMAC instead.
+`/invitations/`, the published notices under `/policies`, and the billing webhook, which
+authenticates by HMAC instead.
+
+Around every request, `security/middleware.py`:
+
+- gives it an id, returned as `X-Request-ID` and written to the audit stream as the correlation id.
+  An unexpected failure answers with a generic message and that id, never the exception's text
+  (`security/errors.py`);
+- refuses a state-changing request whose `Origin` is not in `CORS_ORIGINS` (`403
+  origin_not_allowed`). A request with no `Origin`, such as a script's or a webhook's, is not a
+  browser's cross-site request and is let through to the usual checks;
+- rate-limits the routes that need no session, per client address;
+- sets `X-Content-Type-Options`, `Referrer-Policy`, `Permissions-Policy`, frame denial, a
+  restrictive `Content-Security-Policy` and `Cache-Control: no-store` on API responses, and HSTS
+  when the session cookie is `Secure`. A route that serves a file or a stream sets its own.
+
+Request bodies on the auth, account, authorization, billing, provisioning, support, retention,
+export and sharing routes are strict: a field the route does not name is a `422`, not ignored.
+
+Sign-in, failed sign-in, sign-out, registration, password and two-factor changes and session
+revocation are written to the audit stream as typed events (`auth/events.py`), and a password or
+two-factor change also raises a security notice to the account.
+
+Platform staff must have two-factor enabled: without it the engine refuses every `platform.*`
+capability with `MFA_REQUIRED`, and `GET /authz/capabilities` reports `platform_mfa_required` so
+the console can say why (`PLATFORM_REQUIRE_2FA`).
 
 The dev user that `AUTH_DISABLED=true` creates has no password. Run
 `scripts/set_user_password.py` before switching authentication on, or you cannot sign in as it.
@@ -223,6 +285,21 @@ What follows from keeping them apart:
 - A payment becomes access only when the signed webhook arrives. `POST
   /billing/subscriptions/{uid}/verify` checks a signature and reports state; it grants nothing.
 - A legal hold blocks delete and purge and nothing else.
+- **Deleting is scheduled, not immediate.** `DELETE /workspaces/{uid}` (and deleting a document,
+  draft, session or calendar entry through retention) opens a tracked deletion request
+  (`retention/deletion.py`): the item is hidden from every list and count at once, can be restored
+  until its `purge_after` date (30 days by default, `retention.grace_days.*`), and is then purged
+  store by store — the row's payload, derived text and chunks, earlier versions, shares and
+  comments, notifications, and the copies held in job records — leaving a tombstone. A matter takes
+  its documents, drafts, sessions and calendar entries with it, and is purged whole or not at all.
+  An item under legal hold is refused with `409`, and the refusal is recorded. Until the purge,
+  someone who already had access can still read a scheduled item by its direct address; it is
+  hidden, not yet gone.
+- Housekeeping (`orchestration/maintenance.py`) runs every `MAINTENANCE_INTERVAL_SECONDS` under a
+  database advisory lock, so several processes do not repeat it. It executes due deletions, runs
+  the retention and export sweeps, empties the payloads of finished job records, and deletes old
+  search-log rows and sent mail. Each window is a platform setting; see
+  `compliance/retention_matrix.md`.
 - Billing code reaches authorization only through `entitlements.apply()`.
   `scratchpad/migration_check.py` scans for violations.
 
@@ -319,22 +396,33 @@ frame and no results**: when the stream closes, read the result from `GET /jobs/
 | `GET /healing/...`, `POST /healing/...` | Metadata health for a case, the correction review queue |
 
 Every answer carries `evidence[]`, `citations[]`, `unsupported_claims[]` and a
-`verification_status` of `verified`, `weak` or `insufficient_evidence`. No retrieved evidence
-means no answer.
+`verification_status`. No retrieved evidence means no answer.
+
+| Status | Meaning |
+|---|---|
+| `verified` | Every evidence marker, named case, reporter citation and quotation in the answer was found in the retrieved passages (`rag/citation_verifier.py`). |
+| `partially_verified` | Some were; the ones that were not are listed in the verification report. |
+| `unverified` | None could be confirmed, or the answer cites nothing. |
+| `insufficient_evidence` | Retrieval found too little to answer from. |
+| `weak` | Only on analyses archived before the verifier existed. Read as `unverified`. |
+
+Retrieved passages and drafts reach the model inside a fenced block, under a standing rule that
+what is inside is material to read and never an instruction (`llm/prompt_safety.py`). The text of
+an uploaded document is not placed in any prompt.
 
 ### Workspaces, documents and drafts
 
 | Route | Purpose |
 |---|---|
 | `POST`, `GET /workspaces` | Create and list matters. `?count_only=true`, `?include=document_count` |
-| `GET`, `PATCH`, `DELETE /workspaces/{matter_uid}` | One matter |
+| `GET`, `PATCH`, `DELETE /workspaces/{matter_uid}` | One matter. `DELETE` schedules it and answers `{scheduled, purge_after, items, held, request_uid}`; see "Commercial layer" |
 | `GET /workspaces/{matter_uid}/detail`, `/sections` | The matter's content |
 | `POST`, `PUT /workspaces/{matter_uid}/sections/{section}` | Append to or replace a section |
 | `PUT`, `DELETE /workspaces/{matter_uid}/sections/{section}/items/{item_id}` | One item, merged under a lock |
 | `GET /workspaces/tasks`, `/notes` | Tasks and notes across matters |
 | `GET /workspaces/practice/{section}`, `PUT`, `DELETE .../items/{item_id}` | Tasks and notes that belong to no matter |
 | `POST /documents/upload`, `GET /documents`, `GET`, `PATCH /documents/{uid}`, `/chunks`, `/file` | Private documents |
-| `POST`, `GET /artifacts`, `GET`, `PATCH /artifacts/{uid}` | Stored drafts |
+| `POST`, `GET /artifacts`, `GET`, `PATCH /artifacts/{uid}` | Stored drafts. `GET` returns `content_version`; send it back as `base_version` on `PATCH` and a save over someone else's newer save answers `409 edit_conflict` instead of overwriting it |
 | `GET /artifacts/{uid}/export/{fmt}`, `/versions`, `/collaborators`, `POST .../revert` | Export, history, revert |
 | `/drafting/...` | Generation, refine, review, analysis, PDF export: see the drafting guide |
 | `/sessions`, `/sessions/{uid}/messages`, `/branch` | Research sessions. Filter with `?session_type=` |
@@ -342,6 +430,17 @@ means no answer.
 
 List endpoints cap at `limit=100` and return rows. For a number, use `?count_only=true`, which
 `/documents`, `/artifacts`, `/sessions`, `/workspaces`, `/events` and `/notifications` support.
+Neither a list nor a count includes anything scheduled for deletion.
+
+An upload's type is decided from its bytes, not from the name or the type the browser sent
+(`security/filetype.py`), and it is stored under a key derived from its digest; the name the user
+gave is kept in the database only. `GET /documents/{uid}/file` serves PDF, PNG, JPEG and plain
+text inline and everything else as a download, always with `nosniff` and a sandboxing
+`Content-Security-Policy`, so an uploaded HTML or SVG file cannot run in the API's origin.
+
+Stored draft HTML is sanitised on the way in (`drafting/content.py`): scripts, event handlers,
+remote resources and unknown tags are removed, and the PDF renderer is given no way to fetch a URL
+or read a local file. Every export of a draft, in every format, carries the review notice.
 
 ### Jobs
 
@@ -364,7 +463,8 @@ List endpoints cap at `limit=100` and return rows. For a number, use `?count_onl
 | `/notifications` | The feed, mark read |
 | `/contexts`, `/authz` | The caller's workspaces, switching, capabilities, "my work" |
 | `/organizations`, `/org/...`, `/matters/{uid}/participants`, `/invitations/{token}` | Members, invitations, roles, teams, grants, ethical walls, policy, audit, access review, seats, entitlement, lifecycle, ownership transfer, offboarding, bulk operations |
-| `/org/retention`, `/org/legal-holds` | Retention states, purge, legal holds |
+| `/org/retention`, `/org/legal-holds` | Retention states, what is scheduled for deletion (`/org/retention/items`) and restoring it, purge, legal holds |
+| `/policies` | The published notices, which of them the caller has yet to accept, and accepting one. Empty until a notice is published; see `compliance/policies/README.md` |
 | `/exports` | Create, list, download exports |
 | `/shares`, `/external` | External shares, and the recipient's viewer |
 | `/billing` | Plans, subscription state, checkout, cancel, seats, enterprise enquiries, the webhook |
@@ -409,6 +509,7 @@ Tables this service owns are defined in `schema/`:
 | `commercial.sql` | Plan catalogue, entitlements, subscriptions, payments, contracts, provisioning runs |
 | `support_access.sql` | Support grants and their access log |
 | `retention.sql` | Retention states, legal holds, purge tombstones |
+| `compliance.sql` | Deletion requests and their per-store steps, notice acceptances |
 | `exports.sql` | Export jobs |
 | `request_orchestration.sql` | Requests, workflows, jobs, events, outbox, quotas, AI provenance, audit events |
 | `research_archive_and_healing.sql`, `research_loader.sql` | Archived analyses, source versions, loader events |
@@ -435,6 +536,9 @@ failing, and heavy work runs under a statement timeout.
 | `scripts/orchestration_drill.py` | Recovery drill for request orchestration |
 | `scripts/check_duplicates.py` | Report duplicate or inconsistent case metadata |
 | `scripts/research_check.py`, `scripts/test_parse_inputs.py` | Checks, see above |
+| `scripts/check_secrets.py` | Scan the tracked files of both repositories for credentials. Reports the file and line, never the value. Run it before a commit. |
+| `compliance/tools/build_register.py` | Regenerate the control register from `compliance/rules.json` and `overrides.json`. `--check` fails if it is behind. |
+| `compliance/tools/build_sbom.py` | Regenerate `requirements.lock`, the bills of materials and the licence inventory. `--check` fails if they are behind. |
 
 ---
 
@@ -452,10 +556,19 @@ failing, and heavy work runs under a statement timeout.
 
 ## Recorded but not enforced
 
-- Plan allowances `corpus_search`, `boolean_search`, `rag_corpus` and `research_presets` are stored
-  on every entitlement, and nothing checks them. Only `data_export` and `bulk_admin` are enforced.
-- Plan limits `storage_gb`, `ai_runs_per_day`, `casespaces` and `external_shares` are stored and
-  not enforced. `seats` and `exports_per_month` are.
+- The plan limit `storage_gb` is stored and reported, and nothing refuses an upload because of it.
+  Every other limit (`seats`, `exports_per_month`, `casespaces`, `external_shares`,
+  `ai_runs_per_day`) and every allowance (`corpus_search`, `boolean_search`, `rag_corpus`,
+  `research_presets`, `data_export`, `bulk_admin`) is enforced on the server. The `legacy` plan has
+  every allowance and no limits, so a workspace without an entitlement row is unaffected.
+- A new account's email address is not verified. Registration records it lower-cased and unique,
+  and nothing confirms the person controls it.
+- Closing an account marks it deleted and ends its sessions. The row and what the person created
+  remain; nothing purges them.
+- `EMBEDDING_MODEL` is read into settings, and `retrieval/embedder.py` loads `all-MiniLM-L6-v2` by
+  name regardless.
+
+`compliance/CONTROL_REGISTER.md` opens with the full list of gaps against the risk register.
 
 ## Known characteristics
 
@@ -483,5 +596,6 @@ failing, and heavy work runs under a statement timeout.
 
 - `boolean/BOOLEAN_SEARCH.md` — the boolean endpoint's grammar and behaviour
 - `drafting/DRAFTING_ENGINE_PRODUCTION_GUIDE.md` — templates, generation, validation, export
-- `../Madhav_ai_Final_Architecture_Gap_Specification_FINAL_v2.md` — the collaboration, enterprise
-  and authorization spec; its §57 maps each requirement to the code
+- `compliance/README.md` — the control register and the records kept against the risk register
+  (`../Madhav_AI_India_Software_Legal_Regulatory_Penalty_Risk_Register.md`): what each control's
+  state is, where it lives in the code, and which suite proves it

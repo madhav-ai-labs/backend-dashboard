@@ -25,6 +25,14 @@ Two rules run through all of it:
   the Insights panel. A correction is applied only when the lawyer presses Apply.
 - **Stored draft content is always HTML.** `content.ensure_html` runs at every write. Plain text,
   Markdown, DOCX and PDF are projections of it.
+- **Stored HTML is sanitised.** `ensure_html` keeps the tags and attributes a pleading uses and
+  removes the rest: scripts, event handlers, forms, frames, remote images and stylesheets, and any
+  link that is not `http`, `https` or `mailto`. HTML that is already clean is stored byte for byte.
+  The PDF renderer is given no way to fetch a URL or read a local file, whatever the HTML says.
+- **Text the model reads is fenced.** Retrieved passages and the draft being refined or reviewed
+  reach the prompt inside a marked block, under a standing rule that what is inside is material and
+  never an instruction (`llm/prompt_safety.py`). Any marker the model echoes is stripped before the
+  draft is stored.
 
 ---
 
@@ -194,14 +202,28 @@ specification.
 
 | Route | What it does |
 |---|---|
-| `POST /drafting/analyze` | Rules-based review, no model: missing or empty sections, unreferenced annexures, leftover placeholders, the stored statutory findings. Matches document structure, not the template's section labels. |
+| `POST /drafting/analyze` | Rules-based review, no model: missing or empty sections, unreferenced annexures, leftover placeholders, the stored statutory findings, reporter citations the corpus does not hold, and wording that says the draft has been signed, sealed, certified or filed. Matches document structure, not the template's section labels. |
 | `POST /drafting/review/stream` | Model review, streamed finding by finding. A finding without a usable replacement or a quoted passage that exists in the draft is discarded. |
 | `POST /drafting/refine`, `POST /drafting/refine/stream` | Apply an instruction to a draft. |
 | `POST /drafting/export-pdf` | Render a PDF. Answers with a soft failure when WeasyPrint is not installed. |
-| `GET /artifacts/{uid}/export/{fmt}` | Markdown or DOCX, projected from the stored HTML |
+| `GET /artifacts/{uid}/export/{fmt}` | Markdown, text or DOCX, projected from the stored HTML |
+| `PATCH /artifacts/{uid}` | Save an edit. Send the `content_version` the editor loaded as `base_version`; if someone else has saved since, the answer is `409 edit_conflict` and nothing is overwritten. |
 | `GET /artifacts/{uid}/versions`, `POST /artifacts/{uid}/revert` | Restore points. A revert snapshots the current state first, so it can itself be undone. |
 | `GET /drafting/templates`, `GET /drafting/templates/{key}` | The registry |
 | `GET /drafting/prefill/{identifier}` | Pre-fill form fields from a corpus case |
+
+Every export, in every format, carries one sentence, defined once in `content.py`: "This draft
+requires review by a qualified advocate before filing." In a PDF and a DOCX it is the page footer;
+in Markdown and text it is the last line.
+
+**An authority finding is narrow.** Each reporter citation in the draft is looked up in the corpus,
+and the ones that are not there are listed. The corpus is not every reporter, so "not found here"
+is a reason to open the report, not a verdict that the authority is false. If the corpus cannot be
+asked, the finding says nothing rather than guess.
+
+The draft's metadata records a content hash of the templates, the statutory tables, the drafting
+rules and the citation verifier that shaped and judged it (`orchestration/versions.py`
+`rule_versions`), beside the model that wrote it.
 
 ### Refine reports what actually happened
 
