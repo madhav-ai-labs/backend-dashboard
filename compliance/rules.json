@@ -1,0 +1,619 @@
+{
+ "_about": "Section defaults for the control register. 'classification' is one of the six values in section 56 of the risk register and is an engineering working assumption, not a legal determination. Edit this file or overrides.json, then run tools/build_register.py.",
+ "rules": {
+  "EX": {
+   "classification": "APPLIES NOW",
+   "state": "implemented",
+   "owner": "engineering",
+   "note": "See the override for this row.",
+   "control": [],
+   "suite": []
+  },
+  "DP": {
+   "classification": "APPLIES NOW",
+   "state": "implemented",
+   "owner": "engineering",
+   "note": "See the override for this row.",
+   "control": [],
+   "suite": []
+  },
+  "SEC": {
+   "classification": "APPLIES NOW",
+   "state": "implemented",
+   "owner": "engineering",
+   "note": "See the override for this row.",
+   "control": [],
+   "suite": []
+  },
+  "CERT": {
+   "classification": "APPLIES NOW",
+   "state": "partial",
+   "owner": "engineering",
+   "note": "See the override for this row.",
+   "control": [],
+   "suite": []
+  },
+  "AI": {
+   "classification": "BEST-PRACTICE",
+   "state": "implemented",
+   "owner": "engineering",
+   "note": "See the override for this row.",
+   "control": [],
+   "suite": []
+  },
+  "IP": {
+   "classification": "APPLIES NOW",
+   "state": "not_in_repo",
+   "owner": "unassigned",
+   "note": "The corpus is built by a separate project; this is a record for its owner to fill.",
+   "control": [
+    "Backend/compliance/corpus_sources.md"
+   ],
+   "suite": []
+  },
+  "EVID": {
+   "classification": "APPLIES NOW",
+   "state": "implemented",
+   "owner": "engineering",
+   "note": "See the override for this row.",
+   "control": [],
+   "suite": []
+  },
+  "CP": {
+   "classification": "APPLIES NOW",
+   "state": "not_in_repo",
+   "owner": "unassigned",
+   "note": "About a public website and its marketing, which are not in these repositories.",
+   "control": [
+    "Backend/compliance/claims_register.md"
+   ],
+   "suite": []
+  },
+  "PAY": {
+   "classification": "APPLIES NOW",
+   "state": "implemented",
+   "owner": "engineering",
+   "note": "See the override for this row.",
+   "control": [],
+   "suite": []
+  },
+  "OAUTH": {
+   "classification": "NOT CURRENTLY APPLICABLE",
+   "state": "not_applicable",
+   "owner": "engineering",
+   "note": "There is no OAuth or Gmail integration. Applies when one is added.",
+   "control": [],
+   "suite": []
+  },
+  "FE": {
+   "classification": "BEST-PRACTICE",
+   "state": "implemented",
+   "owner": "engineering",
+   "note": "See the override for this row.",
+   "control": [],
+   "suite": []
+  },
+  "API": {
+   "classification": "BEST-PRACTICE",
+   "state": "implemented",
+   "owner": "engineering",
+   "note": "See the override for this row.",
+   "control": [],
+   "suite": []
+  },
+  "DB": {
+   "classification": "BEST-PRACTICE",
+   "state": "not_in_repo",
+   "owner": "unassigned",
+   "note": "About how the database is hosted and who can reach it, which is not in these repositories.",
+   "control": [],
+   "suite": []
+  },
+  "VECTOR": {
+   "classification": "BEST-PRACTICE",
+   "state": "implemented",
+   "owner": "engineering",
+   "note": "See the override for this row.",
+   "control": [],
+   "suite": []
+  },
+  "FILE": {
+   "classification": "BEST-PRACTICE",
+   "state": "implemented",
+   "owner": "engineering",
+   "note": "See the override for this row.",
+   "control": [],
+   "suite": []
+  },
+  "CASE": {
+   "classification": "BEST-PRACTICE",
+   "state": "implemented",
+   "owner": "engineering",
+   "note": "See the override for this row.",
+   "control": [],
+   "suite": []
+  },
+  "RES": {
+   "classification": "BEST-PRACTICE",
+   "state": "implemented",
+   "owner": "engineering",
+   "note": "See the override for this row.",
+   "control": [],
+   "suite": []
+  },
+  "DST": {
+   "classification": "BEST-PRACTICE",
+   "state": "implemented",
+   "owner": "engineering",
+   "note": "See the override for this row.",
+   "control": [],
+   "suite": []
+  },
+  "OBS": {
+   "classification": "BEST-PRACTICE",
+   "state": "implemented",
+   "owner": "engineering",
+   "note": "See the override for this row.",
+   "control": [],
+   "suite": []
+  },
+  "REDIS": {
+   "classification": "NOT CURRENTLY APPLICABLE",
+   "state": "not_applicable",
+   "owner": "engineering",
+   "note": "There is no Redis. The queue is in PostgreSQL and the cache is in-process, keyed by workspace and version. Applies when a shared cache is added.",
+   "control": [
+    "Backend/orchestration/cache.py"
+   ],
+   "suite": []
+  },
+  "CLOUD": {
+   "classification": "BEST-PRACTICE",
+   "state": "not_in_repo",
+   "owner": "unassigned",
+   "note": "Infrastructure. Nothing about hosting is in these repositories.",
+   "control": [],
+   "suite": []
+  },
+  "SECRET": {
+   "classification": "BEST-PRACTICE",
+   "state": "partial",
+   "owner": "engineering",
+   "note": "See the override for this row.",
+   "control": [],
+   "suite": []
+  },
+  "CI": {
+   "classification": "BEST-PRACTICE",
+   "state": "not_in_repo",
+   "owner": "unassigned",
+   "note": "There is no CI configuration in these repositories.",
+   "control": [],
+   "suite": []
+  },
+  "TEN": {
+   "classification": "BEST-PRACTICE",
+   "state": "implemented",
+   "owner": "engineering",
+   "note": "See the override for this row.",
+   "control": [],
+   "suite": []
+  },
+  "ID": {
+   "classification": "BEST-PRACTICE",
+   "state": "implemented",
+   "owner": "engineering",
+   "note": "See the override for this row.",
+   "control": [],
+   "suite": []
+  },
+  "AUTH": {
+   "classification": "BEST-PRACTICE",
+   "state": "implemented",
+   "owner": "engineering",
+   "note": "See the override for this row.",
+   "control": [],
+   "suite": []
+  },
+  "DOC": {
+   "classification": "BEST-PRACTICE",
+   "state": "implemented",
+   "owner": "engineering",
+   "note": "See the override for this row.",
+   "control": [],
+   "suite": []
+  },
+  "CORPUS": {
+   "classification": "APPLIES NOW",
+   "state": "not_in_repo",
+   "owner": "unassigned",
+   "note": "The corpus is built by a separate project; this is a record for its owner to fill.",
+   "control": [
+    "Backend/compliance/corpus_sources.md"
+   ],
+   "suite": []
+  },
+  "RAG": {
+   "classification": "BEST-PRACTICE",
+   "state": "implemented",
+   "owner": "engineering",
+   "note": "See the override for this row.",
+   "control": [],
+   "suite": []
+  },
+  "QUAL": {
+   "classification": "BEST-PRACTICE",
+   "state": "partial",
+   "owner": "engineering",
+   "note": "See the override for this row.",
+   "control": [],
+   "suite": []
+  },
+  "AGENT": {
+   "classification": "NOT CURRENTLY APPLICABLE",
+   "state": "not_applicable",
+   "owner": "engineering",
+   "note": "The model has no tools, fetches nothing and reads no file. Applies when an agent or a tool is added.",
+   "control": [],
+   "suite": []
+  },
+  "WEB": {
+   "classification": "BEST-PRACTICE",
+   "state": "implemented",
+   "owner": "engineering",
+   "note": "See the override for this row.",
+   "control": [],
+   "suite": []
+  },
+  "DBX": {
+   "classification": "BEST-PRACTICE",
+   "state": "implemented",
+   "owner": "engineering",
+   "note": "See the override for this row.",
+   "control": [],
+   "suite": []
+  },
+  "OBJ": {
+   "classification": "NOT CURRENTLY APPLICABLE",
+   "state": "not_applicable",
+   "owner": "engineering",
+   "note": "Files are on the server's own disk and leave only through authorized routes; there is no object store or CDN. Applies when storage moves to one.",
+   "control": [
+    "Backend/documents/service.py"
+   ],
+   "suite": []
+  },
+  "IAM": {
+   "classification": "BEST-PRACTICE",
+   "state": "not_in_repo",
+   "owner": "unassigned",
+   "note": "Cloud accounts and their permissions. Not in these repositories.",
+   "control": [],
+   "suite": []
+  },
+  "CICD": {
+   "classification": "BEST-PRACTICE",
+   "state": "not_in_repo",
+   "owner": "unassigned",
+   "note": "There is no CI configuration or branch protection in these repositories.",
+   "control": [],
+   "suite": []
+  },
+  "OSS": {
+   "classification": "BEST-PRACTICE",
+   "state": "partial",
+   "owner": "engineering",
+   "note": "See the override for this row.",
+   "control": [],
+   "suite": []
+  },
+  "EMAIL": {
+   "classification": "BEST-PRACTICE",
+   "state": "implemented",
+   "owner": "engineering",
+   "note": "See the override for this row.",
+   "control": [],
+   "suite": []
+  },
+  "NOTIF": {
+   "classification": "BEST-PRACTICE",
+   "state": "implemented",
+   "owner": "engineering",
+   "note": "See the override for this row.",
+   "control": [],
+   "suite": []
+  },
+  "BILL": {
+   "classification": "APPLIES NOW",
+   "state": "implemented",
+   "owner": "engineering",
+   "note": "See the override for this row.",
+   "control": [],
+   "suite": []
+  },
+  "MKT": {
+   "classification": "APPLIES NOW",
+   "state": "not_in_repo",
+   "owner": "unassigned",
+   "note": "About marketing, which is not in these repositories. The app's own copy is linted.",
+   "control": [
+    "Backend/compliance/claims_register.md"
+   ],
+   "suite": []
+  },
+  "PUB": {
+   "classification": "CONDITIONAL",
+   "state": "not_applicable",
+   "owner": "engineering",
+   "note": "The product has no public or community content. Applies if it gains any.",
+   "control": [],
+   "suite": []
+  },
+  "EXP": {
+   "classification": "BEST-PRACTICE",
+   "state": "implemented",
+   "owner": "engineering",
+   "note": "Authorized, scoped, expiring and audited.",
+   "control": [
+    "Backend/exports/service.py",
+    "Backend/exports/builder.py"
+   ],
+   "suite": [
+    "Backend/scratchpad/export_check.py"
+   ]
+  },
+  "DEL": {
+   "classification": "BEST-PRACTICE",
+   "state": "implemented",
+   "owner": "engineering",
+   "note": "A recorded stop of the deletion walk.",
+   "control": [
+    "Backend/retention/deletion.py"
+   ],
+   "suite": [
+    "Backend/scratchpad/deletion_graph_check.py"
+   ]
+  },
+  "RET": {
+   "classification": "BEST-PRACTICE",
+   "state": "partial",
+   "owner": "engineering",
+   "note": "See the override for this row.",
+   "control": [],
+   "suite": []
+  },
+  "MON": {
+   "classification": "BEST-PRACTICE",
+   "state": "gap",
+   "owner": "unassigned",
+   "note": "The event is audited; nothing alerts on it. Alerting needs infrastructure that is not in these repositories.",
+   "control": [
+    "Backend/orchestration/audit.py"
+   ],
+   "suite": []
+  },
+  "HOLD": {
+   "classification": "BEST-PRACTICE",
+   "state": "implemented",
+   "owner": "engineering",
+   "note": "Placing and releasing need the governance capability and a reason, are audited and notified, and deletion respects them.",
+   "control": [
+    "Backend/retention/holds.py"
+   ],
+   "suite": [
+    "Backend/scratchpad/legal_hold_check.py",
+    "Backend/scratchpad/deletion_graph_check.py"
+   ]
+  },
+  "AUD": {
+   "classification": "BEST-PRACTICE",
+   "state": "implemented",
+   "owner": "engineering",
+   "note": "See the override for this row.",
+   "control": [],
+   "suite": []
+  },
+  "SIGN": {
+   "classification": "NOT CURRENTLY APPLICABLE",
+   "state": "not_applicable",
+   "owner": "engineering",
+   "note": "There is no signing feature. Applies before one is built.",
+   "control": [],
+   "suite": []
+  },
+  "GOV": {
+   "classification": "CONTRACTUAL",
+   "state": "not_in_repo",
+   "owner": "unassigned",
+   "note": "Arises from a public-sector customer's contract. None is recorded here.",
+   "control": [],
+   "suite": []
+  },
+  "SUB": {
+   "classification": "BEST-PRACTICE",
+   "state": "not_in_repo",
+   "owner": "unassigned",
+   "note": "A process for changing providers. processors.json is the inventory it would update.",
+   "control": [
+    "Backend/compliance/processors.json"
+   ],
+   "suite": []
+  },
+  "INT": {
+   "classification": "CONDITIONAL",
+   "state": "not_in_repo",
+   "owner": "unassigned",
+   "note": "Applies when the product is offered outside India. Where data is processed is not known from the code.",
+   "control": [],
+   "suite": []
+  },
+  "LANG": {
+   "classification": "NOT CURRENTLY APPLICABLE",
+   "state": "not_applicable",
+   "owner": "engineering",
+   "note": "There is no translation feature or provider. A draft can be generated in several languages by the same model, and carries the same review notice.",
+   "control": [],
+   "suite": []
+  },
+  "ANA": {
+   "classification": "NOT CURRENTLY APPLICABLE",
+   "state": "not_applicable",
+   "owner": "engineering",
+   "note": "There is no analytics or telemetry; a suite fails if a third-party origin appears.",
+   "control": [
+    "Frontend/scratchpad/security-check.mjs"
+   ],
+   "suite": [
+    "Frontend/scratchpad/security-check.mjs"
+   ]
+  },
+  "DEBUG": {
+   "classification": "BEST-PRACTICE",
+   "state": "not_in_repo",
+   "owner": "unassigned",
+   "note": "How people handle production data when debugging. A matter of policy.",
+   "control": [],
+   "suite": []
+  },
+  "INS": {
+   "classification": "BEST-PRACTICE",
+   "state": "not_in_repo",
+   "owner": "unassigned",
+   "note": "About staff and their access to infrastructure. A matter of policy.",
+   "control": [],
+   "suite": []
+  },
+  "END": {
+   "classification": "BEST-PRACTICE",
+   "state": "not_in_repo",
+   "owner": "unassigned",
+   "note": "Staff devices. A matter of policy.",
+   "control": [],
+   "suite": []
+  },
+  "APP": {
+   "classification": "NOT CURRENTLY APPLICABLE",
+   "state": "not_applicable",
+   "owner": "engineering",
+   "note": "There is no mobile or desktop client.",
+   "control": [],
+   "suite": []
+  },
+  "CRASH": {
+   "classification": "NOT CURRENTLY APPLICABLE",
+   "state": "not_applicable",
+   "owner": "engineering",
+   "note": "There is no crash reporting.",
+   "control": [],
+   "suite": []
+  },
+  "SUG": {
+   "classification": "BEST-PRACTICE",
+   "state": "implemented",
+   "owner": "engineering",
+   "note": "Suggestions come from the public corpus; a customer's query teaches it nothing by default.",
+   "control": [
+    "Backend/services/alias_learning_service.py"
+   ],
+   "suite": [
+    "Backend/scratchpad/logging_check.py",
+    "Backend/scratchpad/authz_leakage_check.py"
+   ]
+  },
+  "BAK": {
+   "classification": "BEST-PRACTICE",
+   "state": "not_in_repo",
+   "owner": "unassigned",
+   "note": "Backups are not configured or described in these repositories.",
+   "control": [],
+   "suite": []
+  },
+  "DR": {
+   "classification": "BEST-PRACTICE",
+   "state": "not_in_repo",
+   "owner": "unassigned",
+   "note": "Disaster recovery is not described in these repositories.",
+   "control": [],
+   "suite": []
+  },
+  "DOS": {
+   "classification": "BEST-PRACTICE",
+   "state": "implemented",
+   "owner": "engineering",
+   "note": "See the override for this row.",
+   "control": [],
+   "suite": []
+  },
+  "WH": {
+   "classification": "BEST-PRACTICE",
+   "state": "implemented",
+   "owner": "engineering",
+   "note": "Signature, once-only event id, and an audit of what it changed.",
+   "control": [
+    "Backend/billing/webhooks.py",
+    "Backend/billing/signatures.py"
+   ],
+   "suite": [
+    "Backend/scratchpad/billing_check.py"
+   ]
+  },
+  "APIKEY": {
+   "classification": "NOT CURRENTLY APPLICABLE",
+   "state": "not_applicable",
+   "owner": "engineering",
+   "note": "There are no customer API keys. Applies when they are added.",
+   "control": [],
+   "suite": []
+  },
+  "LINK": {
+   "classification": "BEST-PRACTICE",
+   "state": "implemented",
+   "owner": "engineering",
+   "note": "Scoped to one item and one recipient, expiring, revocable, audited.",
+   "control": [
+    "Backend/sharing/external.py",
+    "Backend/sharing/service.py"
+   ],
+   "suite": [
+    "Backend/scratchpad/external_share_check.py"
+   ]
+  },
+  "SET": {
+   "classification": "BEST-PRACTICE",
+   "state": "partial",
+   "owner": "engineering",
+   "note": "See the override for this row.",
+   "control": [],
+   "suite": []
+  },
+  "ADM": {
+   "classification": "BEST-PRACTICE",
+   "state": "implemented",
+   "owner": "engineering",
+   "note": "See the override for this row.",
+   "control": [],
+   "suite": []
+  },
+  "SLA": {
+   "classification": "CONTRACTUAL",
+   "state": "not_in_repo",
+   "owner": "unassigned",
+   "note": "A promise in a customer contract. What the system actually does is in retention_matrix.md and processors.json, for whoever drafts one.",
+   "control": [
+    "Backend/compliance/retention_matrix.md"
+   ],
+   "suite": []
+  },
+  "POLICY": {
+   "classification": "APPLIES NOW",
+   "state": "not_in_repo",
+   "owner": "unassigned",
+   "note": "The notices are not written. The facts they must match are in data_map.json, processors.json and retention_matrix.md.",
+   "control": [
+    "Backend/compliance/data_map.json",
+    "Backend/compliance/processors.json"
+   ],
+   "suite": []
+  }
+ }
+}
