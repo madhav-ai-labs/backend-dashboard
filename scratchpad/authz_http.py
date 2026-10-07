@@ -18,6 +18,9 @@ from pathlib import Path
 
 os.environ["AUTH_DISABLED"] = "false"
 os.environ.setdefault("INTERACTIVE_RATE_PER_MINUTE", "100000")
+# Every suite signs in from one address; the anonymous limit is for the suite
+# that tests it (web_hardening_check sets its own value before importing this).
+os.environ.setdefault("ANONYMOUS_RATE_PER_MINUTE", "0")
 os.environ.setdefault("HEALING_WORKER_ENABLED", "false")
 os.environ.setdefault("ORCHESTRATION_WORKERS_ENABLED", "false")
 

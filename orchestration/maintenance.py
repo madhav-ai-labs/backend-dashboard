@@ -1,0 +1,166 @@
+"""The housekeeping that makes a retention promise true.
+
+    run_once()   -> one pass, under a lock; safe to call from any process
+
+A retention window that nothing enforces is a sentence in a policy. Before
+this, `retention.sweep()` and `exports.sweep()` existed and were called by
+nothing, finished jobs kept the text they were given and the text they produced
+for ever, and the search query log only grew.
+
+One pass does six things, each on its own so that one failing does not stop
+the rest:
+
+1. **Due deletion requests** (`retention/deletion.execute_due`) — a matter
+   deleted thirty days ago is actually removed, from every store.
+2. **The retention sweep** — items marked before deletion requests existed.
+3. **Expired exports** — the file leaves the disk when its link expires.
+4. **Old job records** — a job that finished more than
+   `retention.job_records_days` ago (30) is emptied of its payload, result and
+   stream frames. The row stays: counts and provenance do not need the text.
+5. **Old search events** — query-log rows tied to a workspace and older than
+   `retention.search_events_days` (180) are deleted.
+6. **Delivered mail** — outbox rows that were sent more than
+   `retention.outbound_messages_days` ago (30) are deleted. Unsent ones stay.
+
+The windows are platform settings, read each pass, and `0` switches that step
+off. Nothing here marks anything for deletion: it only carries out what was
+already scheduled or already expired.
+
+An advisory lock makes the pass single-flight across processes, so a second API
+instance skips rather than racing the first.
+"""
+from __future__ import annotations
+
+import logging
+from typing import Any, Callable
+
+from Backend.authz import settings as platform_settings
+from Backend.db import db_cursor, fetch_all
+
+log = logging.getLogger("madhav.orchestration.maintenance")
+
+LOCK_KEY = "madhav:maintenance"
+DEFAULT_JOB_RECORD_DAYS = 30
+DEFAULT_SEARCH_EVENT_DAYS = 180
+DEFAULT_OUTBOUND_MESSAGE_DAYS = 30
+BATCH = 500
+
+
+def _due_deletions() -> dict[str, Any]:
+    from Backend.retention import deletion
+
+    return deletion.execute_due(limit=100)
+
+
+def _retention_sweep() -> dict[str, Any]:
+    from Backend.retention import service
+
+    swept = service.sweep(limit=100)
+    return {"examined": swept["examined"], "purged": len(swept["purged"]), "held": len(swept["held"]),
+            "failed": len(swept["failed"])}
+
+
+def _expired_exports() -> dict[str, Any]:
+    from Backend.exports import service
+
+    return service.sweep()
+
+
+def prune_job_records(days: int | None = None, *, organization_id: int | None = None) -> dict[str, Any]:
+    """Empty finished jobs older than the window. Returns how many.
+
+    `organization_id` narrows the pass to one workspace (an operator acting on
+    a request, or a check suite); the scheduled pass covers all of them.
+    """
+    from Backend.retention import deletion
+
+    window = platform_settings.get_int("retention.job_records_days", DEFAULT_JOB_RECORD_DAYS) if days is None else days
+    if window <= 0:
+        return {"skipped": "disabled"}
+    rows = fetch_all(
+        """
+        SELECT id FROM orch_jobs
+        WHERE status NOT IN ('created', 'queued', 'running', 'retrying', 'committing')
+          AND COALESCE(finished_at, updated_at) < NOW() - make_interval(days => %s)
+          AND NOT (payload ? 'scrubbed')
+          AND (%s::bigint IS NULL OR organization_id = %s)
+        ORDER BY id LIMIT %s
+        """,
+        [window, organization_id, organization_id, BATCH])
+    return {"window_days": window, "job_records_emptied": deletion.scrub_job_records([int(r["id"]) for r in rows])}
+
+
+def prune_search_events(days: int | None = None, *, organization_id: int | None = None) -> dict[str, Any]:
+    """Delete query-log rows older than the window. Only rows tied to a
+    workspace: those are the ones that record what somebody searched for."""
+    window = (platform_settings.get_int("retention.search_events_days", DEFAULT_SEARCH_EVENT_DAYS)
+              if days is None else days)
+    if window <= 0:
+        return {"skipped": "disabled"}
+    with db_cursor(commit=True) as cur:
+        cur.execute(
+            """
+            DELETE FROM search_learning_events WHERE id IN (
+                SELECT id FROM search_learning_events
+                WHERE organization_id IS NOT NULL AND created_at < NOW() - make_interval(days => %s)
+                  AND (%s::bigint IS NULL OR organization_id = %s)
+                ORDER BY id LIMIT %s)
+            RETURNING id
+            """,
+            [window, organization_id, organization_id, BATCH])
+        return {"window_days": window, "search_events_deleted": len(cur.fetchall())}
+
+
+def prune_outbound_messages(days: int | None = None, *, organization_id: int | None = None) -> dict[str, Any]:
+    """Delete delivered mail older than the window.
+
+    The outbox keeps each message's body so it can be delivered and retried.
+    Once sent, that body is an invitation link or a one-time code that has long
+    expired — and the address it went to. Unsent messages are kept: they are
+    still owed.
+    """
+    window = (platform_settings.get_int("retention.outbound_messages_days", DEFAULT_OUTBOUND_MESSAGE_DAYS)
+              if days is None else days)
+    if window <= 0:
+        return {"skipped": "disabled"}
+    with db_cursor(commit=True) as cur:
+        cur.execute(
+            """
+            DELETE FROM outbound_messages WHERE id IN (
+                SELECT id FROM outbound_messages
+                WHERE status = 'sent' AND created_at < NOW() - make_interval(days => %s)
+                  AND (%s::bigint IS NULL OR organization_id = %s)
+                ORDER BY id LIMIT %s)
+            RETURNING id
+            """,
+            [window, organization_id, organization_id, BATCH])
+        return {"window_days": window, "messages_deleted": len(cur.fetchall())}
+
+
+STEPS: tuple[tuple[str, Callable[[], dict[str, Any]]], ...] = (
+    ("deletions", _due_deletions),
+    ("retention", _retention_sweep),
+    ("exports", _expired_exports),
+    ("job_records", prune_job_records),
+    ("search_events", prune_search_events),
+    ("outbound_messages", prune_outbound_messages),
+)
+
+
+def run_once() -> dict[str, Any]:
+    """One pass. Returns what each step did, or `{"skipped": "locked"}`."""
+    with db_cursor(commit=True) as lock:
+        # Transaction-scoped, so it is released however this block ends —
+        # including a crash, which a session lock on a pooled connection would
+        # outlive.
+        lock.execute("SELECT pg_try_advisory_xact_lock(hashtext(%s)) AS held", [LOCK_KEY])
+        if not lock.fetchone()["held"]:
+            return {"skipped": "locked"}
+        summary: dict[str, Any] = {}
+        for name, step in STEPS:
+            try:
+                summary[name] = step()
+            except Exception as exc:
+                log.error("maintenance step %s failed: %s: %s", name, type(exc).__name__, exc, exc_info=exc)
+                summary[name] = {"error": type(exc).__name__}
+        return summary

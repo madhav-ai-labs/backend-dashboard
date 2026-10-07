@@ -34,6 +34,9 @@ on the model.
 
 Reserved capacity (§34): an organisation granted reserved workers gets extra
 threads that prefer its jobs and take anyone's when it has none.
+
+Maintenance, every `MAINTENANCE_INTERVAL_SECONDS` (fifteen minutes): due
+deletions, expired exports and old job records — see `maintenance.py`.
 """
 from __future__ import annotations
 
@@ -54,6 +57,7 @@ log = logging.getLogger("madhav.orchestration.workers")
 RELAY_INTERVAL_S = 0.5
 WATCHDOG_INTERVAL_S = 5.0
 AUTOSCALE_INTERVAL_S = 10.0
+MAINTENANCE_FIRST_DELAY_S = 60.0
 IDLE_POLL_S = 1.0
 
 _wake = threading.Condition()
@@ -204,6 +208,7 @@ class Supervisor:
         }
         self._threads: list[threading.Thread] = []
         self.last_watchdog: dict[str, Any] = {}
+        self.last_maintenance: dict[str, Any] = {}
         self.last_probe_at = 0.0
 
     def start(self) -> None:
@@ -217,7 +222,8 @@ class Supervisor:
                 pool._reserved.clear()
             pool.resize()
         for target, name in ((self._relay_loop, "orch-relay"), (self._watchdog_loop, "orch-watchdog"),
-                             (self._autoscale_loop, "orch-autoscaler"), (self._probe_loop, "orch-health")):
+                             (self._autoscale_loop, "orch-autoscaler"), (self._probe_loop, "orch-health"),
+                             (self._maintenance_loop, "orch-maintenance")):
             thread = threading.Thread(target=target, name=name, daemon=True)
             thread.start()
             self._threads.append(thread)
@@ -284,12 +290,34 @@ class Supervisor:
                 log.warning("Health probe pass failed: %s", exc)
             self.stop_event.wait(max(5.0, float(get_settings().health_probe_seconds)))
 
+    def _maintenance_loop(self) -> None:
+        """Retention, export and job-record housekeeping (`maintenance.py`).
+
+        Its own thread, not a watchdog step: the watchdog renews leases every
+        few seconds and must never wait behind a purge. The first pass waits a
+        minute, so a restart is not also a sweep.
+        """
+        from Backend.orchestration import maintenance
+
+        self.stop_event.wait(MAINTENANCE_FIRST_DELAY_S)
+        while not self.stop_event.is_set():
+            interval = float(get_settings().maintenance_interval_seconds)
+            if interval <= 0:
+                self.stop_event.wait(60.0)
+                continue
+            try:
+                self.last_maintenance = maintenance.run_once()
+            except Exception as exc:
+                log.warning("Maintenance pass failed: %s", exc)
+            self.stop_event.wait(max(30.0, interval))
+
     def stats(self) -> dict[str, Any]:
         return {
             "started": self.started,
             "pools": {k.value: {"size": p.size(), "target": p.target, "base": p.base_size, "max": p.max_size,
                                 "busy": p.busy, "background_busy": p.background_busy} for k, p in self.pools.items()},
             "watchdog": self.last_watchdog,
+            "maintenance": self.last_maintenance,
         }
 
 

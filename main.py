@@ -42,9 +42,11 @@ from Backend.provisioning.bulk import BulkError
 from Backend.exports.service import ExportError
 from Backend.retention.holds import HoldError
 from Backend.retention.router import router as retention_router
+from Backend.retention.deletion import DeletionError
 from Backend.retention.service import RetentionError
 from Backend.support.router import router as support_router
 from Backend.support.service import SupportError
+from Backend.authz.entitlements import LimitReached
 from Backend.authz.guard import AccessDenied
 from Backend.authz.router import router as authz_router
 from Backend.config import get_settings
@@ -58,11 +60,15 @@ from Backend.orchestration.interactive import InteractiveRateLimitMiddleware
 from Backend.orchestration.router import router as orchestration_router
 from Backend.organizations.router import router as organizations_router
 from Backend.models import ChatRequest
+from Backend.policies.router import router as policies_router
+from Backend.policies.service import PolicyError
 from Backend.precedent.router import router as precedent_router
 from Backend.rag.router import router as rag_router
 from Backend.research.router import router as research_router
 from Backend.retrieval.router import route_query
 from Backend.search.search_router import router as search_router
+from Backend.security import logging as security_logging, startup as security_startup
+from Backend.security.middleware import SecurityMiddleware
 from Backend.sessions.router import router as sessions_router
 from Backend.sharing.external import ExternalError
 from Backend.sharing.external_router import router as external_router
@@ -73,8 +79,14 @@ from Backend.workspaces.router import router as workspaces_router
 from Backend.cases.service import get_case_viewer
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+# Before anything logs: query strings out of the access log, credentials and
+# addresses out of everything else.
+security_logging.install()
 log = logging.getLogger("madhav.backend")
 settings = get_settings()
+# Before any route exists: outside a local environment, running without
+# sign-in is a startup error rather than a setting (security/startup.py).
+security_startup.enforce(settings)
 
 
 @asynccontextmanager
@@ -137,6 +149,10 @@ app = FastAPI(
 # so the interactive rate limit is per user rather than per address.
 app.add_middleware(InteractiveRateLimitMiddleware)
 app.add_middleware(AuthMiddleware)
+# Outside authentication and inside CORS: the request id, the Origin check, the
+# anonymous rate limit and the response headers apply to every request, a 401
+# included, and a refusal issued here still reaches the browser readable.
+app.add_middleware(SecurityMiddleware)
 
 app.add_middleware(
     CORSMiddleware,
@@ -189,6 +205,8 @@ app.include_router(retention_router)
 app.include_router(exports_router)
 app.include_router(sharing_router)
 app.include_router(external_router)
+# Published notices and their acceptance. Reading needs no session.
+app.include_router(policies_router)
 
 
 @app.get("/")
@@ -269,6 +287,25 @@ async def hold_error(_: Request, err: HoldError):
     return _error(err.status, err.code, err.message)
 
 
+@app.exception_handler(DeletionError)
+async def deletion_error(_: Request, err: DeletionError):
+    return _error(err.status, err.code, err.message)
+
+
+@app.exception_handler(LimitReached)
+async def plan_limit_reached(_: Request, err: LimitReached):
+    return _error(err.status, err.code, err.message)
+
+
+@app.exception_handler(PolicyError)
+async def policy_error(_: Request, err: PolicyError):
+    from fastapi.responses import JSONResponse
+
+    # `data` is what is missing, or what the current version is: the form needs it.
+    return JSONResponse(status_code=err.status,
+                        content={"detail": {"code": err.code, "message": err.message, **err.data}})
+
+
 @app.exception_handler(SupportError)
 async def support_error(_: Request, err: SupportError):
     return _error(err.status, err.code, err.message)
@@ -322,7 +359,9 @@ def _legacy_chat(request: ChatRequest):
         result["latency_ms"] = round((time.time() - start) * 1000, 2)
         return result
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc))
+        from Backend.security.errors import report
+
+        raise HTTPException(status_code=500, detail=report(log, exc, "chat search"))
 
 
 @app.get("/case/{case_uid_or_id}")
