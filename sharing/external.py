@@ -23,6 +23,8 @@ from Backend.authz.principal import Principal, external_principal
 from Backend.config import get_settings
 from Backend.db import db_cursor, fetch_one, to_jsonable
 from Backend.messaging import outbox
+# One allowlist for every place a stored file is shown in a browser.
+from Backend.security.filetype import INLINE_TYPES
 from Backend.sharing.service import share_comments, share_limits, token_hash
 
 EXTERNAL_COOKIE = "madhav_external"
@@ -313,9 +315,6 @@ def view(p: Principal, share_uid: str) -> dict:
         "access_ends_at": to_jsonable(min(share["expires_at"], share["trial_ends_at"])),
         "resource": body,
     }
-
-
-INLINE_TYPES = frozenset({"application/pdf", "image/png", "image/jpeg", "text/plain"})
 
 
 def stored_file(p: Principal, share_uid: str, *, download: bool) -> dict:

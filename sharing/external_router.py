@@ -13,8 +13,10 @@ from pydantic import BaseModel, Field
 
 from Backend.authz.principal import Principal, acting_as
 from Backend.config import get_settings
+from Backend.security import filetype
 from Backend.sharing import external
 from Backend.sharing.external import EXTERNAL_COOKIE, EXTERNAL_COOKIE_PATH, ExternalError
+from Backend.security.models import StrictModel
 
 router = APIRouter(prefix="/external", tags=["External viewer"])
 
@@ -30,7 +32,7 @@ def _require(request: Request) -> Principal:
     return p
 
 
-class TokenBody(BaseModel):
+class TokenBody(StrictModel):
     token: str = Field(min_length=10, max_length=200)
 
 
@@ -82,12 +84,13 @@ def file(share_uid: str, request: Request, download: bool = False):
     p = _require(request)
     with acting_as(p):
         spec = external.stored_file(p, share_uid, download=download)
-    headers = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
+    headers = filetype.response_headers(spec["media_type"], disposition=spec["disposition"])
     if "content" in spec:
         return Response(spec["content"], media_type=spec["media_type"], headers={
             **headers, "Content-Disposition": f'attachment; filename="{spec["filename"]}"'})
-    return FileResponse(spec["path"], media_type=spec["media_type"], filename=spec["filename"],
-                        content_disposition_type=spec["disposition"], headers=headers)
+    return FileResponse(spec["path"],
+                        media_type=filetype.served_type(spec["media_type"], disposition=spec["disposition"]),
+                        filename=spec["filename"], content_disposition_type=spec["disposition"], headers=headers)
 
 
 @router.get("/shares/{share_uid}/comments")
@@ -97,7 +100,7 @@ def comments(share_uid: str, request: Request):
         return {"results": external.comments(p, share_uid)}
 
 
-class CommentBody(BaseModel):
+class CommentBody(StrictModel):
     body: str = Field(min_length=1, max_length=5000)
 
 
