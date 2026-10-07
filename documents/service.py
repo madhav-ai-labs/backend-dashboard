@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import hashlib
+import logging
+import secrets
 from pathlib import Path
 from typing import Any
 
@@ -12,9 +14,17 @@ from Backend.db import as_jsonb, db_cursor, execute, fetch_all, fetch_one, rows_
 from Backend.documents.chunker import chunk_text
 from Backend.documents.classifier import classify_document
 from Backend.documents.evidence_extractor import extract_issue_candidates, extract_timeline_candidates
-from Backend.documents.parser import extract_text
+from Backend.documents import sandbox
 from Backend.notifications import producers
 from Backend.auth.context import get_current_context
+from Backend.security import filetype
+
+log = logging.getLogger("madhav.documents")
+
+#: What extraction is attempted on. Anything else is stored and served as a
+#: download, and reading it as text would only produce noise.
+_EXTRACTABLE = ("application/pdf", filetype.DOCX, "text/plain", "text/csv", "application/json",
+                "application/rtf")
 
 READ_CHUNK_SIZE = 1024 * 1024  # 1 MB
 
@@ -111,10 +121,20 @@ async def _store_upload(file: UploadFile, matter_uid: str | None, *, feature: st
 
     digest = hashlib.sha256(content).hexdigest()
     safe_name = Path(file.filename or f"upload-{digest[:8]}").name
+    # What the bytes are, not what the browser said. A blocked type raises
+    # here, before anything is written (BlockedFile is a ValueError).
+    detected = filetype.sniff(content, safe_name)
     dest_dir = s.storage_path / "uploads" / str(ctx["organization_id"])
     dest_dir.mkdir(parents=True, exist_ok=True)
-    path = dest_dir / f"{digest[:16]}-{safe_name}"
+    # An internal key: the client's filename can carry a party's name, and has
+    # no business in a path on disk. It is kept in the row, for display only.
+    # Unique per upload, so removing one document never removes another's file.
+    path = dest_dir / f"{digest[:32]}-{secrets.token_hex(4)}{detected.extension}"
     path.write_bytes(content)
+    declared = (file.content_type or "").split(";")[0].strip().lower()
+    upload_meta = {"detected_kind": detected.kind}
+    if declared and declared != detected.mime:
+        upload_meta["declared_mime"] = declared[:120]
 
     rows = execute(
         """
@@ -123,7 +143,7 @@ async def _store_upload(file: UploadFile, matter_uid: str | None, *, feature: st
         RETURNING id, document_uid::text, organization_id, matter_id, uploaded_by_user_id, document_type, title, file_name, mime_type, file_size_bytes, extraction_status, feature, classification, metadata, created_at, updated_at
         """,
         [ctx["organization_id"], matter_id, ctx["user_id"], classify_document(safe_name, ""), safe_name, safe_name,
-         file.content_type, len(content), str(path), digest, as_jsonb({}), feature, classification],
+         detected.mime, len(content), str(path), digest, as_jsonb(upload_meta), feature, classification],
         returning=True,
     )
     return rows[0]
@@ -150,18 +170,28 @@ def extract_document(document_uid: str, *, before_commit=None) -> dict[str, Any]
     doc = _document_row(document_uid)
     if not doc or doc["is_deleted"]:
         raise LookupError(f"Document {document_uid} no longer exists")
-    try:
-        text = extract_text(Path(doc["storage_path"]), doc["mime_type"])
-        status = "completed" if text else "empty"
-        parse_error = None
-    except Exception as exc:
-        text, status, parse_error = "", "failed", str(exc)
+    truncated = False
+    if (doc.get("mime_type") or "") not in _EXTRACTABLE:
+        text, status, parse_error = "", "empty", None
+    else:
+        try:
+            extracted = sandbox.extract(Path(doc["storage_path"]), doc["mime_type"])
+            text, truncated = extracted.text, extracted.truncated
+            status = "completed" if text else "empty"
+            parse_error = None
+        except sandbox.ExtractionRefused as refused:
+            # A sentence written for the uploader, never the parser's own.
+            text, status, parse_error = "", "failed", refused.message
+        except Exception as exc:
+            log.error("document %s could not be read: %s: %s", document_uid, type(exc).__name__, exc)
+            text, status, parse_error = "", "failed", "This document could not be read."
 
     doc_type = classify_document(doc["file_name"], text)
     chunks = chunk_text(text)
     if before_commit is not None:
         before_commit()
-    metadata = {**(doc.get("metadata") or {}), **({"parse_error": parse_error} if parse_error else {})}
+    metadata = {**(doc.get("metadata") or {}), **({"parse_error": parse_error} if parse_error else {}),
+                **({"extraction_truncated": True} if truncated else {})}
     execute(
         """
         UPDATE workspace_documents SET extracted_text = %s, extraction_status = %s, document_type = %s,
@@ -236,9 +266,11 @@ def _legacy_ingest(stored: dict[str, Any]) -> dict[str, Any]:
 def _document_filters(matter_uid: str | None, feature: str | None = None) -> tuple[str, list[Any]]:
     """The WHERE shared by the list and the count, so the two cannot disagree —
     and both only ever over the documents the caller may read."""
+    from Backend.retention.service import listed
+
     where, scope_params = guard.scope("document", "view", "d")
     params: list[Any] = list(scope_params)
-    where += " AND d.is_deleted = false"
+    where += f" AND d.is_deleted = false AND {listed('d')}"
     if matter_uid:
         where += " AND m.matter_uid::text = %s"
         params.append(matter_uid)
@@ -288,6 +320,8 @@ def count_documents_by_matter(matter_uids: list[str]) -> dict[str, int]:
     uids = [u for u in dict.fromkeys(matter_uids) if u]
     if not uids:
         return {}
+    from Backend.retention.service import listed
+
     where, params = guard.scope("document", "view", "d")
     params = [*params, uids]
     rows = fetch_all(
@@ -295,7 +329,7 @@ def count_documents_by_matter(matter_uids: list[str]) -> dict[str, int]:
         SELECT m.matter_uid::text AS matter_uid, COUNT(*) AS count
         FROM workspace_documents d
         JOIN workspace_matters m ON m.id = d.matter_id
-        WHERE {where} AND d.is_deleted = false AND m.matter_uid::text = ANY(%s)
+        WHERE {where} AND d.is_deleted = false AND {listed('d')} AND m.matter_uid::text = ANY(%s)
         GROUP BY 1
         """,
         params,
@@ -416,6 +450,33 @@ def get_document_chunks(document_uid: str, limit: int = 100) -> list[dict[str, A
     return rows_to_jsonable(rows)
 
 
+def purge_derived(document_id: int) -> dict[str, Any]:
+    """Remove what was computed from a document and kept beside it.
+
+    The timeline and issue candidates in its metadata are sentences lifted
+    from the text, so they are the text. Called by the deletion walk
+    (`retention/deletion.py`) after the payload itself has gone.
+    """
+    execute("UPDATE workspace_documents SET metadata = '{}'::jsonb WHERE id = %s", [document_id])
+    return {"document_intelligence": True}
+
+
+def purge_chunks(document_id: int) -> dict[str, Any]:
+    """Remove every chunk of a document, and report that none is left.
+
+    Chunks are what retrieval reads and what an embedding would be computed
+    from. `purge_payload` already removes them; this is the deletion walk's own
+    stop for them, so a purge that resumed half way still ends with a count of
+    zero written down rather than assumed.
+    """
+    with db_cursor(commit=True) as cur:
+        cur.execute("DELETE FROM workspace_document_chunks WHERE document_id = %s RETURNING id", [document_id])
+        removed = len(cur.fetchall())
+    remaining = fetch_one("SELECT count(*) AS n FROM workspace_document_chunks WHERE document_id = %s",
+                          [document_id])
+    return {"chunks_removed": removed, "chunks_remaining": int((remaining or {}).get("n") or 0)}
+
+
 def purge_payload(document_id: int) -> dict[str, Any]:
     """Remove a document's content, keeping its row as a tombstone.
 
@@ -433,9 +494,12 @@ def purge_payload(document_id: int) -> dict[str, Any]:
         row = cur.fetchone() or {}
         cur.execute("DELETE FROM workspace_document_chunks WHERE document_id = %s RETURNING id", [document_id])
         removed["chunks"] = len(cur.fetchall())
+        # The name goes with the content: a file is usually called what it is
+        # about ("Sharma bail order.pdf"), and the row outlives the purge.
         cur.execute(
             "UPDATE workspace_documents SET extracted_text = NULL, storage_path = NULL, storage_hash = NULL, "
-            "is_deleted = true, file_size_bytes = 0 WHERE id = %s", [document_id])
+            "is_deleted = true, file_size_bytes = 0, title = 'Deleted document', file_name = NULL "
+            "WHERE id = %s", [document_id])
         removed["bytes"] = int(row.get("file_size_bytes") or 0)
     path = stored_file_path(row.get("storage_path")) if row.get("storage_path") else None
     if path is not None:

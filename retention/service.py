@@ -4,6 +4,7 @@
     restore(p, type, uid)                          -> cancel a schedule
     purge(p, type, uid, reason=...)                -> remove the payload
     sweep(limit=...)                               -> purge what is due
+    listed(alias)                                  -> SQL: not scheduled, not purged
     policy(p) / set_policy(p, ...)                 -> the organization's windows
     organization_state(p, state=...)               -> the whole workspace
 
@@ -20,8 +21,10 @@ passed, no active legal hold over the item or its matter, and an explicit act
 scheduled). There is no timer that can delete a matter on its own.
 
 **`deleted` is a tombstone, not a hole.** The payload goes — file bytes,
-extracted text, chunks, the draft's content — and the row stays, so the audit
-trail still resolves what happened and to what.
+extracted text, chunks, the draft's content, and the names it was filed under —
+and the row stays, so the audit trail still resolves what happened and to what.
+The walk through every store a copy can live in is `retention/deletion.py`;
+this module decides *whether* a purge may happen, that one carries it out.
 
 **Nothing here is driven by billing.** An expired contract or a reduced
 entitlement marks nothing: those restrict new work, and deletion is a separate,
@@ -107,6 +110,22 @@ def grace_days(org_id: int) -> int:
         return DEFAULT_GRACE_DAYS
 
 
+def listed(alias: str | None = None) -> str:
+    """SQL: this row belongs in a list — neither scheduled for deletion nor purged.
+
+    Deleting something hides it at once, and the grace period is for changing
+    your mind, not for carrying on working. So every list and count applies
+    this beside its `guard.scope(...)`.
+
+    Kept apart from `scope_sql` on purpose. That answers "may this person read
+    this row", and must keep agreeing with `authorize` row for row; a scheduled
+    item *is* still readable by its address, which is how it can be reviewed
+    and restored. This answers a different question: is it shown.
+    """
+    column = f"{alias}.retention_state" if alias else "retention_state"
+    return f"{column} NOT IN ('marked_for_deletion', 'deleted')"
+
+
 def assert_transition(current: str, target: str) -> None:
     if target not in STATES:
         raise RetentionError("invalid", f"Unknown retention state '{target}'.", status=422)
@@ -140,24 +159,51 @@ def schedule(p: Principal, resource_type: str, resource_uid: str, *, state: str,
     if state == "deleted":
         raise RetentionError("invalid", "Removing the data is a purge, not a schedule.", status=422)
 
-    purge_after = None
+    from Backend.retention import deletion
+
     if state == "marked_for_deletion":
-        purge_after = clock.now() + timedelta(days=grace_days(org))
+        # Scheduling a deletion is one thing however it was asked for: a
+        # tracked request, which for a matter carries everything in it.
+        if current == "marked_for_deletion":
+            existing = fetch_one("SELECT purge_after FROM retention_states WHERE resource_type = %s "
+                                 "AND resource_id = %s", [resource_type, int(target.id)])
+            return {"resource_type": resource_type, "uid": resource_uid, "state": state,
+                    "purge_after": to_jsonable((existing or {}).get("purge_after")), "note": _KEPT_NOTE}
+        scheduled = deletion.schedule_authorized(p, target, resource_type, resource_uid, reason=reason,
+                                                 action=f"{resource_type}.{verb}", previous=current)
+        return {"resource_type": resource_type, "uid": resource_uid, "state": state,
+                "purge_after": scheduled["purge_after"], "items": scheduled["items"],
+                "held": scheduled["held"], "note": _KEPT_NOTE}
+
+    if current == "marked_for_deletion":
+        if deletion.started(resource_type, int(target.id)):
+            raise RetentionError("conflict", "Removal has already started and cannot be undone.", status=409)
+        if resource_type != "matter" and target.matter_id is not None:
+            parent = fetch_one("SELECT retention_state FROM workspace_matters WHERE id = %s", [target.matter_id])
+            if (parent or {}).get("retention_state") == "marked_for_deletion":
+                # Bringing one item back out of a matter that is still going
+                # would leave it attached to something about to be removed.
+                raise RetentionError("conflict", "This is scheduled with its matter. Restore the matter and "
+                                                 "it comes back with it.", status=409)
     with db_cursor(commit=True) as cur:
         _write_state(cur, org, resource_type, int(target.id), state, reason=reason,
-                     purge_after=purge_after, actor=p)
+                     purge_after=None, actor=p)
+        restored = (deletion.cancel(resource_type, int(target.id), actor=p, cur=cur)
+                    if current == "marked_for_deletion" else {"restored": 0})
         authz_audit.change(cur, p, "RETENTION_SCHEDULED" if state != "active" else "RETENTION_RESTORED",
                            organization_id=org, resource_type=resource_type, resource_id=resource_uid,
                            action=f"{resource_type}.{verb}", reason=reason or None,
                            matter_id=target.matter_id,
                            previous={"retention_state": current},
-                           new={"retention_state": state,
-                                "purge_after": purge_after.isoformat() if purge_after else None})
+                           new={"retention_state": state, "purge_after": None,
+                                "items_restored": restored["restored"]})
         bump_versions(cur, f"org:{org}")
     return {"resource_type": resource_type, "uid": resource_uid, "state": state,
-            "purge_after": to_jsonable(purge_after),
-            "note": ("The data is kept. It becomes eligible for removal after the date shown, and a legal "
-                     "hold would still prevent that." if state == "marked_for_deletion" else None)}
+            "purge_after": None, "items_restored": restored["restored"], "note": None}
+
+
+_KEPT_NOTE = ("The data is kept. It becomes eligible for removal after the date shown, and a legal "
+              "hold would still prevent that.")
 
 
 def restore(p: Principal, resource_type: str, resource_uid: str, *, reason: str = "") -> dict[str, Any]:
@@ -237,36 +283,61 @@ def purge(p: Principal | None, resource_type: str, resource_uid: str, *, reason:
                              f"A legal hold ({hold['title']}) requires this material to be preserved.",
                              status=409)
 
-    removed = _remove_payload(resource_type, int(target.id), org)
-    with db_cursor(commit=True) as cur:
-        _write_state(cur, org, resource_type, int(target.id), "deleted", reason=reason, purge_after=None,
-                     actor=p)
-        cur.execute(
-            """
-            INSERT INTO purge_tombstones (organization_id, resource_type, resource_id, resource_uid,
-                                          removed, reason, purged_by)
-            VALUES (%s, %s, %s, %s, %s::jsonb, %s, %s)
-            ON CONFLICT (resource_type, resource_id) DO UPDATE
-                SET removed = EXCLUDED.removed, reason = EXCLUDED.reason, purged_at = NOW()
-            """,
-            [org, resource_type, int(target.id), resource_uid, _json(removed), reason or "",
-             p.user_id if p else None],
-        )
-        authz_audit.change(cur, p, "RESOURCE_PURGED", organization_id=org, resource_type=resource_type,
-                           resource_id=resource_uid, action=f"{resource_type}.delete", reason=reason or None,
-                           matter_id=target.matter_id, new={"removed": removed})
-        bump_versions(cur, f"org:{org}")
+    # Decided; now carried out. The walk through every store a copy can live
+    # in — and the record of what it found at each — is the deletion request's.
+    from Backend.retention import deletion
+
+    request = deletion.ensure_request(resource_type, int(target.id), resource_uid, org, reason=reason,
+                                      actor=p, purge_after=due)
+    outcome = deletion.execute(int(request["id"]), actor=p, reason=reason, force_after=force_after)
+    if outcome["state"] != "completed":
+        if outcome["state"] == "legal_hold" or outcome["items"]["held"]:
+            raise RetentionError("legal_hold", "Something in this is under a legal hold and must be "
+                                               "preserved, so nothing was removed.", status=409)
+        raise RetentionError("conflict", "It could not all be removed. What was reached is recorded, "
+                                         "and removal can be run again.", status=409)
+    removed = next((step["detail"] for step in outcome["steps"] if step["step"] == "primary_data_removed"), {})
     log.info("purged %s %s for organization %s", resource_type, resource_uid, org)
-    return {"resource_type": resource_type, "uid": resource_uid, "state": "deleted", "removed": removed}
+    return {"resource_type": resource_type, "uid": resource_uid, "state": "deleted", "removed": removed,
+            "request_uid": outcome["request_uid"]}
+
+
+def _finalise_purge(cur, org: int, resource_type: str, resource_id: int, resource_uid: str,
+                    removed: dict[str, Any], *, reason: str, actor: Principal | None,
+                    matter_id: int | None) -> None:
+    """The tombstone: the last write of a purge, in the caller's transaction."""
+    _write_state(cur, org, resource_type, resource_id, "deleted", reason=reason, purge_after=None, actor=actor)
+    cur.execute(
+        """
+        INSERT INTO purge_tombstones (organization_id, resource_type, resource_id, resource_uid,
+                                      removed, reason, purged_by)
+        VALUES (%s, %s, %s, %s, %s::jsonb, %s, %s)
+        ON CONFLICT (resource_type, resource_id) DO UPDATE
+            SET removed = EXCLUDED.removed, reason = EXCLUDED.reason, purged_at = NOW()
+        """,
+        [org, resource_type, resource_id, resource_uid, _json(removed), reason or "",
+         actor.user_id if actor else None],
+    )
+    authz_audit.change(cur, actor, "RESOURCE_PURGED", organization_id=org, resource_type=resource_type,
+                       resource_id=resource_uid, action=f"{resource_type}.delete", reason=reason or None,
+                       matter_id=matter_id, new={"removed": removed})
+    bump_versions(cur, f"org:{org}")
+
+
+#: What a purged row is called afterwards. A title is content: a matter is
+#: named for its parties, a document for what it says.
+_TOMBSTONE_TITLES = {"matter": "Deleted matter", "document": "Deleted document", "artifact": "Deleted draft",
+                     "session": "Deleted session", "event": "Deleted event"}
 
 
 def _remove_payload(resource_type: str, resource_id: int, org: int) -> dict[str, Any]:
     """Delete the content and report what went, in counts.
 
     Deliberately not the row: audit must still resolve the thing that was
-    purged. Everything derived from the payload goes with it — chunks,
-    embeddings and the file on disk — because a copy left behind is not a
-    deletion.
+    purged. The content goes, and so does every name the row carried — a title
+    or a client's name left on a tombstone is the data that was asked to be
+    removed. What was *derived* from the payload (earlier versions, comments,
+    job records, shared links) is the next stops of `retention/deletion.py`.
     """
     removed: dict[str, Any] = {}
     if resource_type == "document":
@@ -277,23 +348,25 @@ def _remove_payload(resource_type: str, resource_id: int, org: int) -> dict[str,
         return purge_payload(resource_id)
     with db_cursor(commit=True) as cur:
         if resource_type == "artifact":
-            cur.execute("UPDATE workspace_artifacts SET content = '', content_json = '{}'::jsonb "
-                        "WHERE id = %s", [resource_id])
+            cur.execute("UPDATE workspace_artifacts SET content = '', content_json = '{}'::jsonb, title = %s "
+                        "WHERE id = %s", [_TOMBSTONE_TITLES["artifact"], resource_id])
             removed["draft_content"] = True
         elif resource_type == "session":
             cur.execute("DELETE FROM workspace_messages WHERE session_id = %s RETURNING id", [resource_id])
             removed["messages"] = len(cur.fetchall())
+            cur.execute("UPDATE workspace_sessions SET title = %s WHERE id = %s",
+                        [_TOMBSTONE_TITLES["session"], resource_id])
         elif resource_type == "event":
-            cur.execute("UPDATE workspace_events SET description = NULL, location = NULL WHERE id = %s",
-                        [resource_id])
+            cur.execute("UPDATE workspace_events SET notes = NULL, location = NULL, title = %s, "
+                        "assignees = '[]'::jsonb WHERE id = %s", [_TOMBSTONE_TITLES["event"], resource_id])
             removed["detail"] = True
         elif resource_type == "matter":
-            # A matter's own payload is its metadata; its documents, drafts and
-            # sessions are purged as items in their own right, each with its own
-            # hold check. Cascading destruction from one call is how a mistake
-            # becomes unrecoverable.
-            cur.execute("UPDATE workspace_matters SET description = NULL, metadata = '{}'::jsonb "
-                        "WHERE id = %s", [resource_id])
+            # The matter's own payload: what it was called, who it was for and
+            # everything filed in its sections. Its documents, drafts, sessions
+            # and events are requests of their own, purged before this runs.
+            cur.execute("UPDATE workspace_matters SET title = %s, description = NULL, client_name = NULL, "
+                        "court_name = NULL, case_number = NULL, metadata = '{}'::jsonb WHERE id = %s",
+                        [_TOMBSTONE_TITLES["matter"], resource_id])
             removed["metadata"] = True
     return removed
 

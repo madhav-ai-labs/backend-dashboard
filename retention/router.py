@@ -1,6 +1,7 @@
 """Retention and legal-hold endpoints.
 
     GET   /org/retention                            the workspace's windows and counts
+    GET   /org/retention/items                       what is archived, scheduled or removed
     POST  /org/retention/organization                archive or mark the whole workspace
     POST  /org/retention/items/{type}/{uid}          archive / mark / restore one item
     POST  /org/retention/items/{type}/{uid}/purge    remove the payload (refuses under a hold)
@@ -21,32 +22,33 @@ from fastapi import APIRouter, Query
 from pydantic import BaseModel, Field
 
 from Backend.authz import guard
-from Backend.retention import holds, service
+from Backend.retention import deletion, holds, service
 from Backend.retention.holds import HoldError
 from Backend.retention.service import RetentionError
+from Backend.security.models import StrictModel
 
 router = APIRouter(tags=["Retention"])
 
 ResourceType = Literal["matter", "document", "artifact", "session", "event"]
 
 
-class ItemState(BaseModel):
+class ItemState(StrictModel):
     state: Literal["active", "archived", "marked_for_deletion"]
     reason: str = Field(default="", max_length=500)
 
 
-class OrganizationState(BaseModel):
+class OrganizationState(StrictModel):
     state: Literal["active", "archived", "marked_for_deletion"]
     reason: str = Field(default="", max_length=500)
 
 
-class PurgeRequest(BaseModel):
+class PurgeRequest(StrictModel):
     # Typed back by the operator: this is the one irreversible action here.
     confirm: Literal["remove the data"]
     reason: str = Field(default="", max_length=500)
 
 
-class HoldRequest(BaseModel):
+class HoldRequest(StrictModel):
     title: str = Field(min_length=3, max_length=200)
     reason: str = Field(min_length=10, max_length=2000)
     matter_uid: str | None = Field(default=None, max_length=64)
@@ -55,7 +57,7 @@ class HoldRequest(BaseModel):
     until: str | None = None
 
 
-class ReleaseRequest(BaseModel):
+class ReleaseRequest(StrictModel):
     reason: str = Field(min_length=10, max_length=2000)
 
 
@@ -67,6 +69,14 @@ def get_policy():
 @router.post("/org/retention/organization")
 def set_organization_state(payload: OrganizationState):
     return service.set_organization_state(guard.principal(), payload.state, reason=payload.reason)
+
+
+@router.get("/org/retention/items")
+def list_items(state: Literal["archived", "marked_for_deletion", "deleted"] = "marked_for_deletion",
+               limit: int = Query(default=200, ge=1, le=500)):
+    """What is archived, scheduled for deletion or removed here. An item that
+    travels with a matter is counted on the matter's row, not listed apart."""
+    return {"results": deletion.listing(guard.principal(), state=state, limit=limit)}
 
 
 @router.post("/org/retention/items/{resource_type}/{uid}")
