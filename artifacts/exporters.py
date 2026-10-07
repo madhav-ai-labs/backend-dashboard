@@ -35,7 +35,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from Backend.drafting.content import html_to_markdown, iter_blocks, to_plain_text
+from Backend.drafting.content import EXPORT_NOTICE, html_to_markdown, iter_blocks, to_plain_text
 from Backend.utils.text import clean_title_for_filename
 
 
@@ -55,7 +55,8 @@ def export_markdown(title: str, content: str, out_dir: Path | None = None) -> Pa
     """Canonical HTML -> Markdown, converted at export time."""
     out_dir = out_dir or export_dir()
     path = out_dir / f"{clean_title_for_filename(title)}.md"
-    path.write_text(html_to_markdown(content or ""), encoding="utf-8")
+    # The notice closes the file, under a rule, the way the PDF's footer does.
+    path.write_text(f"{html_to_markdown(content or '').rstrip()}\n\n---\n\n*{EXPORT_NOTICE}*\n", encoding="utf-8")
     return path
 
 
@@ -105,6 +106,13 @@ def export_docx(title: str, content: str, out_dir: Path | None = None) -> Path:
                 doc.add_paragraph()
             else:
                 _add_runs(doc.add_paragraph(), block)
+        # In the page footer, so it is on every page and survives the body
+        # being edited — and is one deliberate act to remove, not a stray line.
+        footer = doc.sections[0].footer
+        footer.is_linked_to_previous = False
+        line = footer.paragraphs[0] if footer.paragraphs else footer.add_paragraph()
+        note = line.add_run(EXPORT_NOTICE)
+        note.italic = True
         doc.save(path)
         return path
     except Exception:
@@ -117,5 +125,5 @@ def export_plain_text(title: str, content: str, out_dir: Path | None = None) -> 
     """The projection, for anything that wants the words and nothing else."""
     out_dir = out_dir or export_dir()
     path = out_dir / f"{clean_title_for_filename(title)}.txt"
-    path.write_text(to_plain_text(content or ""), encoding="utf-8")
+    path.write_text(f"{to_plain_text(content or '').rstrip()}\n\n{EXPORT_NOTICE}\n", encoding="utf-8")
     return path
