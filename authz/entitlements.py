@@ -5,6 +5,7 @@
     apply(cur, org, ...)            -> Entitlement          (the ONLY writer)
     require_allowance(name)         -> None | AccessDenied
     limit(name)                     -> int | None
+    require_within(key, used)       -> None | LimitReached
 
 **Entitlement is not authorization.** Authorization asks whether this person may
 do this to this resource; entitlement asks what this customer purchased. Both
@@ -343,6 +344,51 @@ def limit(key: str, who=None) -> int | None:
     if p.context is None:
         return 0
     return of(p.context).limit(key)
+
+
+class LimitReached(Exception):
+    """The plan's number for something has been reached.
+
+    Not a permission refusal, and answered differently on purpose: the caller
+    may do this, the workspace has simply used what its plan includes. So the
+    answer names the limit and what was counted, which is what lets a person
+    decide whether to free one up or change plan.
+    """
+
+    code = "plan_limit"
+    status = 409
+
+    def __init__(self, key: str, limit: int, used: int, message: str):
+        super().__init__(message)
+        self.key = key
+        self.limit = limit
+        self.used = used
+        self.message = message
+
+
+def require_within(key: str, used: int, *, message: str, who=None) -> None:
+    """Refuse to add one more of something the plan counts.
+
+    `used` is how many exist now. A limit only ever stops the *next* one: a
+    workspace already over a limit that was lowered keeps everything it has
+    and cannot add until it is back under. `None` means unlimited.
+    `message` is a format string given `limit` and `used`.
+    """
+    from Backend.authz.principal import current_principal
+
+    if key not in plans.LIMIT_KEYS:
+        raise ValueError(f"Unknown limit '{key}'")
+    p = who or current_principal()
+    if p.kind == "service" or p.context is None:
+        return
+    allowed = of(p.context).limit(key)
+    if allowed is None or int(used) < int(allowed):
+        return
+    from Backend.authz import audit as authz_audit
+    from Backend.authz.engine import Decision
+
+    authz_audit.decision(p, Decision(False, f"limit.{key}", "ENTITLEMENT_LIMIT", None, None))
+    raise LimitReached(key, int(allowed), int(used), message.format(limit=int(allowed), used=int(used)))
 
 
 def utc(value: datetime | None) -> datetime | None:

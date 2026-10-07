@@ -27,19 +27,25 @@ from Backend.orchestration.runtime import ExecutorResult, JobContext
 _PROFILE = ResourceProfile(cpu=1.0, ram_gb=0.5, db_connections=2, heavy_db_slots=1, estimated_duration_s=20.0)
 
 
-def _authorize(tenant, payload: dict) -> None:
+def _authorize_for(allowance: str):
     """The corpus is public; the heavy database slot a search holds is not.
 
     An inactive account, a suspended seat or a lapsed membership does not get
-    to spend one — and once the commercial layer lands, neither does a context
-    whose plan excludes search.
+    to spend one, and neither does a context whose plan does not include this
+    kind of search (`allowance`).
     """
-    from Backend.authz import guard
-    from Backend.orchestration import control_plane
 
-    if tenant.system:
-        return
-    guard.require_active_principal(control_plane.principal_for(tenant))
+    def _authorize(tenant, payload: dict) -> None:
+        from Backend.authz import entitlements, guard
+        from Backend.orchestration import control_plane
+
+        if tenant.system:
+            return
+        principal = control_plane.principal_for(tenant)
+        guard.require_active_principal(principal)
+        entitlements.require_allowance(allowance, who=principal)
+
+    return _authorize
 
 
 def _search(ctx: JobContext) -> ExecutorResult:
@@ -78,6 +84,10 @@ def _chat(ctx: JobContext) -> ExecutorResult:
     return ExecutorResult(result=result, emit_done=False)
 
 
+#: Which plan allowance each search spends.
+_ALLOWANCE = {"search.normal": "corpus_search", "search.research": "corpus_search", "search.chat": "corpus_search",
+              "search.boolean": "boolean_search"}
+
 for _name, _executor in (("search.normal", _search), ("search.research", _search), ("search.boolean", _boolean),
                          ("search.chat", _chat)):
     registry.register(Operation(
@@ -85,5 +95,5 @@ for _name, _executor in (("search.normal", _search), ("search.research", _search
         slo_class=SLOClass.ATTACHED_HEAVY, priority_class=PriorityClass.NORMAL,
         resource_profile=_PROFILE, timeout_s=300.0, max_attempts=1, hard_requires=("postgres",),
         ladder=(DegradationLevel.FULL, DegradationLevel.CONTROLLED_FAILURE),
-        authorize=_authorize, executor=_executor,
+        authorize=_authorize_for(_ALLOWANCE[_name]), executor=_executor,
     ))

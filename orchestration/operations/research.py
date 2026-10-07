@@ -38,22 +38,32 @@ _LADDER = (DegradationLevel.FULL, DegradationLevel.FALLBACK_MODEL, DegradationLe
            DegradationLevel.CORE_NON_AI, DegradationLevel.CONTROLLED_FAILURE)
 
 
-def _authorize_corpus(tenant, payload: dict[str, Any]) -> None:
+def _authorize_corpus_for(allowance: str):
     """The corpus is public, but spending a model slot on it is still work.
 
     Admission checked who the caller is; this checks whether they may work in
-    the context at all — an inactive account, a suspended seat, a lapsed
-    membership or (with the commercial layer) a plan without the AI surfaces
-    gets no generation. Platform prefetch runs as the system tenant and has no
-    membership to weigh; the requester who triggered it is authorized where the
-    job is submitted (`research/loader.py`).
+    the context at all — an inactive account, a suspended seat or a lapsed
+    membership gets no generation — and whether the context's plan includes
+    this surface (`allowance`). Platform prefetch runs as the system tenant and
+    has no membership or plan to weigh; the requester who triggered it is
+    authorized where the job is submitted (`research/loader.py`).
     """
-    from Backend.authz import guard
-    from Backend.orchestration import control_plane
 
-    if tenant.system:
-        return
-    guard.require_active_principal(control_plane.principal_for(tenant))
+    def _authorize(tenant, payload: dict[str, Any]) -> None:
+        from Backend.authz import entitlements, guard
+        from Backend.orchestration import control_plane
+
+        if tenant.system:
+            return
+        principal = control_plane.principal_for(tenant)
+        guard.require_active_principal(principal)
+        entitlements.require_allowance(allowance, who=principal)
+
+    return _authorize
+
+
+_authorize_research = _authorize_corpus_for("research_presets")
+_authorize_rag = _authorize_corpus_for("rag_corpus")
 
 
 def _validate_research(payload: dict[str, Any], tenant) -> dict[str, Any]:
@@ -119,7 +129,7 @@ registry.register(Operation(
     stale_policy=StalePolicy.SNAPSHOT, version_inputs=("case",),
     resource_profile=_AI_PROFILE, timeout_s=600.0, max_attempts=1,
     soft_requires=("ollama", "pgvector"), ladder=_LADDER,
-    validate=_validate_research, authorize=_authorize_corpus, executor=_research,
+    validate=_validate_research, authorize=_authorize_research, executor=_research,
     retrieval_method="preset_hybrid",
 ))
 
@@ -211,7 +221,7 @@ registry.register(Operation(
     stale_policy=StalePolicy.SNAPSHOT, version_inputs=("case",),
     resource_profile=_AI_PROFILE, timeout_s=900.0, max_attempts=2, queue_ttl_s=6 * 3600.0,
     soft_requires=("ollama", "pgvector"), ladder=_LADDER,
-    validate=_validate_generate, authorize=_authorize_corpus, executor=_generate_preset,
+    validate=_validate_generate, authorize=_authorize_research, executor=_generate_preset,
     retrieval_method="preset_hybrid",
     # One active generation per (case, preset); once it finishes the preset may be
     # generated again — a refresh, or a retry after a failure.
@@ -282,7 +292,7 @@ registry.register(Operation(
     resource_profile=_AI_PROFILE, timeout_s=600.0, max_attempts=1, soft_requires=("ollama",),
     ladder=(DegradationLevel.FULL, DegradationLevel.FALLBACK_MODEL, DegradationLevel.CORE_NON_AI,
             DegradationLevel.CONTROLLED_FAILURE),
-    validate=_validate_query, authorize=_authorize_corpus, executor=_rag,
+    validate=_validate_query, authorize=_authorize_rag, executor=_rag,
     retrieval_method="corpus_hybrid",
 ))
 registry.register(Operation(
@@ -290,6 +300,6 @@ registry.register(Operation(
     slo_class=SLOClass.ATTACHED_AI, priority_class=PriorityClass.NORMAL, grounding=GroundingKind.EVIDENCE_GROUNDED,
     resource_profile=_AI_PROFILE, timeout_s=600.0, max_attempts=1, soft_requires=("ollama",),
     ladder=(DegradationLevel.FULL, DegradationLevel.FALLBACK_MODEL, DegradationLevel.CONTROLLED_FAILURE),
-    validate=_validate_query, authorize=_authorize_corpus, executor=_rag_stream,
+    validate=_validate_query, authorize=_authorize_rag, executor=_rag_stream,
     retrieval_method="corpus_hybrid",
 ))

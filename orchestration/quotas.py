@@ -168,7 +168,37 @@ def check(cur, tenant: TenantContext, *, queue_class: QueueClass, profile: Resou
                     "quota_exceeded", "The model is being used heavily by this account. Please try again shortly.",
                     retry_after_s=max(1.0, wait), data={"quota": checked[-1].as_dict()},
                 )
+    _plan_ai_runs(cur, tenant, queue_class, checked)
     return checked
+
+
+def _plan_ai_runs(cur, tenant: TenantContext, queue_class: QueueClass, checked: list[QuotaCheck]) -> None:
+    """The plan's own daily count of AI runs (`ai_runs_per_day`).
+
+    Separate from `quota_limits`, which is operational capacity the platform
+    tunes: this is the number the customer's plan states, read from their
+    entitlement. It was stored on every plan and enforced nowhere. Platform
+    work (prefetch, healing) is the system tenant and has no plan to count.
+    """
+    if queue_class is not QueueClass.AI or tenant.system or tenant.organization_id is None:
+        return
+    from Backend.authz import entitlements
+
+    allowed = entitlements.load(int(tenant.organization_id)).limit("ai_runs_per_day")
+    if allowed is None:
+        return
+    midnight = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+    cur.execute("SELECT count(*) AS n FROM orch_jobs WHERE organization_id = %s AND queue_class = 'ai' "
+                "AND created_at >= %s", [tenant.organization_id, midnight])
+    used = float(cur.fetchone()["n"])
+    checked.append(QuotaCheck("plan", "ai_runs_per_day", QueueClass.AI.value, float(allowed), used))
+    if used >= float(allowed):
+        seconds = (midnight + timedelta(days=1) - datetime.now(timezone.utc)).total_seconds()
+        raise OrchestrationError(
+            "quota_exceeded",
+            f"Today's AI limit for this plan ({int(allowed)} runs) has been reached. It resets at midnight UTC.",
+            retry_after_s=seconds, data={"quota": checked[-1].as_dict()},
+        )
 
 
 def take_rate(cur, tenant: TenantContext, metric: str, *, scope: str = "user",
