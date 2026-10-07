@@ -1,0 +1,77 @@
+{
+ "_about": "Every service outside the API process that this code can send data to, as the code knows it. 'UNASSIGNED' means nobody has been named to do the vendor review the risk register asks for.",
+ "processors": [
+  {
+   "name": "Ollama (local model runtime)",
+   "configured_by": "LLM_PROVIDER=ollama, OLLAMA_URL, OLLAMA_MODEL",
+   "default": "on, at http://localhost:11434",
+   "receives": "Every prompt: passages of public judgments, the user's question, the facts typed for a draft, and the text of a draft being refined or reviewed. Never the text of an uploaded document.",
+   "location": "The same host as the API, by default. Wherever OLLAMA_URL points.",
+   "trains_on_data": "No: a local runtime serving fixed weights.",
+   "due_diligence": "None needed while it runs on the deployment's own host. If OLLAMA_URL is moved to another machine, that machine becomes a processor."
+  },
+  {
+   "name": "External model provider (OpenAI-compatible)",
+   "configured_by": "EXTERNAL_LLM_ENABLED, LLM_FALLBACK_PROVIDER, LLM_FALLBACK_URL, LLM_FALLBACK_API_KEY, LLM_FALLBACK_MODEL",
+   "default": "off: EXTERNAL_LLM_ENABLED=false",
+   "receives": "A redacted prompt, only for a workspace that has explicitly authorized sending case data outside (llm/governance.py). Every transfer is audited as EXTERNAL_LLM_TRANSFER before it leaves.",
+   "location": "Not known from this code: whichever provider is configured.",
+   "trains_on_data": "Not known from this code: it depends on the provider's terms.",
+   "due_diligence": "UNASSIGNED. Before this is switched on: purpose, data categories, region, retention, training, subprocessors, deletion and incident terms (risk register section 34)."
+  },
+  {
+   "name": "SMTP relay",
+   "configured_by": "SMTP_HOST, SMTP_PORT, SMTP_USERNAME, SMTP_PASSWORD, SMTP_FROM",
+   "default": "off: with no host, mail stays queued and nothing is sent",
+   "receives": "Recipient address, subject and body of invitations, one-time codes, share notices and security notices. A share notice's body names the shared item; its subject does not. No attachments.",
+   "location": "Not known from this code.",
+   "trains_on_data": "Not applicable.",
+   "due_diligence": "UNASSIGNED."
+  },
+  {
+   "name": "Razorpay",
+   "configured_by": "RAZORPAY_ENABLED, RAZORPAY_MODE, RAZORPAY_KEY_ID, RAZORPAY_KEY_SECRET, RAZORPAY_WEBHOOK_SECRET",
+   "default": "off: a built-in fake provider is used",
+   "receives": "Plan, amount, quantity and the workspace's customer id. Card details are entered on Razorpay's own page and never reach this service. Nothing about any matter is sent.",
+   "location": "Razorpay's.",
+   "trains_on_data": "Not applicable.",
+   "due_diligence": "UNASSIGNED."
+  },
+  {
+   "name": "Memory bridge",
+   "configured_by": "MEMORY_BRIDGE_ENABLED, MEMORY_BACKEND_URL",
+   "default": "off",
+   "receives": "When on: the content of each session message, with its session id.",
+   "location": "Wherever MEMORY_BACKEND_URL points.",
+   "trains_on_data": "Not known from this code.",
+   "due_diligence": "UNASSIGNED. This sends confidential session content to another service and must be reviewed before it is enabled."
+  },
+  {
+   "name": "Embedding model (local)",
+   "configured_by": "ENABLE_EMBEDDINGS, EMBEDDING_MODEL",
+   "default": "off",
+   "receives": "Search queries and public judgment text, in-process. No network call.",
+   "location": "In the API process.",
+   "trains_on_data": "No.",
+   "due_diligence": "Model licence: see model_licences.md."
+  },
+  {
+   "name": "Hosting, database host and backups",
+   "configured_by": "outside this repository",
+   "default": "unknown",
+   "receives": "Everything.",
+   "location": "Not known from this code.",
+   "trains_on_data": "Not applicable.",
+   "due_diligence": "UNASSIGNED. Must be added by whoever operates the deployment."
+  },
+  {
+   "name": "Google Fonts (build time only)",
+   "configured_by": "next/font/google in Frontend/app/layout.tsx",
+   "default": "on at build",
+   "receives": "Nothing from users: the fonts are downloaded when the app is built and served from the app's own origin. A user's browser makes no request to Google.",
+   "location": "Build machine.",
+   "trains_on_data": "Not applicable.",
+   "due_diligence": "None."
+  }
+ ]
+}
