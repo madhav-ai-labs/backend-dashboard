@@ -1,12 +1,16 @@
 from __future__ import annotations
 
 from typing import Any
-import re
 
+from Backend.rag import citation_verifier
 
 VERIFICATION_VERIFIED = "verified"
-VERIFICATION_WEAK = "weak"
+VERIFICATION_PARTIAL = "partially_verified"
+VERIFICATION_UNVERIFIED = "unverified"
 VERIFICATION_INSUFFICIENT = "insufficient_evidence"
+#: What "unverified" and "partially verified" were called together before the
+#: answer was actually checked. Still read: analyses archived under it keep it.
+VERIFICATION_WEAK = "weak"
 
 
 def guard_answer(
@@ -14,12 +18,16 @@ def guard_answer(
     evidence: list[dict[str, Any]],
     *,
     expected_case_uid: str | None = None,
+    corpus: citation_verifier.Corpus | None = None,
 ) -> dict[str, Any]:
     """Apply the final evidence gate to generated answers.
 
     Madhav-ai rule: no retrieved evidence means no legal answer.  When evidence
-    exists, the deterministic/local generator is allowed, but the result is still
-    labeled with a verification status that the frontend can display.
+    exists the answer is allowed, and labelled with what a check of it found:
+    `verified` only when every marker, named authority, reporter citation and
+    quotation in it is in the retrieved passages (`rag/citation_verifier.py`).
+    The label is the product's claim about the answer, so it is earned here and
+    nowhere else.
     """
     # A case-intelligence answer is only trustworthy when its source passages
     # belong to the case the user opened.  "Some evidence" from a different
@@ -35,14 +43,23 @@ def guard_answer(
             "unsupported_claims": ["No source-backed evidence was retrieved."],
         }
 
-    # If the evidence packet exists but has no paragraph/citation/title context,
-    # keep the answer allowed but make the status visibly weaker.
+    checked = citation_verifier.verify(answer, evidence, corpus=corpus)
+    status = checked["status"]
+    unsupported = list(checked["unsupported"])
+
+    # A green badge must mean the reader can actually locate the supporting
+    # passage.  Evidence with no paragraph to open is not enough for that.
     has_source_context = any(
         (e.get("paragraph_id") or e.get("paragraph_number")) and (e.get("text") or e.get("para_text"))
         for e in evidence
     )
-    # A green badge must mean the reader can actually locate the supporting
-    # passage.  Evidence in the hidden request context is not enough.
-    cited = bool(re.search(r"\[(?:E|S)\d+\]", answer or ""))
-    status = VERIFICATION_VERIFIED if has_source_context and cited else VERIFICATION_WEAK
-    return {"allowed": True, "answer": answer, "verification_status": status, "unsupported_claims": []}
+    if status == VERIFICATION_VERIFIED and not has_source_context:
+        status = VERIFICATION_PARTIAL
+        unsupported.append("The retrieved passages carry no paragraph reference a reader could open.")
+    return {
+        "allowed": True,
+        "answer": answer,
+        "verification_status": status,
+        "unsupported_claims": unsupported,
+        "checks": checked["checks"],
+    }
