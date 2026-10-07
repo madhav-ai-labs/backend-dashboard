@@ -211,11 +211,14 @@ def _compact_evidence_text(text: str, *, limit: int = 3_200) -> str:
 
 
 def _build_evidence_prompt(query: str, evidence: list[dict[str, Any]]) -> str:
+    from Backend.llm import prompt_safety
+
     return (
         "Answer the query using only the evidence provided below. Do not invent facts or make "
         "claims not supported by the evidence.\n\n"
+        f"{prompt_safety.RULE}\n\n"
         "Evidence:\n"
-        f"{_format_evidence_block(evidence)}\n\n"
+        f"{prompt_safety.fence(_format_evidence_block(evidence), 'evidence')}\n\n"
         f"Query: {query}\n\n"
         "Provide a concise answer and cite evidence items by their labels if relevant."
     )
@@ -697,8 +700,10 @@ def _stream_routes(settings: Any, ctx: Any, routes: list[Any], system_prompt: st
             if yielded_any:
                 # Output already reached the caller — never restart another model
                 # on top of it (it would duplicate content). Surface it inline.
-                log.warning("LLM stream failed mid-stream: %s", exc)
-                yield f"\n\n[generation interrupted: {exc}]"
+                log.warning("LLM stream failed mid-stream: %s: %s", type(exc).__name__, exc)
+                # The marker is what callers look for; the words after it are
+                # shown to the user, so they are ours and not the provider's.
+                yield "\n\n[generation interrupted: the model stopped responding]"
                 return
             if ctx is None:
                 raise

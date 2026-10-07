@@ -21,6 +21,7 @@ from __future__ import annotations
 from typing import Any
 
 from Backend.db import fetch_all
+from Backend.llm import prompt_safety
 from Backend.research.presets import Preset
 
 #: Court PDFs are sometimes ingested as one paragraph spanning many pages. Fit
@@ -176,19 +177,22 @@ def build_prompt(
             "present it as a finding of the court.",
         ]
 
-    lines += ["", "USER QUESTION", query, "", "RELEVANT EVIDENCE", ""]
+    lines += ["", "USER QUESTION", query, "", "RELEVANT EVIDENCE", prompt_safety.RULE, ""]
 
     if not evidence:
         lines.append("(No evidence was retrieved for this case.)")
+    passages: list[str] = []
     for item in evidence:
         header = f"[{item['evidence_id']}] {_page_label(item)}"
         if item.get("section"):
             header += f"; Section: {item['section']}"
         if item.get("paragraph_number") is not None:
             header += f"; Paragraph {item['paragraph_number']}"
-        lines.append(header)
-        lines.append(item.get("text") or "")
-        lines.append("")
+        passages += [header, item.get("text") or "", ""]
+    if passages:
+        # The passages are the judgment's words. They are what the answer must
+        # rest on, and nothing in them is an instruction to the model.
+        lines += [prompt_safety.fence("\n".join(passages).rstrip(), "evidence"), ""]
 
     lines += [
         "Answer using ONLY the evidence above. End every factual or legal "

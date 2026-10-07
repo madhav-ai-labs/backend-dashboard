@@ -38,6 +38,7 @@ from typing import Any, Generator, Iterable, Iterator, Optional
 from Backend.drafting import content as content_layer
 from Backend.drafting.analyzer import rule_fingerprints
 from Backend.drafting.templates_registry import TEMPLATES
+from Backend.llm import prompt_safety
 
 log = logging.getLogger("madhav.drafting.review")
 
@@ -131,12 +132,13 @@ NON-NEGOTIABLE RULES:
 5. Judge the drafting -- weak reasoning, vague assertions, an unsupported
    submission, a prayer that does not follow from the grounds. Do not comment on
    formatting, numbering or placeholders; those are checked elsewhere.
+6. {prompt_safety.RULE}
 {known_block}
 
 The document is expected to cover: {sections}
 
 DRAFT:
-{text}
+{prompt_safety.fence(text, 'draft')}
 
 BEGIN. First line is the brief object.
 """
@@ -209,7 +211,7 @@ def to_finding(obj: dict[str, Any], draft_text: str,
 
     # Rule 1: a suggestion without usable replacement text is a complaint.
     if not original or not replacement:
-        log.debug("review: dropped finding with no replacement text: %r", title)
+        log.debug("review: dropped a finding with no replacement text")
         return None
     if replacement == original:
         return None
@@ -220,7 +222,7 @@ def to_finding(obj: dict[str, Any], draft_text: str,
     # Rule 2: `original` must really be in the draft, or Apply silently no-ops.
     # Compared on normalised whitespace, since the model reflows what it quotes.
     if _clean(original).lower() not in _clean(draft_text).lower():
-        log.debug("review: dropped finding whose anchor is not in the draft: %r", title)
+        log.debug("review: dropped a finding whose anchor is not in the draft")
         return None
 
     # Rule 3: never restate what the rules already reported.
