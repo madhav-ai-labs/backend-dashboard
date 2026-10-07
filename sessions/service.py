@@ -29,8 +29,10 @@ def create_session(title: str, session_type: str = "research", matter_uid: str |
 
 def _session_filters(matter_uid: str | None, session_type: str | None = None) -> tuple[str, list[Any]]:
     """The WHERE shared by the list and the count, so the two cannot disagree."""
+    from Backend.retention.service import listed
+
     scope_sql, params = guard.scope("session", "view", "s")
-    where = scope_sql
+    where = f"{scope_sql} AND {listed('s')}"
     if matter_uid:
         where += " AND m.matter_uid::text = %s"
         params = [*params, matter_uid]

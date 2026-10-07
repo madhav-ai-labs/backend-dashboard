@@ -119,6 +119,16 @@ def create_share(p: Principal, *, resource_type: str, resource_uid: str, email: 
     policy = _policy(target.org_id)
     if not policy.get("external_sharing_enabled", True):
         raise ShareError("invalid", "External sharing is turned off for this workspace.")
+    # The plan's count of links that are live right now. An expired or revoked
+    # link has stopped being a way in, so it no longer takes a place.
+    from Backend.authz import entitlements
+
+    live = fetch_one("SELECT count(*) AS n FROM resource_shares WHERE organization_id = %s "
+                     "AND status = 'active' AND expires_at > NOW()", [target.org_id])["n"]
+    entitlements.require_within(
+        "external_shares", int(live), who=p,
+        message="This plan includes {limit} active shared links and all are in use. Revoke one, or change "
+                "the plan, to share again.")
     ceiling = policy.get("external_share_max_classification", "client_shareable")
     if not registry.at_most(target.classification, ceiling):
         raise ShareError("classification",
@@ -164,7 +174,9 @@ def create_share(p: Principal, *, resource_type: str, resource_uid: str, email: 
         )
         share = dict(cur.fetchone())
         outbox.queue(cur, organization_id=target.org_id, recipient=recipient, kind="external_share",
-                     subject=f"{sharer} shared “{title}” with you",
+                     # No title here: a subject line is the most exposed part of an
+                     # email, and a draft's title is usually its parties' names.
+                     subject=f"{sharer} shared something with you on Madhav.ai",
                      body=(f"{sharer} shared “{title}” with you on Madhav.ai.\n\n"
                            + (f"Their message: {message}\n\n" if message else "")
                            + f"Open it: {link}\n\nYou'll confirm your email address with a one-time code. "

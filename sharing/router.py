@@ -9,11 +9,12 @@ from pydantic import BaseModel, Field
 
 from Backend.authz.guard import principal as current
 from Backend.sharing import service
+from Backend.security.models import StrictModel
 
 router = APIRouter(tags=["Sharing"])
 
 
-class ShareCreate(BaseModel):
+class ShareCreate(StrictModel):
     resource_type: Literal["artifact", "document"]
     resource_uid: str
     email: str = Field(min_length=3, max_length=254)
@@ -43,7 +44,7 @@ def list_(resource_type: Literal["artifact", "document"] | None = None, resource
     return {"results": service.list_for_context(p, include_inactive=include_inactive)}
 
 
-class RevokeRequest(BaseModel):
+class RevokeRequest(StrictModel):
     reason: str | None = Field(default=None, max_length=500)
 
 
@@ -52,7 +53,7 @@ def revoke(share_uid: str, payload: RevokeRequest | None = None):
     return service.revoke(current(), share_uid, reason=payload.reason if payload else None)
 
 
-class ReduceRequest(BaseModel):
+class ReduceRequest(StrictModel):
     expires_at: datetime
     reason: str | None = Field(default=None, max_length=500)
 
@@ -67,7 +68,7 @@ def comments(share_uid: str):
     return {"results": service.list_comments(current(), share_uid)}
 
 
-class CommentCreate(BaseModel):
+class CommentCreate(StrictModel):
     body: str = Field(min_length=1, max_length=5000)
 
 
@@ -83,7 +84,7 @@ def platform_settings():
     return service.get_platform_settings(current())
 
 
-class SettingsPatch(BaseModel):
+class SettingsPatch(StrictModel):
     default_days: int | None = Field(default=None, ge=1, le=service.PLATFORM_HARD_MAX_DAYS)
     max_days: int | None = Field(default=None, ge=1, le=service.PLATFORM_HARD_MAX_DAYS)
     allowed_resource_types: list[Literal["artifact", "document"]] | None = None
@@ -102,7 +103,7 @@ def find_identity(email: str = Query(min_length=3, max_length=254)):
     return service.platform_find(current(), email=email)
 
 
-class ExtendRequest(BaseModel):
+class ExtendRequest(StrictModel):
     days: float = Field(gt=0, le=service.PLATFORM_HARD_MAX_DAYS)
     reason: str = Field(min_length=3, max_length=500)
 
@@ -112,7 +113,7 @@ def extend(share_uid: str, payload: ExtendRequest):
     return service.extend(current(), share_uid, days=payload.days, reason=payload.reason)
 
 
-class TrialRequest(BaseModel):
+class TrialRequest(StrictModel):
     email: str = Field(min_length=3, max_length=254)
     ends_at: datetime
     reason: str = Field(min_length=3, max_length=500)

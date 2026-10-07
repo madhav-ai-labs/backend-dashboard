@@ -42,7 +42,10 @@ def _event_filters(
     matter_uid: str | None, start: str | None, end: str | None
 ) -> tuple[str, list[Any]]:
     """The WHERE shared by the list and the count, so the two cannot disagree."""
+    from Backend.retention.service import listed
+
     where, scope_params = guard.scope("event", "view", "e")
+    where += f" AND {listed('e')}"
     params: list[Any] = list(scope_params)
     if matter_uid:
         where += " AND m.matter_uid::text = %s"
