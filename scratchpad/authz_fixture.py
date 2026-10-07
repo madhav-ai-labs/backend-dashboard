@@ -482,12 +482,22 @@ class Fixture:
                         "WHERE m.organization_id = %s AND r.key = 'owner' AND m.status = 'active' LIMIT 1", [org.id])
         return next(u for u in self.users if u.id == int(row["user_id"]))
 
-    def platform_staff(self, user: U, role: str = "staff") -> None:
+    def platform_staff(self, user: U, role: str = "staff", *, two_factor: bool = True) -> None:
+        """Make `user` Madhav.ai staff. Staff need two-factor before a platform
+        capability answers, so the fixture gives them one unless a suite is
+        testing its absence (`two_factor=False`). Fixture sessions are minted
+        directly (`login`), so the secret is never used to sign in."""
         from Backend.authz.principal import bump_versions
 
         with db_cursor(commit=True) as cur:
             cur.execute("INSERT INTO platform_staff (user_id, role) VALUES (%s, %s) ON CONFLICT (user_id) "
                         "DO UPDATE SET role = EXCLUDED.role", [user.id, role])
+            cur.execute(
+                "INSERT INTO user_credentials (user_id, totp_enabled, totp_secret, totp_confirmed_at) "
+                "VALUES (%s, %s, %s, CASE WHEN %s THEN NOW() END) ON CONFLICT (user_id) DO UPDATE "
+                "SET totp_enabled = EXCLUDED.totp_enabled, totp_secret = EXCLUDED.totp_secret, "
+                "totp_confirmed_at = EXCLUDED.totp_confirmed_at",
+                [user.id, two_factor, "FIXTUREFIXTUREFI" if two_factor else None, two_factor])
             bump_versions(cur, f"user:{user.id}")
 
     # -- principals and sessions ----------------------------------------------------
@@ -640,6 +650,7 @@ def purge(*, user_ids: list[int], org_ids: list[int], run: str | None,
         cur.execute("UPDATE workspace_matters SET legal_hold_id = NULL, legal_hold_until = NULL "
                     "WHERE organization_id = ANY(%s)", [orgs])
         cur.execute("DELETE FROM legal_holds WHERE organization_id = ANY(%s)", [orgs])
+        cur.execute("DELETE FROM deletion_requests WHERE organization_id = ANY(%s)", [orgs])
         cur.execute("DELETE FROM retention_states WHERE organization_id = ANY(%s)", [orgs])
         cur.execute("DELETE FROM purge_tombstones WHERE organization_id = ANY(%s)", [orgs])
         cur.execute("DELETE FROM org_entitlement_versions WHERE organization_id = ANY(%s)", [orgs])
@@ -693,6 +704,9 @@ def leftovers() -> dict:
             "WHERE u.email LIKE %s", [f"%@{DOMAIN}"])["n"],
         "retention_rows": fetch_one(
             "SELECT count(*) AS n FROM retention_states r JOIN app_users u ON u.id = r.scheduled_by "
+            "WHERE u.email LIKE %s", [f"%@{DOMAIN}"])["n"],
+        "deletion_requests": fetch_one(
+            "SELECT count(*) AS n FROM deletion_requests d JOIN app_users u ON u.id = d.requested_by "
             "WHERE u.email LIKE %s", [f"%@{DOMAIN}"])["n"],
         "billing_events": fetch_one(
             "SELECT count(*) AS n FROM billing_events WHERE provider_event_id LIKE %s",
@@ -1087,6 +1101,46 @@ def purge_run(run: str) -> dict:
     return purge(user_ids=users, org_ids=firms, run=run)
 
 
+def remove_matter(matter_uid: str) -> dict:
+    """Remove, today, a matter a browser suite made and has just deleted.
+
+    Deleting a matter schedules it: hidden at once, purged when its grace
+    period ends. A suite that makes a matter to test with would otherwise leave
+    it scheduled for a month. This runs the real purge for it now, then drops
+    the rows a purge deliberately keeps (the emptied rows, their tombstones,
+    the request itself), so the database is as the suite found it.
+
+    It refuses anything a suite did not just make and delete: the matter must
+    be under two hours old and already scheduled for deletion. A legal hold
+    stops it like any other purge, and it then leaves everything where it is.
+    """
+    from Backend.retention import deletion, service as retention
+
+    matter = fetch_one("SELECT id, organization_id FROM workspace_matters WHERE matter_uid::text = %s "
+                       "AND created_at > NOW() - INTERVAL '2 hours'", [matter_uid])
+    if matter is None:
+        return {"removed": 0, "reason": "no matter that recent"}
+    mid, org = int(matter["id"]), int(matter["organization_id"])
+    req = fetch_one("SELECT id FROM deletion_requests WHERE resource_type = 'matter' AND resource_id = %s "
+                    "ORDER BY id DESC LIMIT 1", [mid])
+    if req is None or retention.current_state("matter", mid) not in ("marked_for_deletion", "deleted"):
+        raise SystemExit("refusing: this matter has not been deleted")
+    outcome = deletion.execute(int(req["id"]), reason="test cleanup", force_after=True)
+    if outcome["state"] != "completed":
+        return {"removed": 0, "state": outcome["state"]}
+    items = [("matter", mid)] + [(r["resource_type"], int(r["resource_id"])) for r in fetch_all(
+        "SELECT resource_type, resource_id FROM deletion_requests WHERE parent_id = %s", [req["id"]])]
+    with db_cursor(commit=True) as cur:
+        for rtype, rid in items:
+            cur.execute("DELETE FROM deletion_requests WHERE resource_type = %s AND resource_id = %s", [rtype, rid])
+            cur.execute("DELETE FROM retention_states WHERE resource_type = %s AND resource_id = %s", [rtype, rid])
+            cur.execute("DELETE FROM purge_tombstones WHERE resource_type = %s AND resource_id = %s", [rtype, rid])
+        for rtype, rid in reversed(items):        # the matter last: its contents point at it
+            cur.execute(f"DELETE FROM {retention.TABLES[rtype][0]} WHERE id = %s AND organization_id = %s",
+                        [rid, org])
+    return {"removed": len(items)}
+
+
 def latest_code(email: str) -> str | None:
     import re
 
@@ -1132,6 +1186,8 @@ if __name__ == "__main__":
         print(json.dumps(end_trial(sys.argv[2])))
     elif command == "purge":
         print(json.dumps(purge_run(sys.argv[2])))
+    elif command == "remove-matter":
+        print(json.dumps(remove_matter(sys.argv[2])))
     elif command == "code":
         print(json.dumps({"code": latest_code(sys.argv[2])}))
     elif command == "invite-token":
