@@ -253,16 +253,17 @@ def patch(matter_uid: str, payload: WorkspacePatch):
 @router.delete("/{matter_uid}")
 def delete(matter_uid: str):
     """
-    Permanently delete a matter.
+    Delete a matter and everything in it.
 
-    Its documents, sessions and artifacts are preserved — those foreign keys are
-    ON DELETE SET NULL, so the work survives, detached from any matter.
+    Hidden at once, restorable until `purge_after` (Settings → Data retention),
+    then removed with every copy derived from it. Refused under a legal hold.
     """
-    matter = _matter(matter_uid)
-    guard.require("matter.delete", matter, not_found=False)
-    if not delete_workspace(matter_uid):
-        raise HTTPException(status_code=404, detail="Not found.")
-    return {"deleted": True, "matter_uid": matter_uid}
+    _matter(matter_uid)
+    scheduled = delete_workspace(matter_uid)
+    # `deleted` is what callers already read; the rest says what "deleted" means.
+    return {"deleted": True, "matter_uid": matter_uid, "scheduled": True,
+            "purge_after": scheduled["purge_after"], "items": scheduled["items"], "held": scheduled["held"],
+            "request_uid": scheduled["request_uid"], "note": scheduled["note"]}
 
 
 @router.get("/{matter_uid}/detail")

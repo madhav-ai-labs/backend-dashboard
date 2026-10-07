@@ -10,11 +10,14 @@ from Backend.auth.context import get_current_context
 
 
 def _visible_filter(column: str = "id", verb: str = "view") -> tuple[str, list[Any]]:
-    """The matters the caller may `verb`, as a WHERE fragment on `column`."""
+    """The matters the caller may `verb` and that belong in a list, as a WHERE
+    fragment on `column`. A matter scheduled for deletion is in no list."""
+    from Backend.retention.service import listed
+
     ids = guard.visible_matters(verb)
     if ids is None:
-        return "TRUE", []
-    return f"{column} = ANY(%s)", [ids]
+        return listed(), []
+    return f"{column} = ANY(%s) AND {listed()}", [ids]
 
 
 def create_workspace(title: str, description: str | None = None, court_name: str | None = None,
@@ -28,8 +31,19 @@ def create_workspace(title: str, description: str | None = None, court_name: str
     """
     from Backend.authz.admin import assign_creator
 
+    from Backend.authz import entitlements
+    from Backend.retention.service import listed
+
     p = guard.principal()
     guard.require_capability("matter.create", who=p)
+    # The plan's count of matters. Counted as the lists count them: one that is
+    # deleted, or scheduled to be, no longer takes a place.
+    in_use = fetch_one(f"SELECT count(*) AS n FROM workspace_matters WHERE organization_id = %s AND {listed()}",
+                       [p.org_id])["n"]
+    entitlements.require_within(
+        "casespaces", int(in_use), who=p,
+        message="This plan includes {limit} matters and {used} are in use. Delete one, or change the plan, "
+                "to add another.")
     classification = classification or "internal"
     if classification not in registry.CLASSIFICATIONS:
         raise ValueError("Unknown classification.")
@@ -213,50 +227,19 @@ def update_workspace_fields(
     return to_jsonable(row)
 
 
-def delete_workspace(matter_uid: str) -> bool:
-    """
-    Permanently remove a matter.
+def delete_workspace(matter_uid: str, *, reason: str = "") -> dict[str, Any]:
+    """Schedule a matter, and everything in it, for deletion.
 
-    Documents, sessions and artifacts that referenced it are NOT deleted: their
-    foreign keys are ON DELETE SET NULL, so they survive detached from any
-    matter. Callers should say so before asking the user to confirm.
+    It used to remove the matter row and leave its documents, drafts and
+    sessions behind, detached and still readable — "deleted" on the screen and
+    intact in the database. Now it is a tracked request (`retention/deletion`):
+    the matter and its contents are hidden at once, can be restored until the
+    grace period ends, and are then removed from every store a copy lives in.
+    A legal hold refuses it. Authorized there, with the `delete` verb.
     """
-    ctx = get_current_context()
-    # Calendar events mirrored from this matter's tasks/notes go with it. Their
-    # FK is ON DELETE SET NULL like documents and drafts, but those are real work
-    # worth keeping detached — a mirrored reminder for a matter that no longer
-    # exists is just a phantom entry on the calendar.
-    execute(
-        """
-        DELETE FROM workspace_events
-        WHERE organization_id = %s
-          AND matter_id = (
-              SELECT id FROM workspace_matters
-              WHERE matter_uid::text = %s AND organization_id = %s
-          )
-        """,
-        [ctx["organization_id"], matter_uid, ctx["organization_id"]],
-    )
-    rows = execute(
-        """
-        DELETE FROM workspace_matters
-        WHERE matter_uid::text = %s AND organization_id = %s
-        RETURNING id, matter_uid::text, title
-        """,
-        [matter_uid, ctx["organization_id"]],
-        returning=True,
-    )
-    if not rows:
-        return False
-    audit_event(
-        "workspace.delete",
-        "workspace_matter",
-        rows[0]["id"],
-        organization_id=int(ctx["organization_id"]),
-        user_id=int(ctx["user_id"]),
-        metadata={"matter_uid": matter_uid, "title": rows[0].get("title")},
-    )
-    return True
+    from Backend.retention import deletion
+
+    return deletion.request(guard.principal(), "matter", matter_uid, reason=reason)
 
 
 def update_workspace_metadata(matter_uid: str, patch: dict[str, Any]) -> dict[str, Any] | None:
@@ -347,6 +330,8 @@ def get_workspace_detail(matter_uid: str) -> dict[str, Any] | None:
     if not ws:
         return None
 
+    from Backend.retention.service import listed
+
     p = guard.principal()
     matter = res.matter(matter_uid)
     guard.require("matter.view", matter, who=p)
@@ -367,7 +352,7 @@ def get_workspace_detail(matter_uid: str) -> dict[str, Any] | None:
             f"""
             SELECT e.event_uid::text, e.title, e.event_type, e.status, e.starts_at, e.ends_at, e.all_day, e.location
             FROM workspace_events e
-            WHERE e.matter_id = %s AND e.starts_at >= NOW() AND {ev_scope}
+            WHERE e.matter_id = %s AND e.starts_at >= NOW() AND {ev_scope} AND {listed('e')}
             ORDER BY e.starts_at ASC
             LIMIT 5
             """,
@@ -377,7 +362,7 @@ def get_workspace_detail(matter_uid: str) -> dict[str, Any] | None:
             f"""
             SELECT e.event_uid::text, e.title, e.event_type, e.status, e.starts_at
             FROM workspace_events e
-            WHERE e.matter_id = %s AND e.starts_at < NOW() AND {ev_scope}
+            WHERE e.matter_id = %s AND e.starts_at < NOW() AND {ev_scope} AND {listed('e')}
             ORDER BY e.starts_at DESC
             LIMIT 5
             """,
@@ -390,7 +375,7 @@ def get_workspace_detail(matter_uid: str) -> dict[str, Any] | None:
         SELECT a.artifact_uid::text, a.title, a.artifact_type, a.status, a.workflow_state, a.classification,
                a.updated_at
         FROM workspace_artifacts a
-        WHERE a.matter_id = %s AND {art_scope}
+        WHERE a.matter_id = %s AND {art_scope} AND {listed('a')}
         ORDER BY a.updated_at DESC NULLS LAST
         LIMIT 20
         """,
@@ -403,7 +388,7 @@ def get_workspace_detail(matter_uid: str) -> dict[str, Any] | None:
         SELECT COUNT(*) AS total,
                COUNT(*) FILTER (WHERE d.document_type IN ('court_order', 'judgment')) AS orders
         FROM workspace_documents d
-        WHERE d.matter_id = %s AND {doc_scope}
+        WHERE d.matter_id = %s AND {doc_scope} AND {listed('d')}
         """,
         [matter_id, *doc_params],
     ) or {"total": 0, "orders": 0}

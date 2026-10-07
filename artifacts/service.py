@@ -103,7 +103,10 @@ def create_artifact(title: str, content: str, artifact_type: str = "draft", matt
 
 def _artifact_filters(matter_uid: str | None, session_uid: str | None) -> tuple[str, list[Any]]:
     """The WHERE shared by the list and the count, so the two cannot disagree."""
+    from Backend.retention.service import listed
+
     where, scope_params = guard.scope("artifact", "view", "a")
+    where += f" AND {listed('a')}"
     params: list[Any] = list(scope_params)
     if matter_uid:
         where += " AND m.matter_uid::text = %s"

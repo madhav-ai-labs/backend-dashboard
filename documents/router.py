@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from typing import Literal, Optional
 
 from fastapi import APIRouter, File, HTTPException, Query, Request, UploadFile
@@ -9,10 +10,12 @@ from pydantic import BaseModel
 from Backend.authz.guard import AccessDenied
 from Backend.config import get_settings
 from Backend.orchestration.contracts import OrchestrationError
+from Backend.security import filetype
 from Backend.documents.service import (count_documents, document_file, get_document, get_document_chunks,
                                        list_documents, save_upload, update_document)
 
 router = APIRouter(prefix="/documents", tags=["Documents"])
+log = logging.getLogger("madhav.documents")
 
 DocumentKind = Literal["documents", "evidence", "strategy"]
 
@@ -39,7 +42,9 @@ async def upload(request: Request, file: UploadFile = File(...), matter_uid: str
         status = 413 if "limit" in str(exc) else 422
         raise HTTPException(status_code=status, detail=str(exc))
     except Exception as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
+        from Backend.security.errors import report
+
+        raise HTTPException(status_code=400, detail=report(log, exc, "document upload"))
 
 
 @router.get("")
@@ -93,14 +98,23 @@ def file(document_uid: str, download: bool = False):
     spec = document_file(document_uid, download=download)
     if not spec:
         raise HTTPException(status_code=404, detail="Not found.")
+    mime = spec.get("mime_type") or filetype.OCTET
+    disposition = filetype.safe_disposition(mime, download=download)
+    if disposition == "attachment" and not download:
+        # Only a few types can be shown in place without running anything from
+        # the file. Everything else leaves as a download, and a download is its
+        # own permission: asking again as one is what checks and audits it.
+        spec = document_file(document_uid, download=True)
+        if not spec:
+            raise HTTPException(status_code=404, detail="Not found.")
     if spec["path"] is None:
         raise HTTPException(status_code=404, detail="Stored file is no longer available")
     return FileResponse(
         spec["path"],
-        media_type=spec.get("mime_type") or "application/octet-stream",
+        media_type=filetype.served_type(mime, disposition=disposition),
         filename=spec.get("file_name") or spec["path"].name,
-        content_disposition_type="attachment" if download else "inline",
-        headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"},
+        content_disposition_type=disposition,
+        headers=filetype.response_headers(mime, disposition=disposition),
     )
 
 
