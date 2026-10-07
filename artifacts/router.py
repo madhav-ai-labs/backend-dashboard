@@ -8,6 +8,7 @@ from starlette.background import BackgroundTask
 
 from Backend.artifacts.exporters import export_docx, export_markdown, remove_export
 from Backend.artifacts.service import (
+    ArtifactChanged,
     RESTORE_ORIGINS,
     count_artifacts,
     create_artifact,
@@ -38,6 +39,30 @@ class ArtifactPatch(BaseModel):
     status: Optional[str] = None
     classification: Optional[str] = None
     metadata: dict[str, Any] = Field(default_factory=dict)
+    # The `content_version` the editor last had from the server. Sent with new
+    # content, it makes the save conditional: if the stored text has moved on
+    # since (another tab, a colleague, a refinement), the save is refused
+    # rather than silently replacing their work. Omitted, the save is
+    # unconditional — which is also how "keep mine" is said.
+    base_version: Optional[str] = Field(default=None, max_length=80)
+
+
+def _with_version(art: dict[str, Any]) -> dict[str, Any]:
+    """The artifact, with the version of its text an editor saves against."""
+    from Backend.drafting.content import content_version
+
+    return {**art, "content_version": content_version(art.get("content") or "")}
+
+
+def _conflict(current: dict[str, Any]) -> HTTPException:
+    from Backend.drafting.content import content_version
+
+    return HTTPException(status_code=409, detail={
+        "code": "edit_conflict",
+        "message": "This draft was changed somewhere else after you opened it, so your changes were not saved.",
+        "current_version": content_version(current.get("content") or ""),
+        "updated_at": current.get("updated_at"),
+    })
 
 
 @router.post("")
@@ -63,7 +88,7 @@ def get(artifact_uid: str):
     art = get_artifact(artifact_uid)
     if not art:
         raise HTTPException(status_code=404, detail="Not found.")
-    return art
+    return _with_version(art)
 
 
 @router.patch("/{artifact_uid}")
@@ -75,13 +100,28 @@ def patch(artifact_uid: str, payload: ArtifactPatch):
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc))
     if any(v is not None for v in (payload.title, payload.content, payload.status)) or payload.metadata:
-        art = update_artifact(artifact_uid, title=payload.title, content=payload.content, status=payload.status,
-                              metadata=payload.metadata)
+        expected = None
+        if payload.content is not None and payload.base_version:
+            from Backend.drafting.content import content_version
+
+            current = get_artifact(artifact_uid, "edit")
+            if not current:
+                raise HTTPException(status_code=404, detail="Not found.")
+            if content_version(current.get("content") or "") != payload.base_version:
+                raise _conflict(current)
+            # Compared a moment ago; the write itself is conditional on the
+            # same text, so a save that lands in between still loses cleanly.
+            expected = current.get("content") or ""
+        try:
+            art = update_artifact(artifact_uid, title=payload.title, content=payload.content, status=payload.status,
+                                  metadata=payload.metadata, expected_content=expected)
+        except ArtifactChanged:
+            raise _conflict(get_artifact(artifact_uid) or {}) from None
     if art is None:
         art = get_artifact(artifact_uid)
     if not art:
         raise HTTPException(status_code=404, detail="Not found.")
-    return art
+    return _with_version(art)
 
 
 class ArtifactRevert(BaseModel):

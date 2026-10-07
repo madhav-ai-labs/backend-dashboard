@@ -21,10 +21,19 @@ never an accident of timing:
 
 Only `version_inputs` are compared; model and pipeline versions are recorded for
 provenance, not treated as staleness — a code deploy does not invalidate a draft.
+
+Two more things are recorded and never compared. `rule_versions` says which
+version of the templates, the statutory tables, the drafting rules and the
+citation verifier shaped and judged the result, so "why did this draft pass a
+check that would fail today" has an answer. `policy` says what the work was for
+and what may be done with what it handled.
 """
 from __future__ import annotations
 
+import hashlib
 from dataclasses import dataclass, field
+from functools import lru_cache
+from pathlib import Path
 from typing import Any, Callable
 
 from Backend.db import fetch_one
@@ -109,6 +118,49 @@ def register_resolver(name: str, fn: Callable[[dict[str, Any], TenantContext], d
     RESOLVERS[name] = fn
 
 
+#: The files whose contents are rules: they decide what a result is built
+#: from and whether it is called verified.
+_RULE_FILES = {
+    "templates": "drafting/templates_registry.py",
+    "statutory": "drafting/statutory.py",
+    "analyzer": "drafting/analyzer.py",
+    "citation_verifier": "rag/citation_verifier.py",
+    "prompt_safety": "llm/prompt_safety.py",
+}
+
+
+@lru_cache(maxsize=1)
+def rule_versions() -> dict[str, str]:
+    """A short content hash of each rules file, as deployed in this process."""
+    root = Path(__file__).resolve().parents[1]
+    out: dict[str, str] = {}
+    for name, rel in _RULE_FILES.items():
+        try:
+            # Line endings differ between checkouts; the rules do not.
+            out[name] = hashlib.sha256((root / rel).read_bytes().replace(b"\r\n", b"\n")).hexdigest()[:12]
+        except OSError:
+            out[name] = "unknown"
+    return out
+
+
+def policy_for(op) -> dict[str, Any]:
+    """What this job handles and what may be done with it.
+
+    `training_allowed` is false for every operation and is not configurable:
+    nothing in this codebase trains or fine-tunes a model, on anything. It is
+    written down per job so the record can be shown rather than asserted.
+    Sending a prompt to an external model is a separate, per-organization
+    authorization (`llm/governance.py`), audited when it happens.
+    """
+    private = any(name in ("artifact", "document") for name in op.version_inputs)
+    return {
+        "purpose": op.name,
+        "data_class": "workspace_private" if private else "corpus_and_query",
+        "training_allowed": False,
+        "external_model": "only_with_organization_authorization",
+    }
+
+
 def snapshot(op, payload: dict[str, Any], tenant: TenantContext) -> dict[str, Any]:
     from Backend.orchestration import control_plane
 
@@ -126,6 +178,8 @@ def snapshot(op, payload: dict[str, Any], tenant: TenantContext) -> dict[str, An
         "authz_version": _authz(payload, tenant),
         "model_version": models[0] if models else None,
         "pipeline_version": op.pipeline_version,
+        "rule_versions": rule_versions(),
+        "policy": policy_for(op),
     }
 
 

@@ -23,6 +23,7 @@ ladder here is primary model → another local model → controlled failure.
 """
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 from Backend.orchestration import registry
@@ -41,6 +42,8 @@ from Backend.orchestration.contracts import (
 )
 from Backend.orchestration.registry import Operation
 from Backend.orchestration.runtime import ExecutorResult, JobCancelled, JobContext, JobDeferred, StaleRequeue
+
+log = logging.getLogger("madhav.orchestration.drafting")
 
 _LADDER = (DegradationLevel.FULL, DegradationLevel.FALLBACK_MODEL, DegradationLevel.CONTROLLED_FAILURE)
 _DRAFT_PROFILE = ResourceProfile(cpu=0.5, gpu=1, vram_gb=5.5, llm_tokens_est=4000, db_connections=2,
@@ -148,10 +151,11 @@ def _generate(ctx: JobContext) -> ExecutorResult:
             except (JobCancelled, OrchestrationError):
                 raise
             except Exception as exc:
+                log.warning("draft generation failed: %s: %s", type(exc).__name__, exc)
                 raise OrchestrationError(
                     "dependency_unavailable",
-                    "Ollama could not generate this draft. The existing document was not changed.",
-                    data={"code": "draft_generation_failed", "reason": str(exc)},
+                    "The model could not generate this draft. The existing document was not changed.",
+                    data={"code": "draft_generation_failed"},
                 ) from None
             ctx.stage("saving")
             result = dr._finalise_generate(prep, generated)
@@ -324,7 +328,7 @@ def _review(ctx: JobContext) -> ExecutorResult:
                 "AI review is unavailable — no model is configured. The deterministic checks above are unaffected.",
                 data={"code": "llm_disabled"},
             )
-        rule_findings = analyze_draft(draft, resolved_key)
+        rule_findings = analyze_draft(draft, resolved_key, verify_authorities=True)
         prompt = review.build_review_prompt(content_layer.to_plain_text(draft), TEMPLATES.get(resolved_key or "", {}),
                                             review.rule_fingerprints(rule_findings))
         ctx.stage("reviewing")
