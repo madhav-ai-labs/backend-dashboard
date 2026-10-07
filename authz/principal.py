@@ -199,6 +199,9 @@ class Principal:
     session_uid: str | None = None
     context: ContextInfo | None = None
     platform_role: str | None = None
+    #: Whether this person signs in with a second factor. Only loaded for
+    #: platform staff, the one place the engine asks (`MFA_REQUIRED`).
+    mfa_enabled: bool = False
     # service principals
     service: str | None = None
     acting_for: int | None = None
@@ -538,6 +541,11 @@ def _platform_role(user_id: int) -> str | None:
     return row["role"] if row else None
 
 
+def _mfa_enabled(user_id: int) -> bool:
+    row = fetch_one("SELECT totp_enabled FROM user_credentials WHERE user_id = %s", [user_id])
+    return bool(row and row.get("totp_enabled"))
+
+
 def user_principal(user_id: int, org_id: int, *, session_uid: str | None = None,
                    correlation_id: str | None = None) -> Principal:
     """A user working in `org_id`. The context is taken as given here — callers
@@ -550,10 +558,12 @@ def user_principal(user_id: int, org_id: int, *, session_uid: str | None = None,
         return ANONYMOUS
     ctx_row = _context_row(org_id)
     context = _to_context(ctx_row) if ctx_row else None
+    role = _platform_role(int(user["id"]))
     principal = Principal(
         kind="user", user_id=int(user["id"]), user_uid=user["user_uid"], email=user["email"],
         account_status=user.get("status") or "active", session_uid=session_uid, context=context,
-        platform_role=_platform_role(int(user["id"])), correlation_id=correlation_id,
+        platform_role=role, mfa_enabled=_mfa_enabled(int(user["id"])) if role else False,
+        correlation_id=correlation_id,
     )
     if context is not None and not context.personal:
         principal.snapshot = snapshot_for(context.id, principal.user_id)
@@ -582,7 +592,7 @@ def support_principal(user_id: int, org_row: dict, grant: dict) -> Principal:
                      user_uid=(row or {}).get("uid"), email=(row or {}).get("email"),
                      account_status=(row or {}).get("status"),
                      context=_to_context(org_row), support_grant=dict(grant),
-                     platform_role=_platform_role(int(user_id)))
+                     platform_role=_platform_role(int(user_id)), mfa_enabled=_mfa_enabled(int(user_id)))
 
 
 # Request-scoped cache. The auth middleware opens a holder per request; the
@@ -634,8 +644,12 @@ def current_principal() -> Principal:
     if ctx.get("external_identity_id"):
         principal = external_principal(int(ctx["external_identity_id"]), ctx.get("external_session_uid"))
     else:
+        from Backend.security.request_context import get_request_id
+
+        # The request id rides on the principal, so every audit row this
+        # request writes can be joined to its log lines and to any error shown.
         principal = user_principal(int(ctx["user_id"]), int(ctx["organization_id"]),
-                                   session_uid=ctx.get("session_uid"))
+                                   session_uid=ctx.get("session_uid"), correlation_id=get_request_id())
     if holder is not None:
         holder["principal"] = principal
     return principal

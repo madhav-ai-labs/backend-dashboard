@@ -463,9 +463,26 @@ def effective_verbs(principal: Principal, resource: Resource | None) -> set[str]
 # ---------------------------------------------------------------------------
 
 
+def staff_mfa_missing(principal: Principal) -> bool:
+    """Whether this member of staff must turn on two-factor before acting.
+
+    Platform capabilities reach every customer: prices, provisioning, support
+    access. A password alone is not enough to hold them. Only weighed when
+    sign-in is enforced at all — with `AUTH_DISABLED` there is no sign-in for a
+    second factor to protect — and `PLATFORM_REQUIRE_2FA=false` is the
+    deployment's explicit way to switch it off.
+    """
+    from Backend.config import get_settings
+
+    settings = get_settings()
+    return bool(settings.platform_require_2fa) and not settings.auth_disabled and not principal.mfa_enabled
+
+
 def authorize_capability(principal: Principal, capability: str) -> Decision:
     trace = [f"{principal.kind}:{principal.user_id} capability {capability}"]
     if principal.kind == "support":
+        if staff_mfa_missing(principal):
+            return _deny(capability, "MFA_REQUIRED", None, trace)
         return _support_capability(principal, capability, trace)
     if capability.startswith("platform."):
         if capability not in registry.PLATFORM_CAPABILITIES:
@@ -476,6 +493,8 @@ def authorize_capability(principal: Principal, capability: str) -> Decision:
             # Staff read; admins change. Editing prices, provisioning a customer
             # or approving support access is not a read.
             return _deny(capability, "PLATFORM_STAFF_REQUIRED", None, trace)
+        if staff_mfa_missing(principal):
+            return _deny(capability, "MFA_REQUIRED", None, trace)
         return _allow(capability, f"platform:{principal.platform_role}", None, trace)
     if capability not in registry.CAPABILITIES:
         return _deny(capability, "ACTION_NOT_PERMITTED", None, trace)

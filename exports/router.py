@@ -19,11 +19,12 @@ from pydantic import BaseModel, Field
 from Backend.authz import guard
 from Backend.exports import service
 from Backend.exports.service import ExportError
+from Backend.security.models import StrictModel
 
 router = APIRouter(prefix="/exports", tags=["Exports"])
 
 
-class ExportRequest(BaseModel):
+class ExportRequest(StrictModel):
     scope: Literal["own", "context", "matters"] = "context"
     matter_uids: list[str] | None = Field(default=None, max_length=500)
     format: Literal["json", "zip"] = "json"

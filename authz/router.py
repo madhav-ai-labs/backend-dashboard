@@ -17,6 +17,7 @@ from Backend.authz.principal import CONTEXT_COOKIE, Principal, context_is_usable
 from Backend.authz.resources import Resource
 from Backend.config import get_settings
 from Backend.db import db_cursor
+from Backend.security.models import StrictModel
 
 router = APIRouter(tags=["Authorization"])
 
@@ -59,10 +60,13 @@ def list_contexts():
         "contexts": [{k: v for k, v in c.items() if not k.startswith("_")} | {"active": c["uid"] == active_uid}
                      for c in items],
         "platform_staff": p.platform_staff,
+        # Staff without two-factor: the console says so instead of every panel
+        # answering "not permitted" with no reason.
+        "platform_mfa_required": p.platform_staff and engine.staff_mfa_missing(p),
     }
 
 
-class SwitchRequest(BaseModel):
+class SwitchRequest(StrictModel):
     uid: str
 
 
@@ -174,6 +178,7 @@ def capabilities(matter_uid: str | None = Query(default=None),
     body: dict = {
         "context": context_payload(p),
         "platform_staff": p.platform_staff,
+        "platform_mfa_required": p.platform_staff and engine.staff_mfa_missing(p),
         "capabilities": [c for c in registry.CAPABILITIES if engine.authorize_capability(p, c).allowed],
         "work_scope": "personal" if p.personal_owner else ((snap.rules.get("matter_scope") if snap else None) or "none"),
         "features": feature_verbs(p, None),
