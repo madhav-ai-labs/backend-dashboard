@@ -212,14 +212,109 @@ def annexure_findings(text: str, template: dict[str, Any]) -> list[dict[str, Any
 
 
 # ---------------------------------------------------------------------------
+# Authorities, looked up
+# ---------------------------------------------------------------------------
+
+#: How many citations one review looks up. A draft with more is told the rest
+#: were not checked, rather than being held up by them.
+MAX_AUTHORITY_LOOKUPS = 8
+
+
+def authority_findings(text: str, *, lookup=None) -> list[dict[str, Any]]:
+    """Reporter citations in the draft that the corpus does not hold.
+
+    A model asked to draft will produce a citation that looks right. The
+    generation prompt forbids inventing one, and this is the check that the
+    prohibition held: every reporter citation in the draft is looked up, and
+    the ones that cannot be found are listed for counsel.
+
+    The wording is careful because the finding is narrow. The corpus is not
+    every reporter, so "not found here" is a reason to open the report, not a
+    verdict that the authority is false. A lookup that fails says nothing.
+
+    `lookup` is `citation -> bool`, replaceable so the rule can be exercised
+    without a database.
+    """
+    from Backend.rag import citation_verifier
+
+    citations = citation_verifier.citations_in(text)
+    if not citations:
+        return []
+    lookup = lookup or citation_verifier._corpus_has_citation
+    unlocated: list[str] = []
+    try:
+        for citation in citations[:MAX_AUTHORITY_LOOKUPS]:
+            if not lookup(citation):
+                unlocated.append(citation)
+    except Exception:
+        return []        # the corpus could not be asked; say nothing rather than guess
+    unchecked = len(citations) - min(len(citations), MAX_AUTHORITY_LOOKUPS)
+    if not unlocated:
+        return []
+    count = len(unlocated)
+    return [_finding(
+        id="authority-unlocated",
+        kind="precedent",
+        severity="warning",
+        title=f"{count} citation{'' if count == 1 else 's'} not found in the corpus",
+        body=("Madhav could not find " + ("this" if count == 1 else "these")
+              + " in the judgments it holds: " + ", ".join(unlocated[:6]) + ("…" if count > 6 else "")
+              + ". That is not proof of an error — the corpus does not carry every reporter — but "
+              + ("it" if count == 1 else "each") + " must be checked against the report itself before filing."
+              + (f" {unchecked} further citation{'' if unchecked == 1 else 's'} "
+                 f"{'was' if unchecked == 1 else 'were'} not checked." if unchecked else "")),
+        items=unlocated[:6],
+    )]
+
+
+# ---------------------------------------------------------------------------
+# Wording that says the document has been executed
+# ---------------------------------------------------------------------------
+
+# A draft is a draft. Each of these asserts something only a person can make
+# true: that it was signed, sealed, certified, notarised or filed.
+_EXECUTION_RE = re.compile(
+    r"(?i)(?<![A-Za-z])("
+    r"sd\s*/\s*-|s\s*/\s*d\b|\(\s*signed\s*\)|\[\s*signed\s*\]"
+    r"|\[\s*seal\s*\]|\(\s*seal\s*\)|seal of the (?:court|notary|registry)|\bL\.\s?S\."
+    r"|certified (?:to be )?(?:a )?true copy|certified copy issued"
+    r"|digitally signed(?: by)?|e-?signed(?: by)?"
+    r"|notari[sz]ed (?:before|by) me|attested (?:before|by) me|sworn before me"
+    r"|e-?filed (?:on|vide)|filed (?:on|vide) (?:diary|filing|e-?filing) no"
+    r")")
+
+
+def execution_findings(text: str) -> list[dict[str, Any]]:
+    """Signature, seal, certification and filing wording in a draft."""
+    found = sorted({re.sub(r"\s+", " ", m.group(1)).strip() for m in _EXECUTION_RE.finditer(text)}, key=str.lower)
+    if not found:
+        return []
+    return [_finding(
+        id="execution-wording",
+        kind="clause",
+        severity="warning",
+        title="Wording that says this has been signed or filed",
+        body=("The draft contains: " + ", ".join(f"“{item}”" for item in found[:6])
+              + ". A draft cannot say it has been signed, sealed, certified, notarised or filed. "
+                "Remove it, or leave the place for it blank until the executed original carries it."),
+        items=found[:6],
+    )]
+
+
+# ---------------------------------------------------------------------------
 # The entry point
 # ---------------------------------------------------------------------------
 
-def analyze_draft(draft: str, draft_type: str | None = None) -> list[dict[str, Any]]:
+def analyze_draft(draft: str, draft_type: str | None = None, *,
+                  verify_authorities: bool = False) -> list[dict[str, Any]]:
     """Review a draft and return the deterministic insight cards.
 
     `draft` is canonical HTML; every check below runs against its plain-text or
     structural projection, never the markup.
+
+    `verify_authorities` looks each reporter citation up in the corpus. It is
+    the one check here that reads the database, so the product paths ask for it
+    and a caller that only wants the structural rules does not pay for it.
     """
     insights: list[dict[str, Any]] = []
     if not draft or not draft.strip():
@@ -283,6 +378,11 @@ def analyze_draft(draft: str, draft_type: str | None = None) -> list[dict[str, A
             title="No authorities cited",
             body="This draft relies on no reported decision. Consider adding supporting authority.",
         ))
+    if verify_authorities and citations:
+        insights.extend(authority_findings(text))
+
+    # 4b. Wording that asserts the document has been executed or filed.
+    insights.extend(execution_findings(text))
 
     # 5. Placeholders left in the body. Exactly what a rule is for, and the one
     #    check that was already right.

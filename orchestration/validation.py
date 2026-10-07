@@ -6,10 +6,13 @@ Research and RAG answers are not merely generated; they are
 
 and the job's final status says how that went — never just "the model returned":
 
-    SUCCEEDED          verified: the answer cites passages the reader can locate
-    DEGRADED           usable, with a caveat the reader sees — weak support (no
-                       locatable citation), or evidence-only because the model was
-                       unavailable (ladder level 4)
+    SUCCEEDED          verified: every marker, named authority, citation and
+                       quotation in the answer is in the retrieved passages
+    DEGRADED           usable, with a caveat the reader sees — partially verified
+                       (something named is real but not in the passages),
+                       unverified (something could not be found, or nothing is
+                       cited), or evidence-only because the model was unavailable
+                       (ladder level 4)
     VALIDATION_FAILED  the model answered and the guard rejected it. Never recorded
                        as success; the archive commits nothing
 
@@ -17,9 +20,10 @@ and the job's final status says how that went — never just "the model returned
 insufficient — the pipeline worked. It is SUCCEEDED with validation status
 `insufficient_evidence`, so it is never mistaken for a verified answer either.
 
-The guards themselves (`rag/hallucination_guard.py`, `rag/citation_guard.py`,
-`rag/verification_report.py`) are unchanged; this module only turns their
-verdict into the contract.
+The guards themselves (`rag/hallucination_guard.py`, `rag/citation_verifier.py`,
+`rag/verification_report.py`) decide the label; this module only turns their
+verdict into the contract. It never upgrades one: a status it does not
+recognise is recorded as `unverified`.
 """
 from __future__ import annotations
 
@@ -29,6 +33,9 @@ from typing import Any
 from Backend.orchestration.contracts import DegradationLevel, JobStatus
 
 VERIFIED = "verified"
+PARTIAL = "partially_verified"
+UNVERIFIED = "unverified"
+#: The pre-verifier name for "not verified". Analyses archived under it keep it.
 WEAK = "weak"
 INSUFFICIENT = "insufficient_evidence"
 REJECTED = "rejected"
@@ -62,7 +69,7 @@ def grounded(result: dict[str, Any]) -> Verdict:
         level = verification.get("verification_status")
         if level == VERIFIED:
             return Verdict(JobStatus.SUCCEEDED, VERIFIED)
-        return Verdict(JobStatus.DEGRADED, WEAK)
+        return Verdict(JobStatus.DEGRADED, level if level in (PARTIAL, UNVERIFIED, WEAK) else UNVERIFIED)
 
     if diagnostics.get("llm_error"):
         if result.get("evidence"):

@@ -59,7 +59,8 @@ def resolve_case_candidates(query: str, *, limit: int = 8) -> list[dict[str, Any
     try:
         payload = run_search(query, None, mode="research", limit=limit, include_paragraphs=False)
     except Exception as exc:
-        log.warning("Case resolution failed for %r: %s", query, exc)
+        # Not the query: what a lawyer searched for does not belong in a log.
+        log.warning("Case resolution failed: %s: %s", type(exc).__name__, exc)
         return []
 
     candidates: list[dict[str, Any]] = []
@@ -164,7 +165,9 @@ def _generate(prompt: str, preset: Preset | None, priority: int) -> tuple[str, s
         if _is_control(exc):
             raise
         log.warning("Research generation failed: %s", exc)
-        return ("", str(exc))
+        # A code, not the provider's message: this value travels to the client
+        # in `diagnostics.llm_error`.
+        return ("", "model_unavailable")
     if _INTERRUPTED in text[-400:]:
         # A stream that failed mid-way reports it inline; that is not an analysis.
         log.warning("Research generation was interrupted mid-stream")
@@ -223,7 +226,7 @@ def _research_fresh(
 
     _stage("validating")
     guarded = guard_answer(answer, evidence, expected_case_uid=case_uid)
-    report = build_verification_report(guarded["answer"], evidence, expected_case_uid=case_uid)
+    report = build_verification_report(guarded["answer"], evidence, expected_case_uid=case_uid, guarded=guarded)
     return {
         "status": "ok" if guarded["allowed"] else "insufficient_evidence",
         "answer": guarded["answer"],

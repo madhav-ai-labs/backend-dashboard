@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 from typing import Generator
 
@@ -15,10 +16,12 @@ from Backend.rag.context_builder import build_context_pack
 from Backend.rag.hallucination_guard import guard_answer
 from Backend.rag.verification_report import build_verification_report
 from Backend.research.service import run_research
+from Backend.security.errors import report
 from Backend.llm.adapter import stream_llm_answer
 from Backend.utils.sanitize import mask_case_uid_in_text, remove_case_uid_recursive
 
 router = APIRouter(prefix="/rag", tags=["RAG Guardrails"])
+log = logging.getLogger("madhav.rag")
 
 """
 CHANGES vs original (this file):
@@ -109,13 +112,17 @@ def corpus_answer(payload: RagRequest) -> dict:
             "query": payload.query,
             "evidence": [],
             "semantic_chunks": [],
-            "search": {"results": [], "diagnostics": {"build_evidence_error": str(exc)}},
+            "search": {"results": [], "diagnostics": {"build_evidence_error": "failed"}},
         }
+        report(log, exc, "evidence build")
 
     evidence = evidence_payload["evidence"]
     draft = generate_answer(payload.query, evidence, style=payload.style)
     guarded = guard_answer(draft, evidence)
-    report = build_verification_report(guarded["answer"], evidence)
+    # Not named `report`: that is the error reporter imported above, and a
+    # local of the same name would make the handler at the top of this
+    # function fail on the one path it exists for.
+    verification = build_verification_report(guarded["answer"], evidence, guarded=guarded)
 
     # Sanitize outputs for frontend: mask any visible case UIDs in the query and remove `case_uid` keys from
     # evidence/semantic chunks/verification structures so internal UIDs are not exposed to users.
@@ -124,7 +131,7 @@ def corpus_answer(payload: RagRequest) -> dict:
         "answer": mask_case_uid_in_text(guarded["answer"]),
         "evidence": remove_case_uid_recursive(evidence),
         "semantic_chunks": remove_case_uid_recursive(evidence_payload.get("semantic_chunks", [])),
-        "verification": remove_case_uid_recursive(report),
+        "verification": remove_case_uid_recursive(verification),
         "search_diagnostics": evidence_payload["search"].get("diagnostics"),
     }
 
@@ -184,7 +191,8 @@ def stream_frames(payload: RagRequest):
     try:
         evidence_payload = build_context_pack(payload.query, filters=payload.filters, limit=payload.limit, include_semantic=True)
     except Exception as exc:
-        evidence_payload = {"query": payload.query, "evidence": [], "semantic_chunks": [], "search": {"results": [], "diagnostics": {"build_evidence_error": str(exc)}}}
+        evidence_payload = {"query": payload.query, "evidence": [], "semantic_chunks": [], "search": {"results": [], "diagnostics": {"build_evidence_error": "failed"}}}
+        report(log, exc, "evidence build")
 
     evidence = evidence_payload.get("evidence", [])
     ordered = _ordered_sections()
@@ -224,7 +232,9 @@ def stream_frames(payload: RagRequest):
         # A cancel or a deadline is the job's business, not a section's content.
         if type(exc).__name__ == "JobCancelled" or getattr(exc, "code", None) in ("timeout", "cancelled"):
             raise
-        yield "section", {"section": current_section or "Answer", "content": f"(generation failed: {exc})"}
+        failed = report(log, exc, "sectioned answer")
+        yield "section", {"section": current_section or "Answer",
+                          "content": f"(generation failed — reference {failed.get('reference', 'unavailable')})"}
         yield "done", {"status": "error"}
         return
 
