@@ -81,7 +81,12 @@ copy .env.example .env
 
 Edit `.env` and set the database connection at least. Then apply the SQL in `schema/`. Each file is
 plain SQL written to be re-runnable (`CREATE TABLE IF NOT EXISTS`); there is no migration runner,
-and no file records the order to apply them in.
+and no file records the order to apply them in. `compliance.sql` is not optional: resolving a
+session reads `email_verifications`, so sign-in fails without it.
+
+`.env` holds real credentials and is ignored by git, as is every `.env.*` except `.env.example`,
+which holds placeholders only. To change the database password, use
+`scripts/rotate_db_password.py`; it never displays the value.
 
 `requirements.txt` gives minimum versions. `requirements.lock` pins the exact versions the suites
 last passed against; install from it for a reproducible environment, and regenerate it with
@@ -139,10 +144,32 @@ fail with a connection error without one:
 | `scratchpad/auth_check.py <base-url>` | a server started with `AUTH_DISABLED=false` |
 
 Both pass with the server's default limits; neither needs the anonymous rate limit switched off.
+`auth_check.py` makes close to a minute's allowance of anonymous requests, so a second run inside
+the same minute is answered `429` and fails; wait a minute.
 
-If another backend is running against the same database, its workers claim jobs from the shared
-queue and some orchestration suites fail on that contention. Start a server that exists only to be
-tested with `MAINTENANCE_INTERVAL_SECONDS=0`, so it does no housekeeping on the database it shares.
+**The orchestration suites need the queue to themselves.** `orch_queue_items` and `orch_outbox`
+are shared tables: every backend attached to a database runs a relay and worker pools that take
+whatever is there. A second backend therefore claims a suite's jobs and runs them against its own
+model, while the suite waits on a stand-in that is never called. `research_loader_check.py` is
+the one this bites hardest (its "a click overtakes background work" timings fail); it is
+contention in the test arrangement, not a fault in the loader. Three ways to run it
+deterministically, in order of preference:
+
+1. Stop every other backend on that database, then run the suite.
+2. Keep the other backend up but start it with `ORCHESTRATION_WORKERS_ENABLED=false`
+   (and `MAINTENANCE_INTERVAL_SECONDS=0`, so it does no housekeeping either). A server that exists
+   only to be tested should always be started this way.
+3. Point the suite at a database nothing else uses. The process environment overrides
+   `Backend/.env`, so `DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USER`, `DB_PASSWORD` and an empty
+   `DATABASE_URL` set in the shell are enough; the schema is `schema/*.sql` on top of schema-v4,
+   and the suite needs a few judgments with `legal_semantic_chunks`.
+
+Two faults that used to hide behind that contention are fixed. Suite and drill cleanup deleted
+`orch_jobs` rows and let `orch_outbox` cascade, which takes locks in the opposite order to the
+relay (outbox row, then job) and deadlocked against any second backend; cleanup now deletes the
+outbox rows first. And the AI pool's "one worker stays free for a person's click" rule checked
+the count of background jobs and raised it in two separate steps, so two idle workers could both
+take background work; the check and the claim are now one step (`orchestration/workers.py`).
 
 Three suites read source and records rather than the database, and run in a second or two:
 `compliance_check.py` (the control register and the records under `compliance/`),
@@ -172,6 +199,7 @@ default. The ones that change behaviour most:
 | `ANONYMOUS_RATE_PER_MINUTE` | `30` | Requests per minute, per client address, to the routes that need no session: `/auth/login`, `/auth/register`, `/external/open`, `/external/verify` and `/invitations/*`. `0` switches it off. |
 | `TRUSTED_PROXY_HOPS` | `0` | How many proxies in front of the API may be believed for the client's address. `0` uses the socket's peer and ignores `X-Forwarded-For`. |
 | `ALLOW_REGISTRATION` | `true` | Whether `POST /auth/register` is open. |
+| `EMAIL_VERIFICATION_REQUIRED` | `true` | A new account can do nothing until it returns the code mailed to its address. Needs `SMTP_HOST` to be useful; has no effect while `AUTH_DISABLED=true`. |
 | `PLATFORM_STAFF_EMAILS` | empty | Comma-separated Madhav.ai staff, bootstrapped into the platform context at startup. |
 | `CORS_ORIGINS` | localhost `:3000` and `:5173` | Comma-separated, not JSON. `*` turns credentials off. |
 | `ENABLE_LLM` | `true` | Gates every model call. |
@@ -211,6 +239,50 @@ With `AUTH_DISABLED=false`, everything needs a session except sign-in, `/health`
 `/admin/health/full`, the external viewer under `/external/`, invitation previews under
 `/invitations/`, the published notices under `/policies`, and the billing webhook, which
 authenticates by HMAC instead.
+
+**A new account confirms its address first** (`auth/email_verification.py`). Registering mails a
+six-digit code and **signs nobody in**: `POST /auth/email/verify` with the address and the code
+starts the first session. An account that signs in with its password before confirming gets a
+session that can do three things — verify, `POST /auth/email/resend` and sign out — and
+everything else answers `403 email_unverified` until the code comes back. The code lives fifteen
+minutes, dies after five wrong guesses, and is stored as a keyed hash. Accepting an invitation
+mailed to the same address also confirms it. An address nobody confirmed is not held: while the
+account under it is empty, registering it again takes it over, and housekeeping removes an
+account that has not confirmed after `auth.unverified_account_days` (7).
+
+**The public routes do not say who has an account.** Registering an address that already has one
+answers exactly as a new address does (`200`, no session, the same masked address) and spends the
+same time; the holder is mailed a notice instead of a code. Returning or re-requesting a code
+without a session has one answer whatever the cause. Sign-in answers a wrong password and an
+unknown address alike, and counts and locks out attempts against an unknown address the same way
+(`auth/throttle.py`, `login_throttle`). There is no password-reset route; one that is added must
+follow the same rule and be added to `scratchpad/enumeration_check.py`. This depends on
+`EMAIL_VERIFICATION_REQUIRED` (default on): with it off a new account is signed in at once, so
+registration answers `409` for a taken address, and startup warns about it.
+
+Changing the sign-in address (`PATCH /account/profile` with a new `email`) does not change it. A
+code goes to the new address, the profile reports it as `pending_email`, and the account keeps
+the address it has until that code is entered; every other session is then ended and the old
+address is told. An address someone else holds is recorded as pending like any other, is mailed
+no code, and can never be completed; its holder is told. `DELETE /account/email-change`
+withdraws a pending change.
+
+**Mail delivery is a deployment prerequisite.** With no mail server configured (`SMTP_HOST`
+empty) the code is queued and never sent, so nobody can finish registering; startup warns about
+exactly this. `scripts/verify_email.py` confirms an address by hand, and `--unconfirmed` lists
+who is waiting. Nothing here is tied to a provider: any SMTP relay will do.
+
+**Deleting an account** (`DELETE /account`, `account/deletion.py`) closes it at once and removes
+it after the grace period. `GET /account/deletion` says beforehand what that means for this
+account: what is in its Personal workspace, which firms it would leave, and anything that has to
+be done first (being a firm's only owner, a running subscription, a legal hold, platform access —
+each a `409` that says what to do). The password is asked for again. Until the date, signing in
+is answered with `account_scheduled_for_deletion` and a `restore_token` instead of a session, and
+`POST /auth/restore` undoes exactly what the delete scheduled. After it, housekeeping removes the
+Personal workspace and everything in it through the deletion walk, then the profile, photo,
+sign-in details and the records naming the person, and ends every firm membership. A firm's own
+work stays; its owners are told how many matters need reassigning. The account row is kept,
+emptied, because other records point at it; the audit stream and payment records are kept.
 
 Around every request, `security/middleware.py`:
 
@@ -296,9 +368,10 @@ What follows from keeping them apart:
   someone who already had access can still read a scheduled item by its direct address; it is
   hidden, not yet gone.
 - Housekeeping (`orchestration/maintenance.py`) runs every `MAINTENANCE_INTERVAL_SECONDS` under a
-  database advisory lock, so several processes do not repeat it. It executes due deletions, runs
-  the retention and export sweeps, empties the payloads of finished job records, and deletes old
-  search-log rows and sent mail. Each window is a platform setting; see
+  database advisory lock, so several processes do not repeat it. It executes due deletions,
+  removes accounts whose grace period has ended and accounts that never confirmed their address,
+  runs the retention and export sweeps, empties the payloads of finished job records, and deletes
+  old search-log rows and sent mail. Each window is a platform setting; see
   `compliance/retention_matrix.md`.
 - Billing code reaches authorization only through `entitlements.apply()`.
   `scratchpad/migration_check.py` scans for violations.
@@ -458,8 +531,8 @@ or read a local file. Every export of a draft, in every format, carries the revi
 
 | Prefix | Covers |
 |---|---|
-| `/auth` | Register, sign in, second factor, sign out, current session |
-| `/account` | Profile, preferences, avatar, password, two-factor, sessions, account export, closure |
+| `/auth` | Register, sign in, second factor, confirm or resend the email code, restore a deleted account, sign out, current session |
+| `/account` | Profile, preferences, avatar, password, two-factor, sessions, account export, what deletion would do, deletion |
 | `/notifications` | The feed, mark read |
 | `/contexts`, `/authz` | The caller's workspaces, switching, capabilities, "my work" |
 | `/organizations`, `/org/...`, `/matters/{uid}/participants`, `/invitations/{token}` | Members, invitations, roles, teams, grants, ethical walls, policy, audit, access review, seats, entitlement, lifecycle, ownership transfer, offboarding, bulk operations |
@@ -509,7 +582,7 @@ Tables this service owns are defined in `schema/`:
 | `commercial.sql` | Plan catalogue, entitlements, subscriptions, payments, contracts, provisioning runs |
 | `support_access.sql` | Support grants and their access log |
 | `retention.sql` | Retention states, legal holds, purge tombstones |
-| `compliance.sql` | Deletion requests and their per-store steps, notice acceptances |
+| `compliance.sql` | Deletion requests and their per-store steps, notice acceptances, account deletions and their steps, email verifications |
 | `exports.sql` | Export jobs |
 | `request_orchestration.sql` | Requests, workflows, jobs, events, outbox, quotas, AI provenance, audit events |
 | `research_archive_and_healing.sql`, `research_loader.sql` | Archived analyses, source versions, loader events |
@@ -526,6 +599,9 @@ failing, and heavy work runs under a statement timeout.
 | Script | Purpose |
 |---|---|
 | `scripts/set_user_password.py` | Set an account's password from the command line |
+| `scripts/verify_email.py` | Confirm an account's address by hand, or list accounts waiting on a code. Reports unless `--apply`. |
+| `scripts/erase_closed_accounts.py` | Remove accounts that were closed before closing meant deleting. Dry run unless `--apply`. |
+| `scripts/rotate_db_password.py` | Rotate the database password without displaying it; reports where a password has been committed. Dry run unless `--apply`. See `compliance/credential_rotation.md`. |
 | `scripts/provision.py` | Provision customers through the same service the platform console uses |
 | `scripts/commercial_backfill.py` | Put existing workspaces on a plan. Dry run unless `--apply`. |
 | `scripts/authz_backfill.py` | Bring existing data under the authorization model. Dry run unless `--apply`. |
@@ -561,10 +637,10 @@ failing, and heavy work runs under a statement timeout.
   `ai_runs_per_day`) and every allowance (`corpus_search`, `boolean_search`, `rag_corpus`,
   `research_presets`, `data_export`, `bulk_admin`) is enforced on the server. The `legacy` plan has
   every allowance and no limits, so a workspace without an entitlement row is unaffected.
-- A new account's email address is not verified. Registration records it lower-cased and unique,
-  and nothing confirms the person controls it.
-- Closing an account marks it deleted and ends its sessions. The row and what the person created
-  remain; nothing purges them.
+- Accounts created before email confirmation existed have never confirmed their address. They
+  are not locked out, and `GET /auth/session` reports `email_verified: false` for them.
+- Accounts closed before closing meant deleting are still only marked deleted.
+  `scripts/erase_closed_accounts.py` lists them and, with `--apply`, removes them.
 - `EMBEDDING_MODEL` is read into settings, and `retrieval/embedder.py` loads `all-MiniLM-L6-v2` by
   name regardless.
 
