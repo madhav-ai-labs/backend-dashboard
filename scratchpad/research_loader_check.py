@@ -131,6 +131,10 @@ def reset() -> None:
     with db_cursor(commit=True) as cur:
         cur.execute("SELECT id FROM orch_jobs WHERE case_uid = %s", [CASE])
         ids = [r["id"] for r in cur.fetchall()]
+        # Outbox first, the order the relay takes its locks in (outbox row, then
+        # the job). Deleting the job first and letting the outbox cascade is the
+        # reverse order, and deadlocks against any other backend on this database.
+        cur.execute("DELETE FROM orch_outbox WHERE job_id = ANY(%s)", [ids])
         cur.execute("DELETE FROM orch_queue_items WHERE job_id = ANY(%s)", [ids])
         cur.execute("DELETE FROM ai_provenance WHERE job_id = ANY(%s)", [ids])
         cur.execute("DELETE FROM orch_jobs WHERE id = ANY(%s)", [ids])

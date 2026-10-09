@@ -167,11 +167,13 @@ class Watermark:
             requests = [r["id"] for r in cur.fetchall()]
             cur.execute("SELECT id FROM orch_jobs WHERE request_id = ANY(%s)", [requests])
             jobs = [r["id"] for r in cur.fetchall()]
+            # Outbox before jobs: the relay locks an outbox row and then its job.
+            cur.execute("DELETE FROM orch_outbox WHERE job_id = ANY(%s)", [jobs])
             cur.execute("DELETE FROM orch_queue_items WHERE job_id = ANY(%s)", [jobs])
             cur.execute("DELETE FROM ai_provenance WHERE job_id = ANY(%s) OR id > %s",
                         [jobs, self.marks["ai_provenance"]])
             cur.execute("UPDATE orch_requests SET workflow_id = NULL WHERE id = ANY(%s)", [requests])
-            cur.execute("DELETE FROM orch_jobs WHERE id = ANY(%s)", [jobs])  # events, tasks, outbox cascade
+            cur.execute("DELETE FROM orch_jobs WHERE id = ANY(%s)", [jobs])  # events and tasks cascade
             cur.execute("DELETE FROM orch_workflows WHERE request_id = ANY(%s)", [requests])
             cur.execute("DELETE FROM orch_requests WHERE id = ANY(%s)", [requests])
             cur.execute("DELETE FROM orch_drill_writes WHERE id > %s", [self.marks["orch_drill_writes"]])

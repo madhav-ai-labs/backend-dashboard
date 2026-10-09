@@ -137,25 +137,36 @@ class Pool:
         if item is not None:
             return item
         with self._lock:
-            size, background = len(self._threads), self.background_busy
-        if size > 1 and background >= size - 1:
-            # One AI worker always stays free for P0 work, so a lawyer's click
-            # never waits for a background job to finish before it can start.
-            return None
-        from Backend.llm.scheduler import get_gate
-        from Backend.orchestration.contracts import DependencyState
-        from Backend.orchestration.health import get_health
+            if len(self._threads) > 1 and self.background_busy >= len(self._threads) - 1:
+                # One AI worker always stays free for P0 work, so a lawyer's click
+                # never waits for a background job to finish before it can start.
+                return None
+            # Counted here, in the same critical section as the check, and
+            # before the queue is asked. Checking first and counting only once
+            # the job was running let two idle workers both see "nobody is on
+            # background work" and both take some, leaving none free.
+            self.background_busy += 1
+        item = None
+        try:
+            from Backend.llm.scheduler import get_gate
+            from Backend.orchestration.contracts import DependencyState
+            from Backend.orchestration.health import get_health
 
-        if get_health().state("ollama") is DependencyState.UNAVAILABLE:
-            # Background model work waits out an outage instead of burning
-            # through its retries against a model that is not there.
-            return None
-        item = backend.pop(self.queue_class.value, max_gate_priority=1, reserved_for=reserved_for)
-        if item is not None:
+            if get_health().state("ollama") is DependencyState.UNAVAILABLE:
+                # Background model work waits out an outage instead of burning
+                # through its retries against a model that is not there.
+                return None
+            item = backend.pop(self.queue_class.value, max_gate_priority=1, reserved_for=reserved_for)
+            if item is None and get_gate().idle_for(get_settings().model_idle_cooldown_seconds):
+                item = backend.pop(self.queue_class.value, max_gate_priority=3, reserved_for=reserved_for)
             return item
-        if get_gate().idle_for(get_settings().model_idle_cooldown_seconds):
-            return backend.pop(self.queue_class.value, max_gate_priority=3, reserved_for=reserved_for)
-        return None
+        finally:
+            # The place is kept only by a background job that was actually
+            # taken: `_run` gives it back when that job ends. Nothing found, or
+            # a P0 job that arrived meanwhile, gives it back now.
+            if item is None or item.gate_priority <= 0:
+                with self._lock:
+                    self.background_busy -= 1
 
     def _run(self, name: str, reserved_for: int | None) -> None:
         worker_id = f"{runtime_worker_prefix()}:{name}"
@@ -172,10 +183,10 @@ class Pool:
                     return
                 _sleep(IDLE_POLL_S, stop)
                 continue
+            # A background job's place was counted when it was claimed (`_pop`).
             background = self.queue_class is QueueClass.AI and item.gate_priority > 0
             with self._lock:
                 self.busy += 1
-                self.background_busy += int(background)
             try:
                 runtime.execute_job(item.job_id, worker_id)
             except Exception:

@@ -216,6 +216,8 @@ def main() -> int:
             requests = [r["id"] for r in cur.fetchall()]
             cur.execute("SELECT id FROM orch_jobs WHERE organization_id = ANY(%s)", [orgs])
             jobs = [r["id"] for r in cur.fetchall()]
+            # Outbox before jobs: the relay locks an outbox row and then its job.
+            cur.execute("DELETE FROM orch_outbox WHERE job_id = ANY(%s)", [jobs])
             cur.execute("DELETE FROM ai_provenance WHERE organization_id = ANY(%s)", [orgs])
             cur.execute("UPDATE orch_requests SET workflow_id = NULL WHERE id = ANY(%s)", [requests])
             cur.execute("DELETE FROM orch_jobs WHERE id = ANY(%s)", [jobs])
