@@ -74,7 +74,13 @@ def resolve_session(token: str) -> Optional[Dict[str, Any]]:
                u.user_uid::text AS user_uid,
                u.email AS user_email,
                u.status AS user_status,
-               o.org_uid::text AS organization_uid
+               o.org_uid::text AS organization_uid,
+               -- Still waiting on the code mailed to the address it registered
+               -- with (auth/email_verification.py). One indexed probe, here,
+               -- so the door needs no query of its own.
+               EXISTS (SELECT 1 FROM email_verifications v
+                       WHERE v.user_id = u.id AND v.purpose = 'registration'
+                         AND v.verified_at IS NULL) AS email_unverified
         FROM auth_sessions s
         JOIN app_users u ON u.id = s.user_id
         JOIN organizations o ON o.id = s.organization_id
@@ -100,6 +106,7 @@ def resolve_session(token: str) -> Optional[Dict[str, Any]]:
         "user_uid": str(row["user_uid"] or ""),
         "user_email": str(row["user_email"] or ""),
         "session_uid": str(row["session_uid"]),
+        "email_unverified": bool(row.get("email_unverified")),
     }
 
 

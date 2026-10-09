@@ -39,6 +39,9 @@ KINDS: dict[str, tuple[str, str, str]] = {
                      "An administrator changed what you can do in this workspace."),
     "removed_from_org": ("security", "You were removed from a workspace",
                          "Your own Personal workspace and its contents are unaffected."),
+    "member_account_deleted": ("security", "A member deleted their account",
+                               "Their membership here has ended. The work they did in this workspace is "
+                               "unchanged; matters they were responsible for need someone assigned."),
     "permission_changed": ("security", "Permissions in this workspace changed",
                            "An administrator changed roles, walls or policy here."),
     "seat_limit_reached": ("security", "Every seat is in use",

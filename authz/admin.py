@@ -342,6 +342,11 @@ def respond_to_invitation(p: Principal, token: str, *, accept: bool) -> dict:
                         [team_id, p.user_id, org, inv["created_by"]])
         cur.execute("UPDATE org_invitations SET status = 'accepted', responded_by = %s, responded_at = NOW() "
                     "WHERE id = %s", [p.user_id, inv["id"]])
+        # The invitation was mailed to this address, and only the account
+        # registered under it may accept: the same proof a confirmation code is.
+        from Backend.auth import email_verification
+
+        email_verification.mark_verified(cur, p.user_id, inv["email"], via="invitation", organization_id=org)
         authz_audit.change(cur, p, "ORGANIZATION_MEMBER_ADDED", organization_id=org, resource_type="membership",
                            resource_id=p.user_uid, action="member.invite", target_user_id=p.user_id,
                            new={"role_id": inv["role_id"]})
