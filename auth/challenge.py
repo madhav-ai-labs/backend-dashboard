@@ -57,9 +57,17 @@ def _unb64(text: str) -> bytes:
     return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
 
 
-def issue(user_id: int, organization_id: int) -> str:
+#: What a challenge is for. A token says which, and is good for nothing else:
+#: the one handed out after a correct password (before the second factor) must
+#: never be accepted where a fully signed-in step is expected.
+SECOND_FACTOR = "2fa"
+RESTORE_ACCOUNT = "restore"
+
+
+def issue(user_id: int, organization_id: int, *, purpose: str = SECOND_FACTOR) -> str:
     payload = json.dumps(
-        {"u": int(user_id), "o": int(organization_id), "exp": int(time.time()) + CHALLENGE_TTL_SECONDS},
+        {"u": int(user_id), "o": int(organization_id), "exp": int(time.time()) + CHALLENGE_TTL_SECONDS,
+         "p": purpose},
         separators=(",", ":"),
     ).encode("utf-8")
     body = _b64(payload)
@@ -67,8 +75,8 @@ def issue(user_id: int, organization_id: int) -> str:
     return body + "." + _b64(signature)
 
 
-def verify(token: str) -> Optional[Dict[str, Any]]:
-    """Return {user_id, organization_id} for a valid, unexpired challenge."""
+def verify(token: str, *, purpose: str = SECOND_FACTOR) -> Optional[Dict[str, Any]]:
+    """Return {user_id, organization_id} for a valid, unexpired challenge of this purpose."""
     if not token or "." not in token:
         return None
     body, _, signature = token.partition(".")
@@ -82,5 +90,9 @@ def verify(token: str) -> Optional[Dict[str, Any]]:
     except Exception:
         return None
     if int(payload.get("exp", 0)) < int(time.time()):
+        return None
+    # A token issued before purposes existed carries none; it was a
+    # second-factor challenge, the only kind there was.
+    if payload.get("p", SECOND_FACTOR) != purpose:
         return None
     return {"user_id": int(payload["u"]), "organization_id": int(payload["o"])}

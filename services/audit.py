@@ -25,6 +25,7 @@ _EVENT_TYPES = {
     "auth.login_failed": "AUTH_LOGIN_FAILED",
     "auth.logout": "AUTH_LOGOUT",
     "auth.register": "ACCOUNT_REGISTERED",
+    "auth.register_existing": "REGISTRATION_FOR_EXISTING_ACCOUNT",
     "account.password_changed": "PASSWORD_CHANGED",
     "account.2fa_enabled": "MFA_ENABLED",
     "account.2fa_disabled": "MFA_DISABLED",
