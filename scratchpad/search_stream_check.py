@@ -1,7 +1,8 @@
 """Corpus search as a phased, attachable, stoppable job.
 
-A broad search is slow — boolean search was measured at ~116 s — and until now it
-was also opaque: one `stage("searching")` frame, then nothing until the rows
+A broad search takes seconds (it took a minute or two before it used the corpus's
+indexed vector columns — boolean search was measured at ~116 s), and it used to
+be opaque as well: one `stage("searching")` frame, then nothing until the rows
 arrived. A caller could show an elapsed-second counter and nothing else, and
 there was no honest Stop to offer, because the only handle on the work (the job
 id) did not reach the client until the work was already over.
@@ -56,7 +57,7 @@ from Backend.boolean import router as boolean_router  # noqa: E402
 from Backend.db import execute, init_pool  # noqa: E402
 from Backend.main import app  # noqa: E402
 from Backend.orchestration import request_manager as rm  # noqa: E402
-from Backend.search import search_router  # noqa: E402
+from Backend.search import research_search_service, search_router  # noqa: E402
 
 #: A marker no judgment contains, so the real-corpus sections stay fast and the
 #: `search_learning_events` rows this suite writes are removable by query text.
@@ -186,28 +187,33 @@ try:
     s.check("the normal search reports phases too",
             bool(((body.get("diagnostics") or {}).get("phase_ms")) or {}),
             (body.get("diagnostics") or {}).get("phase_ms"))
-    # Recorded, not asserted away: `POST /search/normal` DOES scan paragraph text.
+    # Recorded, not asserted away: `POST /search/normal` DOES search paragraph text.
     # The route tries to opt out --
     #   request.include_paragraphs = False if request.include_paragraphs is None else ...
     # -- but `SearchRequest.include_paragraphs` is `bool = True`, never None, so
-    # that line can never fire and normal search pays for the paragraph scan.
-    # Which is the whole latency: see the numbers above. Left as a measured fact
-    # rather than silently changed, because skipping paragraphs would change
-    # which results a normal search returns.
+    # that line can never fire. Left as a fact rather than silently changed,
+    # because skipping paragraphs would change which results a normal search
+    # returns. It used to be the whole latency (a 40-second scan); it is an
+    # index lookup now, and the ceiling below is what keeps it one.
     normal_phases = (body.get("diagnostics") or {}).get("phase_ms") or {}
-    s.check("the paragraph scan dominates the search",
-            max(normal_phases.values(), default=0) == normal_phases.get("paragraph", -1),
-            normal_phases)
-    s.check("…and normal search pays for it too, because its opt-out is dead code",
+    s.check("normal search searches paragraphs too, because its opt-out is dead code",
             "paragraph" in normal_phases, sorted(normal_phases))
+    s.check("…and the paragraph search is an index lookup, not a scan of the corpus",
+            normal_phases.get("paragraph", 1e9) < 5000, normal_phases)
+    # The research search above asked for the same thing a moment later, so it
+    # was answered from the list the normal search had just ranked.
+    s.check("a search repeated at once is answered from the ranked list, not searched again",
+            (research_body.get("diagnostics") or {}).get("ranked_list") == "reused"
+            and sorted(phase_ms or {}) == ["ranking"], (research_body.get("diagnostics") or {}).get("ranked_list"))
 
     # ------------------------------------------------------------- the stream
     # --------------------------------------------------- the real thing first
     s.section("a real search streams its real strategies")
     # Everything below this section scripts the search, so this is the one place
     # the whole path runs for real: the corpus query, the phases it actually
-    # chose, the heartbeats a 40-second scan provokes, and the job id a caller
-    # needs for Stop.
+    # chose, and the job id a caller needs for Stop. The ranked list is dropped
+    # first, or this would be the reuse case below rather than a search.
+    research_search_service.clear_ranked_cache()
     body = client.post("/search/research/stream", json={"query": MARKER, "limit": 3})
     s.check("the stream answers as an event stream", body.status_code == 200
             and "text/event-stream" in body.headers.get("content-type", ""),
@@ -222,6 +228,11 @@ try:
     s.check("…every frame carrying the one job id", len(real_ids) == 1, real_ids)
     s.check("…and a long scan keeps the connection alive", ": keep-alive" in body.text
             or len(real_stages) >= 2, body.text[-60:])
+    again = client.post("/search/research/stream", json={"query": MARKER, "limit": 3})
+    again_stages = re.findall(r'"stage":\s*"([a-z_]+)"', again.text)
+    s.check("a further page of the same search still streams a frame, and its job id, without searching",
+            again_stages == ["ranking"] and len(set(re.findall(r'"job_id":\s*"([0-9a-f-]+)"', again.text))) == 1,
+            again_stages)
 
     s.section("the stream names each strategy and carries the job id")
     search_router.run_search = scripted(["alias_lookup", "metadata", "paragraph", "ranking"])
