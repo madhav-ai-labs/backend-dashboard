@@ -61,6 +61,7 @@ from Backend.orchestration.router import router as orchestration_router
 from Backend.organizations.router import router as organizations_router
 from Backend.models import ChatRequest
 from Backend.policies.router import router as policies_router
+from Backend.study.router import router as study_router
 from Backend.policies.service import PolicyError
 from Backend.precedent.router import router as precedent_router
 from Backend.rag.router import router as rag_router
@@ -207,6 +208,7 @@ app.include_router(sharing_router)
 app.include_router(external_router)
 # Published notices and their acceptance. Reading needs no session.
 app.include_router(policies_router)
+app.include_router(study_router)
 
 
 @app.get("/")
@@ -337,7 +339,10 @@ async def external_error(_: Request, err: ExternalError):
 def chat(request: ChatRequest, http_request: Request = None):
     """Frontend compatibility endpoint.
 
-    Maps the chat UI into normal/research/study search.
+    Maps the chat UI into a normal or research search. `mode: "study"` is still
+    accepted and still only searches: the response says so
+    (`study.answered: false`) and names the route that answers a study question,
+    `POST /study/answer/stream`.
 
     This used to say it worked without auth. It does not: it is deliberately
     NOT in auth.middleware's exempt list, so it requires a session like every
