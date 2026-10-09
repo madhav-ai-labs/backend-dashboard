@@ -50,6 +50,12 @@ def check(settings: Any) -> list[str]:
         warnings.append("ANONYMOUS_RATE_PER_MINUTE=0: sign-in and the public routes are not rate limited.")
     if not settings.platform_require_2fa:
         warnings.append("PLATFORM_REQUIRE_2FA=false: platform staff can act with a password alone.")
+    if not settings.email_verification_required:
+        warnings.append("EMAIL_VERIFICATION_REQUIRED=false: an account can be used under an address nobody "
+                        "confirmed.")
+    elif not getattr(settings, "smtp_host", None):
+        warnings.append("SMTP_HOST is not set: confirmation codes are queued and never sent, so nobody who "
+                        "registers can finish.")
     return warnings
 
 

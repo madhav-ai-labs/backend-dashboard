@@ -40,8 +40,8 @@ log = logging.getLogger("madhav.security")
 UNSAFE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 
 #: Reached without a session, so limited by address rather than by user.
-ANONYMOUS_PREFIXES: tuple[str, ...] = ("/auth/login", "/auth/register", "/external/open",
-                                       "/external/verify", "/invitations/")
+ANONYMOUS_PREFIXES: tuple[str, ...] = ("/auth/login", "/auth/register", "/auth/email/", "/auth/restore",
+                                       "/external/open", "/external/verify", "/invitations/")
 
 #: Server-to-server, authenticated by signature, and never sent by a browser.
 ORIGIN_EXEMPT_PREFIXES: tuple[str, ...] = ("/billing/webhooks/",)

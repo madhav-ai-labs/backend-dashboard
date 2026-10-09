@@ -13,10 +13,11 @@ import re
 
 from typing import Any, Dict, Optional
 
-from fastapi import APIRouter, HTTPException, Request, Response
+from fastapi import APIRouter, Body, HTTPException, Request, Response
 from pydantic import BaseModel, Field, field_validator
 
-from Backend.auth import challenge, credentials, sessions
+from Backend.account import deletion as account_deletion
+from Backend.auth import challenge, credentials, email_verification, sessions, throttle
 from Backend.auth.context import current_context_or_none
 from Backend.auth.credentials import CredentialError
 from Backend.auth.middleware import request_meta
@@ -81,6 +82,20 @@ class SecondFactorRequest(StrictModel):
     is_backup_code: bool = False
 
 
+class RestoreRequest(StrictModel):
+    restore_token: str = Field(max_length=600)
+
+
+class EmailCodeRequest(StrictModel):
+    code: str = Field(min_length=1, max_length=20)
+    # Given when there is no session: a new account returning its first code.
+    email: Optional[str] = Field(default=None, max_length=320)
+
+
+class EmailResendRequest(StrictModel):
+    email: Optional[str] = Field(default=None, max_length=320)
+
+
 
 def _set_session_cookie(response: Response, token: str) -> None:
     s = get_settings()
@@ -114,6 +129,29 @@ def _find_user(email: str) -> Optional[Dict[str, Any]]:
     if user and user.get("status") != "deleted":
         user["organization_id"] = ensure_personal_context(int(user["id"]), display_name=user.get("full_name"))
     return user
+
+
+def _complete_sign_in(request: Request, response: Response, user: Dict[str, Any]) -> Dict[str, Any]:
+    """What a proven identity gets: a session — or, for a closing account, the offer to keep it.
+
+    Reached only after the password (and the second factor, when there is
+    one) has been accepted. An account scheduled for deletion is not signed
+    in: it is told when it will be removed and handed a token that restores
+    it, which is the one thing a closed account may still do.
+    """
+    if user.get("status") == "deleted":
+        pending = account_deletion.restorable(int(user["id"]))
+        if pending is None:
+            raise HTTPException(status_code=401, detail=BAD_CREDENTIALS)
+        credentials.record_success(int(user["id"]))
+        return {
+            "authenticated": False,
+            "account_scheduled_for_deletion": True,
+            "purge_after": pending["purge_after"].isoformat(),
+            "restore_token": challenge.issue(int(user["id"]), int(user["organization_id"]),
+                                             purpose=challenge.RESTORE_ACCOUNT),
+        }
+    return {**_issue_session(request, response, user), **email_verification.status(int(user["id"]))}
 
 
 def _issue_session(request: Request, response: Response, user: Dict[str, Any]) -> Dict[str, Any]:
@@ -167,9 +205,8 @@ def register(payload: RegisterRequest, request: Request, response: Response):
     if not s.allow_registration:
         raise HTTPException(status_code=403, detail="Registration is closed on this deployment.")
 
-    existing = _find_user(payload.email)
-    if existing:
-        raise HTTPException(status_code=409, detail="An account with that email already exists.")
+    # Everything that can be refused about the form itself is refused first,
+    # before the address is looked at, so those answers say nothing about it.
     try:
         credentials.validate_password(payload.password)
     except CredentialError as exc:
@@ -177,6 +214,30 @@ def register(payload: RegisterRequest, request: Request, response: Response):
     # Before the account exists: an account without its acceptances on record
     # is the state this is here to prevent. Raises, naming what is missing.
     required = policies.check_registration([a.model_dump() for a in payload.accepted_policies])
+
+    confirming = email_verification.enforced()
+    existing = _find_user(payload.email)
+    if existing:
+        # An address somebody registered and never confirmed is not theirs to
+        # keep: the person registering now may be its real owner. The earlier
+        # account could do nothing while it waited, so there is nothing of
+        # anyone's work in it; it is removed and the address starts again.
+        squatter = email_verification.unverified_holder(payload.email)
+        if squatter is None or account_deletion.erase_now(
+                squatter, reason="registration was never confirmed")["state"] != "completed":
+            if not confirming:
+                # With confirmation switched off a new account is signed in
+                # on the spot, so there is no answer that would not give this
+                # away. That is one of the things the switch costs.
+                raise HTTPException(status_code=409, detail="An account with that email already exists.")
+            # The address has an account. The caller is told exactly what a
+            # new registration is told, and learns nothing; the account's
+            # owner is told someone tried, and nothing about them changes.
+            throttle.burn(payload.password)          # the work a real registration spends hashing
+            email_verification.notify_holder(payload.email, attempt="registration")
+            auth_events.record("auth.register_existing", user_id=int(existing["id"]),
+                               organization_id=existing.get("organization_id"))
+            return _registered(payload.email)
 
     # A new account gets its own Personal context and nothing else. Joining an
     # organization happens only by accepting that organization's invitation.
@@ -196,13 +257,43 @@ def register(payload: RegisterRequest, request: Request, response: Response):
         policies.accept(int(user["id"]), policy["key"], policy["version"],
                         organization_id=int(user["organization_id"]), request_ref=get_request_id())
     auth_events.record("auth.register", user_id=int(user["id"]), organization_id=int(user["organization_id"]))
-    return _issue_session(request, response, user)
+    email_verification.start(int(user["id"]), payload.email, purpose="registration",
+                             organization_id=int(user["organization_id"]))
+    if not confirming:
+        return _complete_sign_in(request, response, user)
+    # No session yet. One is issued when the code comes back
+    # (`POST /auth/email/verify`), which is also what keeps this answer the
+    # same as the one given for an address that already has an account.
+    return _registered(payload.email)
+
+
+def _registered(email: str) -> Dict[str, Any]:
+    """What registration says — for a new address and for a taken one alike."""
+    return {
+        "registered": True,
+        "authenticated": False,
+        "email_verification_required": True,
+        "email_verification_to": email_verification.mask(email),
+    }
 
 
 @router.post("/login")
 def login(payload: LoginRequest, request: Request, response: Response):
     user = _find_user(payload.email)
-    if not user or user.get("status") == "deleted" or not user.get("organization_id"):
+    if user and user.get("status") == "deleted":
+        # A closed account is unknown here, with one exception: one still
+        # inside its grace period may prove who it is, to be offered the
+        # restore. Its password is checked exactly like any other.
+        closing = account_deletion.restorable(int(user["id"]))
+        if closing is not None:
+            user["organization_id"] = closing.get("organization_id") or ensure_personal_context(int(user["id"]))
+    if not user or not user.get("organization_id"):
+        # An address with no account is locked out and timed exactly like one
+        # with: otherwise the ninth attempt, or a stopwatch, says which it is.
+        if throttle.is_locked(payload.email):
+            raise HTTPException(status_code=429, detail="Too many attempts. Try again in a few minutes.")
+        throttle.burn(payload.password)
+        throttle.record_failure(payload.email)
         # Recorded without the address typed: a failure for no known account.
         auth_events.record("auth.login_failed", user_id=None, metadata={"known_account": False})
         raise HTTPException(status_code=401, detail=BAD_CREDENTIALS)
@@ -229,7 +320,7 @@ def login(payload: LoginRequest, request: Request, response: Response):
             "challenge": challenge.issue(int(user["id"]), int(user["organization_id"])),
         }
 
-    return _issue_session(request, response, user)
+    return _complete_sign_in(request, response, user)
 
 
 @router.post("/login/2fa")
@@ -255,13 +346,110 @@ def login_second_factor(payload: SecondFactorRequest, request: Request, response
         raise HTTPException(status_code=401, detail="That code is not right.")
 
     user = fetch_one(
-        "SELECT id, user_uid::text AS user_uid, email, full_name FROM app_users WHERE id = %s",
+        "SELECT id, user_uid::text AS user_uid, email, full_name, status FROM app_users WHERE id = %s",
         [user_id],
     )
     if not user:
         raise HTTPException(status_code=401, detail=BAD_CREDENTIALS)
     user["organization_id"] = claim["organization_id"]
-    return _issue_session(request, response, user)
+    return _complete_sign_in(request, response, user)
+
+
+@router.post("/restore")
+def restore_account(payload: RestoreRequest, request: Request, response: Response):
+    """Keep an account that was scheduled for deletion, and sign in to it.
+
+    The token comes from a sign-in that got as far as a session would have:
+    password accepted, second factor accepted. It is good for this and nothing
+    else (`challenge.RESTORE_ACCOUNT`), and for five minutes.
+    """
+    claim = challenge.verify(payload.restore_token, purpose=challenge.RESTORE_ACCOUNT)
+    if not claim:
+        raise HTTPException(status_code=400, detail="That sign-in attempt expired. Please sign in again.")
+    user_id = int(claim["user_id"])
+    try:
+        outcome = account_deletion.restore(user_id)
+    except account_deletion.AccountDeletionError as exc:
+        raise HTTPException(status_code=exc.status, detail={"code": exc.code, "message": exc.message})
+    user = fetch_one(
+        "SELECT id, user_uid::text AS user_uid, email, full_name, status FROM app_users WHERE id = %s", [user_id])
+    if not user or user.get("status") != "active":
+        raise HTTPException(status_code=401, detail=BAD_CREDENTIALS)
+    user["organization_id"] = ensure_personal_context(user_id, display_name=user.get("full_name"))
+    return {**_complete_sign_in(request, response, user), "restored": True,
+            "items_restored": outcome["items_restored"]}
+
+
+def _verification_refused(exc: email_verification.VerificationError) -> HTTPException:
+    detail: Dict[str, Any] = {"code": exc.code, "message": exc.message}
+    headers = None
+    if exc.retry_after is not None:
+        detail["retry_after_s"] = exc.retry_after
+        headers = {"Retry-After": str(exc.retry_after)}
+    return HTTPException(status_code=exc.status, detail=detail, headers=headers)
+
+
+def _session_or_none() -> Optional[Dict[str, Any]]:
+    ctx = current_context_or_none()
+    return ctx if ctx and ctx.get("user_id") and not ctx.get("anonymous") else None
+
+
+@router.post("/email/verify")
+def verify_email(payload: EmailCodeRequest, request: Request, response: Response):
+    """Return the code that was mailed.
+
+    Two callers. A **signed-in** account confirms its own pending address: the
+    one it registered with (if it signed in before confirming), or a new one
+    it asked for from Settings. A **new account with no session** — the usual
+    case, since registration does not sign anyone in — sends the address with
+    the code, and gets its first session in reply.
+
+    Without a session every refusal is the same sentence, whatever the cause,
+    so the route cannot be used to ask whether an address has an account.
+    """
+    ctx = _session_or_none()
+    if ctx is not None:
+        try:
+            outcome = email_verification.confirm(int(ctx["user_id"]), payload.code,
+                                                 organization_id=ctx.get("organization_id"),
+                                                 keep_session_uid=ctx.get("session_uid"))
+        except email_verification.VerificationError as exc:
+            raise _verification_refused(exc)
+        return {**outcome, **email_verification.status(int(ctx["user_id"]))}
+
+    refused = HTTPException(status_code=400, detail={"code": "code_incorrect",
+                                                     "message": email_verification.REFUSED})
+    try:
+        email = _looks_like_email(payload.email or "")
+        user_id = email_verification.confirm_registration(email, payload.code)
+    except (ValueError, email_verification.VerificationError):
+        raise refused
+    user = fetch_one(
+        "SELECT id, user_uid::text AS user_uid, email, full_name, status FROM app_users WHERE id = %s", [user_id])
+    if not user or user.get("status") != "active":
+        raise refused
+    user["organization_id"] = ensure_personal_context(user_id, display_name=user.get("full_name"))
+    return {"verified": True, "purpose": "registration", **_complete_sign_in(request, response, user)}
+
+
+@router.post("/email/resend")
+def resend_email_code(payload: Optional[EmailResendRequest] = Body(default=None)):
+    """Ask for a fresh code. Signed in: for the account's own pending address, with the usual limits
+    said out loud. Not signed in: for the address given, and the answer is the same whatever happened."""
+    ctx = _session_or_none()
+    if ctx is not None:
+        try:
+            return email_verification.resend(int(ctx["user_id"]), organization_id=ctx.get("organization_id"))
+        except email_verification.VerificationError as exc:
+            raise _verification_refused(exc)
+    try:
+        email = _looks_like_email((payload.email if payload else "") or "")
+    except ValueError:
+        raise HTTPException(status_code=422, detail="Enter a valid email address.")
+    email_verification.resend_registration(email)
+    return {"sent": True, "to": email_verification.mask(email),
+            "retry_after_s": email_verification.RESEND_SECONDS,
+            "expires_in_seconds": int(email_verification.CODE_TTL.total_seconds())}
 
 
 @router.post("/logout")
@@ -297,4 +485,6 @@ def session():
         "session_uid": ctx.get("session_uid"),
         # Notices published since this person last accepted. Empty until one is.
         "pending_policies": policies.pending(int(ctx["user_id"])),
+        # Whether the address is confirmed, and whether the account is waiting on it.
+        **email_verification.status(int(ctx["user_id"])),
     }

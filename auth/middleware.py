@@ -62,6 +62,34 @@ def _is_exempt(path: str) -> bool:
     return path in EXEMPT_EXACT or path.startswith(EXEMPT_PREFIXES)
 
 
+# What an account may reach while it is still waiting on the code mailed to its
+# address: confirming it, asking for another, signing out, reading the notices,
+# and answering an invitation (which is itself mailed to the address, so
+# accepting it confirms it). Everything else answers 403 `email_unverified`.
+UNVERIFIED_PREFIXES: tuple[str, ...] = (
+    "/auth/", "/policies", "/health", "/docs", "/redoc", "/openapi.json", "/favicon.ico",
+    "/admin/health/full", "/invitations/",
+)
+
+
+def _held_at_the_door(ctx: dict, path: str) -> bool:
+    if not ctx.get("email_unverified"):
+        return False
+    s = get_settings()
+    if s.auth_disabled or not s.email_verification_required:
+        return False
+    return not (path in EXEMPT_EXACT or path.startswith(UNVERIFIED_PREFIXES))
+
+
+async def _reject_unverified(send) -> None:
+    body = json.dumps({"detail": {"code": "email_unverified",
+                                  "message": "Confirm your email address to continue."}}).encode("utf-8")
+    await send({"type": "http.response.start", "status": 403,
+                "headers": [(b"content-type", b"application/json"),
+                            (b"content-length", str(len(body)).encode("latin-1"))]})
+    await send({"type": "http.response.body", "body": body})
+
+
 def _cookie_value(headers: Iterable[tuple[bytes, bytes]], name: str) -> str:
     for key, value in headers:
         if key.lower() != b"cookie":
@@ -147,6 +175,10 @@ class AuthMiddleware:
 
             if ctx is None and not get_settings().auth_disabled and not _is_exempt(path):
                 await _reject(send)
+                return
+
+            if ctx is not None and _held_at_the_door(ctx, path):
+                await _reject_unverified(send)
                 return
 
             if ctx is None and get_settings().auth_disabled:
