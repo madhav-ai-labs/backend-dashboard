@@ -68,6 +68,8 @@ def cleanup(case_uid: str) -> None:
         cur.execute("SELECT id, request_id, workflow_id FROM orch_jobs WHERE case_uid = %s", [case_uid])
         jobs = [dict(r) for r in cur.fetchall()]
         ids = [j["id"] for j in jobs]
+        # Outbox before jobs: the relay locks an outbox row and then its job.
+        cur.execute("DELETE FROM orch_outbox WHERE job_id = ANY(%s)", [ids])
         cur.execute("DELETE FROM orch_queue_items WHERE job_id = ANY(%s)", [ids])
         cur.execute("DELETE FROM ai_provenance WHERE job_id = ANY(%s)", [ids])
         cur.execute("UPDATE orch_requests SET workflow_id = NULL WHERE id = ANY(%s)", [[j["request_id"] for j in jobs]])

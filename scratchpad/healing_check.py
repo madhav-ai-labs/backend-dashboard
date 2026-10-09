@@ -106,6 +106,8 @@ def delete_jobs() -> None:
         rows = cur.fetchall()
         jobs = [r["id"] for r in rows]
         requests = sorted({r["request_id"] for r in rows if r["request_id"]})
+        # Outbox before jobs: the relay locks an outbox row and then its job.
+        cur.execute("DELETE FROM orch_outbox WHERE job_id = ANY(%s)", [jobs])
         cur.execute("DELETE FROM ai_provenance WHERE job_id = ANY(%s)", [jobs])
         cur.execute("UPDATE orch_requests SET workflow_id = NULL WHERE id = ANY(%s)", [requests])
         cur.execute("DELETE FROM orch_jobs WHERE id = ANY(%s)", [jobs])

@@ -491,8 +491,10 @@ try:
             s.check("a second process skips while one is running", maintenance.run_once() == {"skipped": "locked"})
     finally:
         maintenance.STEPS = real_steps
-    s.check("the scheduled pass has all six steps", [name for name, _ in maintenance.STEPS]
-            == ["deletions", "retention", "exports", "job_records", "search_events", "outbound_messages"])
+    s.check("the scheduled pass has all nine steps, items before the accounts that own them",
+            [name for name, _ in maintenance.STEPS]
+            == ["deletions", "accounts", "unconfirmed_accounts", "login_throttle", "retention", "exports",
+                "job_records", "search_events", "outbound_messages"])
 except Exception as exc:  # noqa: BLE001
     import traceback
 

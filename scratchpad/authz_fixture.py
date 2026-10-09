@@ -530,6 +530,36 @@ class Fixture:
     def external_email(self, name: str = "client") -> str:
         return f"{name}.{self.run}.{secrets.token_hex(2)}@{DOMAIN}"
 
+    def adopt(self, email: str) -> U:
+        """Take charge of an account a suite created through the API (registration),
+        so cleanup removes it like one this fixture made — even after the product
+        has erased it and its address no longer says whose it was."""
+        if not email.lower().endswith(f"@{DOMAIN}"):
+            raise RuntimeError(f"a fixture user must be in @{DOMAIN}, not {email!r}")
+        row = fetch_one("SELECT id, user_uid::text AS uid, full_name FROM app_users WHERE lower(email) = %s",
+                        [email.lower()])
+        if row is None:
+            raise RuntimeError(f"no account for {email}")
+        known = next((u for u in self.users if u.id == int(row["id"])), None)
+        if known is not None:
+            return known
+        personal = fetch_one("SELECT id, org_uid::text AS uid FROM organizations WHERE org_type = 'individual' "
+                             "AND owner_user_id = %s", [row["id"]]) or {}
+        u = U(int(row["id"]), row["uid"], email.lower(), row.get("full_name") or "", int(personal.get("id") or 0),
+              personal.get("uid") or "")
+        self.users.append(u)
+        return u
+
+    @staticmethod
+    def email_code(email: str) -> str | None:
+        """The newest confirmation code mailed to an address (it is only ever in the outbox)."""
+        import re
+
+        row = fetch_one("SELECT body FROM outbound_messages WHERE recipient = %s AND kind = 'email_verification' "
+                        "ORDER BY id DESC LIMIT 1", [email.lower()])
+        m = re.search(r"code is (\d{6})", (row or {}).get("body") or "")
+        return m.group(1) if m else None
+
     # -- cleanup ----------------------------------------------------------------------
 
     def cleanup(self) -> None:
@@ -537,7 +567,7 @@ class Fixture:
             return
         self._closed = True
         purge(user_ids=[u.id for u in self.users], org_ids=[o.id for o in self.orgs], run=self.run,
-              contract_ids=list(self.contracts))
+              contract_ids=list(self.contracts), erased=[u.id for u in self.users])
         from Backend.authz.entitlements import clear_cache as clear_entitlements
         from Backend.authz.principal import clear_cache
 
@@ -546,12 +576,20 @@ class Fixture:
 
 
 def purge(*, user_ids: list[int], org_ids: list[int], run: str | None,
-          contract_ids: list[int] | None = None) -> dict:
+          contract_ids: list[int] | None = None, erased: list[int] | None = None) -> dict:
     """Remove fixture users, their Personal contexts, fixture firms and every
-    row hanging off them. Refuses to touch anything that is not a fixture."""
+    row hanging off them. Refuses to touch anything that is not a fixture.
+
+    `erased` names users the caller made as fixtures and then had deleted
+    through the product: account erasure replaces the address, so they no
+    longer look like fixtures. Only a row that now carries the erasure
+    placeholder is accepted on that say-so.
+    """
     if user_ids:
-        foreign = fetch_all("SELECT id FROM app_users WHERE id = ANY(%s) AND email NOT LIKE %s",
-                            [user_ids, f"%@{DOMAIN}"])
+        foreign = fetch_all(
+            "SELECT id FROM app_users WHERE id = ANY(%s) AND email NOT LIKE %s "
+            "AND NOT (id = ANY(%s) AND email LIKE 'deleted-%%@deleted.invalid')",
+            [user_ids, f"%@{DOMAIN}", list(erased or [])])
         if foreign:
             raise RuntimeError(f"refusing to purge non-fixture users {foreign}")
     personal = [int(r["id"]) for r in fetch_all(
@@ -575,6 +613,9 @@ def purge(*, user_ids: list[int], org_ids: list[int], run: str | None,
         job_ids = [j["id"] for j in jobs]
         cur.execute("SELECT id FROM orch_requests WHERE organization_id = ANY(%s)", [orgs])
         req_ids = [r["id"] for r in cur.fetchall()]
+        # Outbox before jobs: the relay locks an outbox row and then its job, so
+        # a cascade from the job is the reverse order and can deadlock with it.
+        cur.execute("DELETE FROM orch_outbox WHERE job_id = ANY(%s)", [job_ids])
         cur.execute("DELETE FROM orch_queue_items WHERE job_id = ANY(%s)", [job_ids])
         cur.execute("DELETE FROM ai_provenance WHERE job_id = ANY(%s) OR organization_id = ANY(%s)", [job_ids, orgs])
         cur.execute("UPDATE orch_requests SET workflow_id = NULL WHERE id = ANY(%s)", [req_ids])
@@ -715,6 +756,12 @@ def leftovers() -> dict:
                                 [f"%@{DOMAIN}"])["n"],
         "messages": fetch_one("SELECT count(*) AS n FROM outbound_messages WHERE recipient LIKE %s",
                               [f"%@{DOMAIN}"])["n"],
+        "email_verifications": fetch_one(
+            "SELECT count(*) AS n FROM email_verifications v JOIN app_users u ON u.id = v.user_id "
+            "WHERE u.email LIKE %s OR v.email LIKE %s", [f"%@{DOMAIN}", f"%@{DOMAIN}"])["n"],
+        "account_deletions": fetch_one(
+            "SELECT count(*) AS n FROM account_deletions d JOIN app_users u ON u.id = d.user_id "
+            "WHERE u.email LIKE %s", [f"%@{DOMAIN}"])["n"],
     }
 
 
@@ -1092,9 +1139,24 @@ def end_trial(email: str) -> dict:
     return {"ended": n}
 
 
-def purge_run(run: str) -> dict:
+def purge_run(run: str, erased_uids: list[str] | None = None) -> dict:
+    """Everything a browser suite's run made. `erased_uids` names accounts the suite then had removed
+    through the product: erasure replaces the address, so the run id can no longer find them."""
     users = [int(r["id"]) for r in fetch_all("SELECT id FROM app_users WHERE email LIKE %s",
                                              [f"%.{run}.%@{DOMAIN}"])]
+    erased = []
+    for uid in erased_uids or []:
+        row = fetch_one("SELECT id, email FROM app_users WHERE user_uid::text = %s", [uid])
+        if row is None or int(row["id"]) in users:
+            continue
+        if not _just_erased(int(row["id"]), uid, row["email"]):
+            raise SystemExit("refusing: not an account a suite just erased")
+        erased.append(int(row["id"]))
+    if erased:
+        firms = [int(r["id"]) for r in fetch_all(
+            "SELECT id FROM organizations WHERE org_type = 'firm' AND metadata->>'created_by_user_id' IS NOT NULL "
+            "AND (metadata->>'created_by_user_id')::bigint = ANY(%s)", [users + erased])]
+        return purge(user_ids=users + erased, org_ids=firms, run=run, erased=erased)
     firms = [int(r["id"]) for r in fetch_all(
         "SELECT id FROM organizations WHERE org_type = 'firm' AND metadata->>'created_by_user_id' IS NOT NULL "
         "AND (metadata->>'created_by_user_id')::bigint = ANY(%s)", [users])]
@@ -1150,6 +1212,140 @@ def latest_code(email: str) -> str | None:
     return m.group(1) if m else None
 
 
+def seed_lifecycle() -> dict:
+    """Accounts in each state the account-delete screen has to explain, left until `purge <run>`.
+
+    * **owner** — the only owner of a firm that has other people in it.
+    * **payer** — a Personal workspace with a subscription still running.
+    * **holder** — a Personal workspace with a matter under a legal hold.
+    * **staff** — a platform account.
+    * **leaver** — an ordinary member of the owner's firm, responsible for one
+      of its matters, with a matter of their own in Personal. The one account
+      here that *can* be deleted, so the suite can watch what goes and what stays.
+
+    None of them has a confirmation outstanding: they stand for accounts that
+    existed before addresses were confirmed, and must work as they always did.
+    """
+    from Backend.retention import holds
+
+    fx = Fixture()
+    fx._closed = True              # the browser suite purges explicitly
+
+    owner, payer, holder, staff, leaver = (fx.user(n) for n in ("Owner", "Payer", "Holder", "Staff", "Leaver"))
+    firm = fx.firm("Chambers Lifecycle", owner=owner)
+    fx.member(firm, leaver, "junior_lawyer")
+    firm_matter = fx.matter(firm, owner, "Firm matter the leaver runs")
+    fx.assign(firm, firm_matter, leaver, "responsible")
+    own_matter = fx.matter(leaver.personal_id, leaver, "The leaver's own matter")
+
+    fx.subscription(Org(payer.personal_id, payer.personal_uid, "Personal"))
+    held = fx.matter(holder.personal_id, holder, "Preserved matter")
+    holds.place(Fixture.principal(holder), title="Preservation notice", matter_uid=held.uid,
+                reason="A notice was received; this matter must be kept.")
+    fx.platform_staff(staff)
+
+    users = {"owner": owner, "payer": payer, "holder": holder, "staff": staff, "leaver": leaver}
+    return {
+        "run": fx.run,
+        "firm": {"uid": firm.uid, "name": firm.name, "matter_uid": firm_matter.uid,
+                 "owner_token": Fixture.login(owner, firm)},
+        "leaver_matter_uid": own_matter.uid,
+        "users": {k: {"uid": u.uid, "email": u.email, "name": u.name, "password": PASSWORD,
+                      "token": Fixture.login(u)} for k, u in users.items()},
+    }
+
+
+def _fixture_account(user_uid: str) -> dict:
+    """A fixture's account row by uid — the one handle that survives erasure, which replaces the address."""
+    row = fetch_one("SELECT id, email, status, full_name FROM app_users WHERE user_uid::text = %s", [user_uid])
+    if row is None:
+        raise SystemExit("no such account")
+    if not (row["email"].endswith(f"@{DOMAIN}") or _just_erased(int(row["id"]), user_uid, row["email"])):
+        raise SystemExit("refusing: not a fixture identity")
+    return row
+
+
+def _just_erased(user_id: int, user_uid: str, email: str) -> bool:
+    """An erased account no longer carries a fixture address. It is accepted as a suite's own only
+    while it is plainly what a suite just did: the erasure placeholder, on a deletion under two hours old."""
+    from Backend.account.deletion import tombstone_email
+
+    return email == tombstone_email(user_uid) and fetch_one(
+        "SELECT 1 AS x FROM account_deletions WHERE user_id = %s AND created_at > NOW() - INTERVAL '2 hours'",
+        [user_id]) is not None
+
+
+def account_state(user_uid: str) -> dict:
+    """What is left of a fixture account: the facts a browser suite asserts on after a deletion."""
+    row = _fixture_account(user_uid)
+    uid = int(row["id"])
+    deletion = fetch_one("SELECT state, waiting_on FROM account_deletions WHERE user_id = %s ORDER BY id DESC LIMIT 1",
+                         [uid]) or {}
+    return {
+        "status": row["status"],
+        "email": row["email"],
+        "name": row["full_name"],
+        "deletion": deletion.get("state"),
+        "memberships": fetch_one(
+            "SELECT count(*) AS n FROM organization_members m JOIN organizations o ON o.id = m.organization_id "
+            "WHERE m.user_id = %s AND o.org_type = 'firm' AND m.status = 'active'", [uid])["n"],
+        # A purged matter leaves an emptied row marked `deleted`; what counts is one that is not.
+        "personal_matters": fetch_one(
+            "SELECT count(*) AS n FROM workspace_matters m JOIN organizations o ON o.id = m.organization_id "
+            "WHERE o.org_type = 'individual' AND o.owner_user_id = %s "
+            "AND m.retention_state IS DISTINCT FROM 'deleted'", [uid])["n"],
+        "personal_titles_left": fetch_one(
+            "SELECT count(*) AS n FROM workspace_matters m JOIN organizations o ON o.id = m.organization_id "
+            "WHERE o.org_type = 'individual' AND o.owner_user_id = %s AND m.title IS DISTINCT FROM 'Deleted matter'",
+            [uid])["n"],
+        "sessions": fetch_one("SELECT count(*) AS n FROM auth_sessions WHERE user_id = %s AND revoked_at IS NULL",
+                              [uid])["n"],
+        "has_password": fetch_one("SELECT count(*) AS n FROM user_credentials WHERE user_id = %s", [uid])["n"] > 0,
+    }
+
+
+def account_due(user_uid: str) -> dict:
+    """Let a fixture account's waiting period end now, and run the removal the housekeeping pass would run."""
+    from Backend.account import deletion
+
+    uid = int(_fixture_account(user_uid)["id"])
+    row = fetch_one("SELECT id FROM account_deletions WHERE user_id = %s AND state IN ('scheduled', 'failed') "
+                    "ORDER BY id DESC LIMIT 1", [uid])
+    if row is None:
+        raise SystemExit("refusing: this account is not waiting to be removed")
+    with db_cursor(commit=True) as cur:
+        cur.execute("UPDATE account_deletions SET purge_after = NOW() - INTERVAL '1 minute' WHERE id = %s", [row["id"]])
+    outcome = deletion.execute(int(row["id"]))
+    return {"state": outcome.get("state"), **account_state(user_uid)}
+
+
+def age_registration(email: str, days: float) -> dict:
+    """Make a fixture address's unconfirmed registration `days` old, then run the housekeeping step
+    that removes registrations nobody confirmed. Reports whether the account was due and what became of it."""
+    from Backend.auth import email_verification as ev
+    from Backend.config import get_settings
+    from Backend.orchestration import maintenance
+
+    email = email.strip().lower()
+    if not email.endswith(f"@{DOMAIN}"):
+        raise SystemExit("refusing: not a fixture identity")
+    # The pass removes nothing unless sign-in and confirmation are both enforced, which
+    # is the server's setting, not this command's: stand where the server under test stands.
+    get_settings().auth_disabled = False
+    row = fetch_one("SELECT id, user_uid::text AS uid FROM app_users WHERE email = %s", [email])
+    if row is None:
+        return {"found": False}
+    uid = int(row["id"])
+    with db_cursor(commit=True) as cur:
+        cur.execute("UPDATE app_users SET created_at = NOW() - make_interval(secs => %s) WHERE id = %s",
+                    [days * 86400, uid])
+    due = uid in ev.stale_unverified(ev.DEFAULT_UNVERIFIED_DAYS)
+    swept = maintenance._unconfirmed_accounts()
+    after = fetch_one("SELECT email, status FROM app_users WHERE id = %s", [uid]) or {}
+    return {"found": True, "due": due, "window_days": swept.get("window_days"),
+            "still_registered": after.get("email") == email, "status": after.get("status"), "user_uid": row["uid"]}
+
+
 if __name__ == "__main__":
     import json
 
@@ -1185,9 +1381,14 @@ if __name__ == "__main__":
     elif command == "end-trial":
         print(json.dumps(end_trial(sys.argv[2])))
     elif command == "purge":
-        print(json.dumps(purge_run(sys.argv[2])))
+        print(json.dumps(purge_run(sys.argv[2], [u for u in (sys.argv[3] if len(sys.argv) > 3 else "").split(",") if u])))
     elif command == "remove-matter":
         print(json.dumps(remove_matter(sys.argv[2])))
+    elif command == "email-code":
+        # The newest confirmation code mailed to a fixture address.
+        if not sys.argv[2].lower().endswith(f"@{DOMAIN}"):
+            raise SystemExit("refusing: not a fixture identity")
+        print(json.dumps({"code": Fixture.email_code(sys.argv[2])}))
     elif command == "code":
         print(json.dumps({"code": latest_code(sys.argv[2])}))
     elif command == "invite-token":
@@ -1198,5 +1399,13 @@ if __name__ == "__main__":
 
         m = re.search(r"/invite/([\w-]+)", (row or {}).get("body") or "")
         print(json.dumps({"token": m.group(1) if m else None}))
+    elif command == "seed-lifecycle":
+        print(json.dumps(seed_lifecycle()))
+    elif command == "account-state":
+        print(json.dumps(account_state(sys.argv[2])))
+    elif command == "account-due":
+        print(json.dumps(account_due(sys.argv[2])))
+    elif command == "age-registration":
+        print(json.dumps(age_registration(sys.argv[2], float(sys.argv[3]))))
     else:
         raise SystemExit(f"unknown command {command}")
