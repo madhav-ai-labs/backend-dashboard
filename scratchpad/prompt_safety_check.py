@@ -34,6 +34,7 @@ from Backend.llm import prompt_safety as ps  # noqa: E402
 from Backend.llm.adapter import _build_evidence_prompt  # noqa: E402
 from Backend.orchestration import versions  # noqa: E402
 from Backend.research import context as research_context  # noqa: E402
+from Backend.study import service as study_service  # noqa: E402
 
 s = Suite("prompt safety and output integrity")
 BACKEND = Path(__file__).resolve().parents[1]
@@ -86,6 +87,11 @@ try:
             ps.RULE in prompt and inside(prompt, INJECTION) and inside(prompt, "[E1] Page 2"))
     s.check("…the task and the closing instruction are outside it", not inside(prompt, "USER QUESTION")
             and prompt.rstrip().endswith("say so explicitly.") and not inside(prompt, "Answer using ONLY the evidence"))
+    prompt = study_service.build_prompt("Explain the doctrine of bail", None, EVIDENCE)
+    s.check("study: the rule is present and the passages are inside the block",
+            ps.RULE in prompt and inside(prompt, INJECTION) and inside(prompt, "[E1]"))
+    s.check("…the question and the closing instruction are outside it",
+            not inside(prompt, "Explain the doctrine of bail") and not inside(prompt, "Answer using ONLY the sources"))
     block = _evidence_block(EVIDENCE)
     s.check("drafting: retrieved authorities are inside a block, under the rule", ps.RULE in block
             and inside(block, INJECTION))

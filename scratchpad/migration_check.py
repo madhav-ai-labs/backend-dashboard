@@ -38,13 +38,13 @@ BACKEND = __import__("pathlib").Path(__file__).resolve().parents[1]
 ROUTER_FILES = ["main.py", "drafting/drafting_router.py", "rag/router.py", "research/router.py", "search/search_router.py",
                 "boolean/router.py", "documents/router.py", "healing/router.py", "cases/router.py", "precedent/router.py",
                 "traditional/router.py", "workspaces/router.py", "sessions/router.py", "artifacts/router.py",
-                "admin/router.py"]
+                "admin/router.py", "study/router.py"]
 EXPENSIVE = {
     "generate_llm_completion", "stream_llm_completion", "generate_llm_answer", "stream_llm_answer",
     "generate_background_completion", "run_research", "run_search", "boolean_search", "route_query", "extract_text",
     "export_draft_pdf", "generate_answer", "build_context_pack", "perform_search", "perform_boolean_search",
     "corpus_answer", "stream_frames", "render_pdf", "_commit_refine", "_finalise_generate", "_prepare_generate",
-    "extract_document", "_legacy_ingest",
+    "extract_document", "_legacy_ingest", "answer_question",
 }
 
 
@@ -177,6 +177,12 @@ try:
     patches.append((rag_router, "stream_llm_answer", lambda *a, **k: iter(["## Key Points\n", "Held."])))
     patches.append((rag_router, "build_context_pack", lambda q, **k: {"query": q, "evidence": [], "semantic_chunks": [],
                                                                      "search": {"diagnostics": {}}}))
+    import Backend.study.service as study_service
+
+    patches.append((study_service, "stream_llm_completion", lambda prompt, **kw: iter(["Bail may be granted. ", "[E1]"])))
+    patches.append((study_service, "build_context_pack", lambda q, **k: {"evidence": [
+        {"evidence_id": "E1", "case_uid": str(fingerprint_case), "case_title": "A v. B", "paragraph_id": 1,
+         "paragraph_number": 1, "text": "Bail may be granted."}]}))
     originals = [(mod, name, getattr(mod, name)) for mod, name, _ in patches]
     for mod, name, value in patches:
         setattr(mod, name, value)
@@ -211,6 +217,13 @@ try:
         suite.check("RAG stream frames unchanged: meta first (now carrying job_id), then tokens, sections, done",
                     rag_frames[0][0] == "meta" and rag_frames[0][1].get("job_id") and rag_frames[-1][0] == "done"
                     and "section" in [e for e, _ in rag_frames], [e for e, _ in rag_frames][:6])
+        r = expect("POST /study/answer/stream", "post", "/study/answer/stream", "study.answer", "ai", "attached",
+                   json={"question": "zzqx-migration-check what is bail"})
+        study_frames = [parse(f + "\n\n") for f in r.text.split("\n\n") if f.strip()]
+        suite.check("study stream frames: stages carrying the job id, tokens, then done with the answer",
+                    study_frames[0][0] == "stage" and study_frames[0][1].get("job_id") and study_frames[-1][0] == "done"
+                    and "token" in [e for e, _ in study_frames] and study_frames[-1][1].get("answer"),
+                    [e for e, _ in study_frames][:6])
         expect("POST /search/normal", "post", "/search/normal", "search.normal", "heavy", "attached", json={"query": "bail"})
         expect("POST /search/research", "post", "/search/research", "search.research", "heavy", "attached", json={"query": "bail"})
         expect("POST /boolean/search", "post", "/boolean/search", "search.boolean", "heavy", "attached", json={"query": "bail AND cruelty"})
@@ -286,6 +299,11 @@ try:
         for mod, name, value in originals:
             setattr(mod, name, value)
         workers.stop()
+        # The study answer above was committed, so it left a session.
+        execute("DELETE FROM workspace_messages WHERE session_id IN (SELECT id FROM workspace_sessions "
+                "WHERE session_type = 'study' AND metadata->>'query' LIKE 'zzqx-migration-check%%')")
+        execute("DELETE FROM workspace_sessions WHERE session_type = 'study' "
+                "AND metadata->>'query' LIKE 'zzqx-migration-check%%'")
         for uid in artifact_uids:
             execute("DELETE FROM notifications WHERE entity_type = 'workspace_artifact' AND entity_uid = %s", [uid])
             execute("DELETE FROM workspace_artifacts WHERE artifact_uid::text = %s", [uid])

@@ -231,7 +231,8 @@ try:
     s.section("a plan's allowances are checked where they are spent")
     spends = {"search.normal": "corpus_search", "search.research": "corpus_search", "search.chat": "corpus_search",
               "search.boolean": "boolean_search", "research.preset": "research_presets",
-              "research.generate": "research_presets", "rag.answer": "rag_corpus", "rag.answer_stream": "rag_corpus"}
+              "research.generate": "research_presets", "rag.answer": "rag_corpus", "rag.answer_stream": "rag_corpus",
+              "study.answer": "rag_corpus"}
     operations.load_operations()
     put_on(pat.personal_id, plan_document())
     tenant = TenantContext(pat.personal_id, pat.id)
