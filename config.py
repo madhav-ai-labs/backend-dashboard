@@ -57,6 +57,11 @@ class Settings(BaseSettings):
     session_cookie_secure: bool = Field(default=False, alias="SESSION_COOKIE_SECURE")
     session_cookie_samesite: str = Field(default="lax", alias="SESSION_COOKIE_SAMESITE")
     allow_registration: bool = Field(default=True, alias="ALLOW_REGISTRATION")
+    # A new account can do nothing until it returns the code mailed to its
+    # address (auth/email_verification.py). Off, the code is still sent and the
+    # status still reported, but nothing waits on it. Has no effect while
+    # AUTH_DISABLED is true: there is no sign-in to hold at the door.
+    email_verification_required: bool = Field(default=True, alias="EMAIL_VERIFICATION_REQUIRED")
 
     # Authorization. Comma-separated emails of the Madhav.ai team (platform
     # staff: global corpus review, platform settings). Bootstrapped at startup.

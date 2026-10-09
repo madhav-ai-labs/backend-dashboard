@@ -87,3 +87,110 @@ CREATE TABLE IF NOT EXISTS policy_acceptances (
     CONSTRAINT policy_acceptances_unique UNIQUE (user_id, policy_key, version)
 );
 CREATE INDEX IF NOT EXISTS policy_acceptances_user_idx ON policy_acceptances (user_id, policy_key);
+
+-- ---------------------------------------------------------------------------
+-- Account deletion
+--
+-- Closing an account used to set one flag. The person's own workspace, their
+-- profile, their sign-in details and every record that named them stayed, and
+-- the screen said "deleted". This is the request that actually removes them:
+-- scheduled with a grace period, restorable until it runs, and then walked
+-- store by store with a record of each stop (account/deletion.py).
+--
+-- `requests` lists the deletion requests this one created for the contents of
+-- the Personal workspace, so restoring the account restores exactly those and
+-- nothing the person had deleted separately beforehand.
+-- ---------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS account_deletions (
+    id               BIGSERIAL PRIMARY KEY,
+    deletion_uid     UUID NOT NULL DEFAULT gen_random_uuid() UNIQUE,
+    user_id          BIGINT NOT NULL REFERENCES app_users(id) ON DELETE CASCADE,
+    organization_id  BIGINT,
+    state            TEXT NOT NULL DEFAULT 'scheduled',
+    reason           TEXT NOT NULL DEFAULT '',
+    purge_after      TIMESTAMPTZ NOT NULL,
+    requests         JSONB NOT NULL DEFAULT '[]'::jsonb,
+    -- Why a deletion that is due has not finished (a legal hold placed since).
+    waiting_on       TEXT,
+    error            TEXT,
+    created_at       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    completed_at     TIMESTAMPTZ,
+    CONSTRAINT account_deletions_state_check CHECK (state IN ('scheduled', 'cancelled', 'completed', 'failed'))
+);
+
+-- One open deletion per account: a second request finds the first.
+CREATE UNIQUE INDEX IF NOT EXISTS account_deletions_open_idx
+    ON account_deletions (user_id) WHERE state IN ('scheduled', 'failed');
+CREATE INDEX IF NOT EXISTS account_deletions_due_idx
+    ON account_deletions (purge_after) WHERE state IN ('scheduled', 'failed');
+
+-- One row per store visited. `detail` holds counts, never content.
+CREATE TABLE IF NOT EXISTS account_deletion_steps (
+    id           BIGSERIAL PRIMARY KEY,
+    deletion_id  BIGINT NOT NULL REFERENCES account_deletions(id) ON DELETE CASCADE,
+    step         TEXT NOT NULL,
+    status       TEXT NOT NULL DEFAULT 'succeeded',
+    detail       JSONB NOT NULL DEFAULT '{}'::jsonb,
+    finished_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    CONSTRAINT account_deletion_steps_status_check CHECK (status IN ('succeeded', 'skipped', 'failed')),
+    CONSTRAINT account_deletion_steps_unique UNIQUE (deletion_id, step)
+);
+
+-- ---------------------------------------------------------------------------
+-- Email verification
+--
+-- Registering proved nothing about who held the address typed into the form.
+-- A code is now sent to it, and the account can do nothing but confirm it
+-- until the code comes back (auth/email_verification.py).
+--
+-- A row is one address being confirmed for one account. `purpose`:
+--   registration  the address the account was created with; the account is
+--                 held at the door until this row has `verified_at`
+--   change        a new address asked for from Settings; the account keeps
+--                 its old address until this row has `verified_at`
+-- A verified row is kept: it is the record that the address was confirmed and
+-- when. The code is stored as a keyed hash and removed once used.
+--
+-- An account with no row at all predates this table. It is not held at the
+-- door, and is reported as unverified.
+-- ---------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS email_verifications (
+    id            BIGSERIAL PRIMARY KEY,
+    user_id       BIGINT NOT NULL REFERENCES app_users(id) ON DELETE CASCADE,
+    email         TEXT NOT NULL,
+    purpose       TEXT NOT NULL DEFAULT 'registration',
+    code_hash     TEXT,
+    attempts      INTEGER NOT NULL DEFAULT 0,
+    sends         INTEGER NOT NULL DEFAULT 0,
+    window_start  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    expires_at    TIMESTAMPTZ,
+    last_sent_at  TIMESTAMPTZ,
+    verified_at   TIMESTAMPTZ,
+    verified_via  TEXT,
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    CONSTRAINT email_verifications_purpose_check CHECK (purpose IN ('registration', 'change'))
+);
+
+-- ---------------------------------------------------------------------------
+-- Sign-in attempts against addresses that have no account
+--
+-- An account locks for a while after repeated wrong passwords. If only real
+-- accounts did that, the lockout itself would say which addresses have one.
+-- So an address with no account is counted too, and locks the same way
+-- (auth/throttle.py). The address is never stored: the key is a keyed hash of
+-- it, and rows are removed a day after they were last touched.
+-- ---------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS login_throttle (
+    key_hash         TEXT PRIMARY KEY,
+    failed_attempts  INTEGER NOT NULL DEFAULT 0,
+    locked_until     TIMESTAMPTZ,
+    updated_at       TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS login_throttle_updated_idx ON login_throttle (updated_at);
+
+-- One address being confirmed per account and purpose at a time.
+CREATE UNIQUE INDEX IF NOT EXISTS email_verifications_pending_idx
+    ON email_verifications (user_id, purpose) WHERE verified_at IS NULL;
+-- Resolving a session asks "is this account held at the door?" on every request.
+CREATE INDEX IF NOT EXISTS email_verifications_user_idx ON email_verifications (user_id);
