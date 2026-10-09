@@ -418,7 +418,7 @@ routers are summarised after them.
 | `POST /search/normal/stream`, `POST /search/research/stream` | The same search as a streamed job |
 | `GET /search/suggest?q=` | Title, citation and alias suggestions |
 | `POST /boolean/search`, `POST /boolean/search/stream` | Boolean search |
-| `POST /chat` | Compatibility endpoint that maps `mode` and `query` onto search |
+| `POST /chat` | Compatibility endpoint that maps `mode` and `query` onto search. `mode: "study"` only searches, and says so: `study.answered` is `false` and `study.use` names `/study/answer/stream` |
 
 Search accepts filters as a `filters` object or inline in the query string:
 
@@ -436,6 +436,21 @@ That inline syntax belongs to `/search`. Boolean search has its own, smaller gra
 `filters` accepts `court`, `court_code`, `court_level`, `year`, `year_from`, `year_to`, `act(s)`,
 `section(s)`, `article(s)`, `judge(s)`, `subject(s)`, `party`, `petitioner`, `respondent`,
 `citation`, `case_uid` and `negative_terms`. Anything else is dropped without an error.
+
+**A search answers a page of one ranked list.** The strategies run once and are merged into a
+single ordered list of judgments; `limit` (at most 100) and `offset` cut a page out of it. So:
+
+- `limit` counts **judgments**. Each result carries its best passages (`paragraphs`, at most three)
+  and how many matched in it (`passage_count`).
+- Pages do not overlap. `has_more` and `next_offset` say where the list ends.
+- `total_cases` is how many judgments matched. It is a lower bound when `total_is_floor` is true:
+  the list holds the best 1,000, and a query that matches more (a court's name, say) says so.
+- The list is kept for ten minutes, in this process, so a further page is a slice and returns at
+  once (`diagnostics.ranked_list` is `reused`, and the only phase is `ranking`). A page asked for
+  after that, or from another process, rebuilds the same list in the same order.
+- Adding a keyword does not add judgments: words are ANDed within a paragraph and within a
+  judgment's metadata, and a topical query matches titles by substring only. (Resemblance — a
+  misspelt party name — is used when the query names a case, `A v. B`, or when nothing else matched.)
 
 A streamed search sends a `stage` frame per strategy, carrying the `job_id`. It sends **no `done`
 frame and no results**: when the stream closes, read the result from `GET /jobs/{job_uid}`.
@@ -464,7 +479,8 @@ frame and no results**: when the stream closes, read the result from `GET /jobs/
 | `GET /research/archive/{case_uid}` and `/{preset_id}`, `/versions`, `/versions/{n}` | Archived analyses and their history |
 | `POST /research/refresh` | Regenerate stale analyses |
 | `POST /research` | One analysis, blocking |
-| `POST /rag/answer`, `POST /rag/answer/stream` | An evidence-grounded answer |
+| `POST /rag/answer`, `POST /rag/answer/stream` | An evidence-grounded answer. The stream is the nine research sections for the research styles and one section, `Answer`, for any other `style` |
+| `POST /study/answer/stream` | Study Mode: one question (`question`, optional `template`) answered from the judgments, streamed. See below |
 | `GET /rag/citation` | Resolve one citation |
 | `GET /healing/...`, `POST /healing/...` | Metadata health for a case, the correction review queue |
 
@@ -498,7 +514,9 @@ an uploaded document is not placed in any prompt.
 | `POST`, `GET /artifacts`, `GET`, `PATCH /artifacts/{uid}` | Stored drafts. `GET` returns `content_version`; send it back as `base_version` on `PATCH` and a save over someone else's newer save answers `409 edit_conflict` instead of overwriting it |
 | `GET /artifacts/{uid}/export/{fmt}`, `/versions`, `/collaborators`, `POST .../revert` | Export, history, revert |
 | `/drafting/...` | Generation, refine, review, analysis, PDF export: see the drafting guide |
-| `/sessions`, `/sessions/{uid}/messages`, `/branch` | Research sessions. Filter with `?session_type=` |
+| `GET /sessions`, `POST /sessions`, `GET /sessions/{uid}`, `/messages`, `/branch` | Sessions: history entries and the exchanges kept in them. `GET` filters with `?session_type=` and returns `total` and `has_more` beside `results` |
+| `POST /sessions/record` | Note one piece of work in the caller's own history, idempotently. See below |
+| `DELETE /sessions/{uid}` | Remove an entry: hidden at once, purged after the grace period, refused under a legal hold (`409`) |
 | `/events` | Calendar events |
 
 List endpoints cap at `limit=100` and return rows. For a number, use `?count_only=true`, which
@@ -546,6 +564,75 @@ or read a local file. Every export of a draft, in every format, carries the revi
 
 ---
 
+## History (sessions)
+
+`workspace_sessions` is what the History screens read. The app records an entry for each piece of
+work as it happens, so the table grows with use and holds what people searched for.
+
+- **`session_type` is a vocabulary:** `research`, `case`, `case_analysis`, `drafting`, `draft`,
+  `database`, `boolean`, `study`, `chat`. Anything else is a `422` on `POST /sessions` and
+  `POST /sessions/record` (`sessions/service.py` `SESSION_TYPES`).
+- **`POST /sessions/record`** takes exactly `title`, `session_type` and `metadata` (no matter: it is
+  the caller's own history, and a session inside a matter is readable by the matter's team). The
+  entry is identified by its kind and its subject — `metadata.case_uid`, else
+  `metadata.artifact_uid`, else `metadata.query`, else the title, compared without regard to case or
+  spacing. The first record makes it; a later one for the same subject updates its title, moves it
+  to the top (`updated_at`) and returns the same `session_uid`, with `recorded` saying `created` or
+  `updated`. A client never needs to read before it writes, and a double click, a second tab or a
+  retried request cannot make a second entry (the two are serialised by an advisory lock;
+  `workspace_sessions` belongs to schema-v4 and takes no unique index from here).
+  `POST /sessions` still only inserts.
+- **`GET /sessions`** returns `total` (the same count `?count_only=true` gives) and `has_more`
+  beside the rows, so a full page need not be shown as "100+".
+- **`DELETE /sessions/{uid}`** goes through the deletion walk like a matter or a draft: the entry
+  leaves every list and count at once, can be restored until `purge_after`, and is then emptied —
+  its title, its messages **and its `metadata`**, which is where the query lives. Repeating the
+  work afterwards makes a new entry; it does not bring the deleted one back.
+- **A drafting entry does not link to a draft that is gone.** When the draft named in
+  `metadata.artifact_uid` has been deleted, reads omit the uid and set
+  `metadata.artifact_removed: true`. Storage is not rewritten; it is decided on read.
+- **A person's history goes with their account, wherever they kept it.** A session outside a matter
+  is private to its author in whatever workspace it was made, so account deletion removes those in
+  the person's Personal workspace and in every firm they worked in (`account/deletion.py`
+  `_private_history`). A session inside a matter is the matter's, and stays. Measured: an account
+  with 240 history entries across two workspaces is removed in about three seconds.
+- **Every session is created under the `research` feature**, whatever its kind
+  (`guard.create_in("session", None, feature="research")`). A role without research access records
+  no history, including for database and boolean searches and for drafts. That is how it has
+  always been and is an access decision, not an oversight to fix in passing.
+- `POST /sessions/{uid}/messages`, `/branch` and the memory bridge are not used by the frontend.
+  Study Mode writes a session and its two messages together, in one transaction.
+
+## Study Mode
+
+`POST /study/answer/stream` answers one question in plain language from the judgments
+(`study/service.py`). It is a `study.answer` job, admitted under the same plan allowance as a corpus
+answer (`rag_corpus`).
+
+- **Request:** `question`, and optionally `template`, one of `constitutional-validity`,
+  `compare-procedures`, `summarize-case-law`, `check-citations`, `explain-judgment`,
+  `understand-doctrine` (`study/templates.py`; the ids and openings are a contract with the
+  frontend's `lib/study-data.ts`). Any other field or template is a `422`.
+- **Frames:** `stage` (`retrieving`, `generating`, `validating`, each carrying the `job_id`),
+  `token` (provisional text), then `done` with the result. Stop is `POST /jobs/{job_id}/cancel`.
+- **Result:** `status` (`ok` or `insufficient_evidence`), `answer`, `verification_status` (the
+  vocabulary Research Mode uses), `verification`, and `evidence`: each passage with its label,
+  text, paragraph and the `case_uid` that opens its judgment.
+- **Nothing is answered without passages.** No evidence, or no model, is `insufficient_evidence`
+  with the reason in `verification.unsupported_claims`; passages that were found still come back.
+  An answer naming an authority its passages do not contain is returned, labelled `unverified` or
+  `partially_verified`, and its job is recorded as degraded.
+- **A committed answer is kept** as a session of type `study` (`metadata.query`,
+  `metadata.template`), with the question and the answer stored as its two messages; the `done`
+  frame carries its `session_uid`. A stopped question, or one with no answer, keeps nothing. A
+  dropped connection is not a Stop: the job finishes and the answer is kept.
+- For `explain-judgment` and `check-citations` the answer is drawn from one judgment alone only
+  when the question identifies it beyond doubt (an exact citation, a reviewed alias or its own
+  title, alone at the top). Otherwise it is drawn from the corpus, like any other template.
+
+Evidence everywhere now keeps its `case_uid` field (`utils/sanitize.py`): it is what lets a cited
+source be opened. UUIDs inside prose — a query, an answer, a passage's text — are still masked.
+
 ## Search pipeline
 
 A research search is a sequence of independent strategies. These are its phases, in order, and the
@@ -561,6 +648,13 @@ is also a cancellation point, so a Stop takes effect at the next one.
 
 Boolean search has three phases (`parse`, `searching`, `snippets`) because it is one SQL statement.
 A Stop cannot interrupt that statement.
+
+Both full-text strategies, and boolean search, match and rank on the corpus's stored, indexed
+vector columns (`legal_paragraphs.search_vector`, `legal_cases.case_search_vector`). Do not write
+`to_tsvector('english', <text>)` in a `WHERE` clause over these tables: it returns the same rows
+and cannot use the index, so it tokenises every paragraph in the corpus on every search. The query
+side is unaccented to match (`immutable_unaccent`). The case vector covers title, parties, case
+number, primary citation and summary.
 
 ---
 
@@ -648,13 +742,25 @@ failing, and heavy work runs under a statement timeout.
 
 ## Known characteristics
 
-- **The paragraph-text scan dominates research search.** Measured in October 2026 at about 40 of
-  40.5 seconds; every other phase together was under half a second.
-- **`POST /search/normal` also pays it.** The route sets `include_paragraphs = False` only when the
-  field is `None`, and `SearchRequest.include_paragraphs` is declared `bool = True`, so that branch
-  never runs. Making it live would cut normal search to well under a second and change which
-  results it returns. That is an open product decision, not a bug to fix quietly.
-- **Boolean search over the whole corpus was measured at about 116 seconds** for a broad query.
+- **Search cost follows how much matches, not the size of the corpus.** Measured on 9 October 2026,
+  first page: "anticipatory bail" (338 judgments) 0.4 s, "Section 438" (745) 0.4 s, "State of
+  Punjab" (8,960) 1.2 s, "Supreme Court" (40,908, most of the corpus) 5 to 7 s. A further page of
+  any of them is a few milliseconds. Before the search used the stored vector columns every one of
+  these was 40 to 70 seconds, for every page.
+- **`POST /search/normal` searches paragraph text too.** The route sets `include_paragraphs =
+  False` only when the field is `None`, and `SearchRequest.include_paragraphs` is declared `bool =
+  True`, so that branch never runs. It no longer costs anything worth saving; making it live would
+  change which results a normal search returns. That is an open product decision.
+- **Boolean search** now takes under a second for an ordinary query and about 12 seconds for the
+  broadest single term ("court"). It was measured at about 116 seconds before.
+- **A ranked list is cached per process.** Two backend processes each build their own, in the same
+  order. A change to the corpus, or a newly reviewed alias, shows in search up to ten minutes later.
+- **An exact citation ranks a judgment that lists it level with the judgment that bears it.**
+  `citation_search` scores membership of `all_citations` the same as the primary citation.
+- **"Verified" means what was checked, and no more.** The citation check confirms every source
+  label, named authority, reporter citation and quotation of six words or more against the
+  passages. It does not judge whether each sentence follows from them. A real Study answer
+  (qwen3:8b, 9 October 2026) took 48 seconds, 37 of them before the first token.
 - **The `judge` and `subject` filters match nothing in the current corpus.** `legal_cases.subjects`
   is empty and `legal_cases.judges` holds stringified records rather than names. The fix belongs in
   the ingestion project.
