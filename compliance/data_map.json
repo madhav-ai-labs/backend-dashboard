@@ -9,8 +9,8 @@
    "purpose": "Who a person is: name, email, phone, status.",
    "personal_data": true,
    "client_confidential": false,
-   "retention": "While the account exists.",
-   "deletion": "Account closure marks the account deleted and ends its sessions; the row is kept. There is no erasure of an account yet (open gap, recorded in CONTROL_REGISTER.md)."
+   "retention": "While the account exists, and for the grace period after it is deleted (30 days by default).",
+   "deletion": "account/deletion.py: when a deleted account's grace period ends the row is emptied in place — the address becomes a placeholder nobody can sign in with, the name 'Deleted user', the phone removed. The row itself is kept because other records point at it."
   },
   {
    "store": "user_credentials",
@@ -21,7 +21,7 @@
    "personal_data": true,
    "client_confidential": false,
    "retention": "While the account exists.",
-   "deletion": "Removed with the account row (foreign key, ON DELETE CASCADE)."
+   "deletion": "Removed when the account is erased (account/deletion.py)."
   },
   {
    "store": "auth_sessions",
@@ -32,7 +32,7 @@
    "personal_data": true,
    "client_confidential": false,
    "retention": "Revoked on sign-out, password change or by the user. Expired rows are not pruned.",
-   "deletion": "Removed with the account row (foreign key, ON DELETE CASCADE). No automatic removal. A retention period has not been decided."
+   "deletion": "Every session is ended when an account is deleted, and the rows are removed when it is erased (account/deletion.py). For a live account, expired and revoked rows are not removed: no period decided."
   },
   {
    "store": "user_profiles",
@@ -43,7 +43,7 @@
    "personal_data": true,
    "client_confidential": false,
    "retention": "While the account exists.",
-   "deletion": "Removed with the account row (foreign key, ON DELETE CASCADE)."
+   "deletion": "Removed when the account is erased (account/deletion.py), with the photo file."
   },
   {
    "store": "user_preferences",
@@ -54,7 +54,7 @@
    "personal_data": false,
    "client_confidential": false,
    "retention": "While the account exists.",
-   "deletion": "Removed with the account row (foreign key, ON DELETE CASCADE)."
+   "deletion": "Removed when the account is erased (account/deletion.py)."
   },
   {
    "store": "policy_acceptances",
@@ -64,8 +64,8 @@
    "purpose": "Which version of which notice a person accepted, and when.",
    "personal_data": true,
    "client_confidential": false,
-   "retention": "While the account exists: it is the evidence of acceptance.",
-   "deletion": "Removed with the account row (foreign key, ON DELETE CASCADE)."
+   "retention": "Kept: it is the evidence that a notice version was accepted.",
+   "deletion": "Kept when the account is erased, against a row that no longer says who it was."
   },
   {
    "store": "organizations",
@@ -76,7 +76,7 @@
    "personal_data": false,
    "client_confidential": false,
    "retention": "While the workspace exists.",
-   "deletion": "Workspace-level retention is a schedule only; nothing removes an organization row."
+   "deletion": "A Personal workspace is unnamed and closed for good when its owner's account is erased (account/deletion.py); the row is kept. Nothing removes a firm's row."
   },
   {
    "store": "organization_members",
@@ -87,7 +87,7 @@
    "personal_data": true,
    "client_confidential": false,
    "retention": "Kept after a member leaves (status, end date) for the audit trail.",
-   "deletion": "Offboarding ends the membership; the row is kept."
+   "deletion": "Offboarding, or the member's own account being erased (account/deletion.py), ends the membership; the row is kept."
   },
   {
    "store": "authz_profiles",
@@ -142,7 +142,7 @@
    "personal_data": true,
    "client_confidential": false,
    "retention": "While the team exists.",
-   "deletion": "Removed when a member is taken off the team."
+   "deletion": "Removed when a member is taken off the team, or their account is erased (account/deletion.py)."
   },
   {
    "store": "matter_assignments",
@@ -153,7 +153,7 @@
    "personal_data": true,
    "client_confidential": false,
    "retention": "Kept after it ends, for the audit trail.",
-   "deletion": "Ended, not removed; removed with the matter row (foreign key) if that row is ever deleted."
+   "deletion": "Ended, not removed — including when the assignee's account is erased (account/deletion.py)."
   },
   {
    "store": "authz_grants",
@@ -164,7 +164,7 @@
    "personal_data": true,
    "client_confidential": false,
    "retention": "Kept after revocation or expiry.",
-   "deletion": "Revoked, not removed."
+   "deletion": "Revoked, not removed — including when the holder's account is erased (account/deletion.py)."
   },
   {
    "store": "ethical_walls",
@@ -208,7 +208,7 @@
    "personal_data": true,
    "client_confidential": false,
    "retention": "Kept after acceptance, expiry or revocation.",
-   "deletion": "No automatic removal. A retention period has not been decided."
+   "deletion": "Invitations addressed to a person are removed when their account is erased (account/deletion.py). Otherwise no automatic removal: a retention period has not been decided."
   },
   {
    "store": "authz_versions",
@@ -263,7 +263,7 @@
    "personal_data": true,
    "client_confidential": true,
    "retention": "Expires on its date; the row is kept as a record.",
-   "deletion": "Revoked when the item is deleted (deletion walk) or by its creator. Rows are kept."
+   "deletion": "Revoked when the item is deleted (deletion walk) or by its creator; rows are kept. A Personal workspace's are removed when its owner's account is erased (account/deletion.py)."
   },
   {
    "store": "external_verifications",
@@ -307,7 +307,7 @@
    "personal_data": true,
    "client_confidential": false,
    "retention": "Sent mail is deleted after retention.outbound_messages_days (30). Unsent mail is kept.",
-   "deletion": "orchestration/maintenance.py"
+   "deletion": "orchestration/maintenance.py for sent mail. Mail to a person, sent or not, is removed when their account is erased (account/deletion.py)."
   },
   {
    "store": "workspace_matters",
@@ -395,7 +395,7 @@
    "personal_data": true,
    "client_confidential": true,
    "retention": "Until the user deletes them.",
-   "deletion": "Its own delete route. Not attached to a matter, so not part of matter deletion. No automatic removal. A retention period has not been decided."
+   "deletion": "Its own delete route; and all of a Personal workspace's when its owner's account is erased (account/deletion.py). Not attached to a matter, so not part of matter deletion."
   },
   {
    "store": "case_annotations",
@@ -406,7 +406,7 @@
    "personal_data": true,
    "client_confidential": true,
    "retention": "Until the user deletes them.",
-   "deletion": "Its own delete route. No automatic removal. A retention period has not been decided."
+   "deletion": "Its own delete route; and all of a Personal workspace's when its owner's account is erased (account/deletion.py)."
   },
   {
    "store": "retention_states",
@@ -475,6 +475,50 @@
    "deletion": "Kept."
   },
   {
+   "store": "account_deletions",
+   "kind": "table",
+   "owner": "this service (Backend/schema)",
+   "category": "retention",
+   "purpose": "An account's deletion: scheduled, restored or carried out, with its date and the requests it made for the Personal workspace's contents.",
+   "personal_data": false,
+   "client_confidential": false,
+   "retention": "Kept: it is the evidence that an account was deleted, and when.",
+   "deletion": "Kept. It names the account by internal id only; after erasure that row carries no name or address."
+  },
+  {
+   "store": "account_deletion_steps",
+   "kind": "table",
+   "owner": "this service (Backend/schema)",
+   "category": "retention",
+   "purpose": "One row per store visited while removing an account: what was found there, as counts.",
+   "personal_data": false,
+   "client_confidential": false,
+   "retention": "Kept with its account deletion.",
+   "deletion": "Kept. Counts only, never content."
+  },
+  {
+   "store": "email_verifications",
+   "kind": "table",
+   "owner": "this service (Backend/schema)",
+   "category": "account",
+   "purpose": "An address being confirmed for an account, and the record that it was: the address, a keyed hash of the code while it is live, attempt and send counts, when and how it was confirmed.",
+   "personal_data": true,
+   "client_confidential": false,
+   "retention": "A code lives 15 minutes and is removed once used or guessed wrong five times. The row stays while the account exists: it is the record that the address was confirmed.",
+   "deletion": "Removed when the account is erased (account/deletion.py). An account that never confirms is erased after auth.unverified_account_days (7) by orchestration/maintenance.py."
+  },
+  {
+   "store": "login_throttle",
+   "kind": "table",
+   "owner": "this service (Backend/schema)",
+   "category": "account",
+   "purpose": "A count of failed sign-in attempts against an address that has no account, so that such an address locks out exactly as a real one does and sign-in cannot be used to tell them apart. Holds a keyed hash of the address, never the address.",
+   "personal_data": true,
+   "client_confidential": false,
+   "retention": "One day after the last attempt.",
+   "deletion": "Pruned by orchestration/maintenance.py (login_throttle step). Not linked to any account, so there is nothing to remove when an account is erased."
+  },
+  {
    "store": "notifications",
    "kind": "table",
    "owner": "this service (Backend/schema)",
@@ -483,7 +527,7 @@
    "personal_data": true,
    "client_confidential": true,
    "retention": "Until the item it names is purged.",
-   "deletion": "Removed when the item is purged. Otherwise no automatic removal. a retention period has not been decided."
+   "deletion": "Removed when the item it names is purged, and all of a person's when their account is erased (account/deletion.py). Otherwise no automatic removal."
   },
   {
    "store": "notification_reads",
@@ -494,7 +538,7 @@
    "personal_data": true,
    "client_confidential": false,
    "retention": "With the notification.",
-   "deletion": "With the notification."
+   "deletion": "With the notification, or when the account is erased (account/deletion.py)."
   },
   {
    "store": "plan_catalogue",
@@ -560,7 +604,7 @@
    "personal_data": true,
    "client_confidential": false,
    "retention": "A finance and legal decision; not set here.",
-   "deletion": "No automatic removal. A retention period has not been decided."
+   "deletion": "The contact address is cleared when the account is erased (account/deletion.py); the row is kept as a payment record. No retention period has been decided for payment records."
   },
   {
    "store": "billing_subscriptions",
@@ -692,7 +736,7 @@
    "personal_data": true,
    "client_confidential": false,
    "retention": "The file expires after exports.ttl_hours and is then deleted; the row is kept.",
-   "deletion": "exports/service.py sweep, run by orchestration/maintenance.py."
+   "deletion": "exports/service.py sweep, run by orchestration/maintenance.py. A Personal workspace's rows and files are removed when its owner's account is erased (account/deletion.py)."
   },
   {
    "store": "orch_requests",
@@ -912,7 +956,7 @@
    "personal_data": true,
    "client_confidential": false,
    "retention": "Not pruned.",
-   "deletion": "No automatic removal. A retention period has not been decided."
+   "deletion": "Removed when the account is erased (account/deletion.py). Otherwise no automatic removal: a retention period has not been decided."
   },
   {
    "store": "search_learning_events",
@@ -923,7 +967,7 @@
    "personal_data": true,
    "client_confidential": true,
    "retention": "Deleted after retention.search_events_days (180).",
-   "deletion": "orchestration/maintenance.py; and at once for a deleted matter or session."
+   "deletion": "orchestration/maintenance.py; at once for a deleted matter or session; and all of a person's when their account is erased (account/deletion.py)."
   },
   {
    "store": "query_case_mappings",
@@ -978,7 +1022,7 @@
    "personal_data": true,
    "client_confidential": true,
    "retention": "With the document.",
-   "deletion": "The file is unlinked when the document is purged."
+   "deletion": "The file is unlinked when the document is purged; a Personal workspace's folder goes when its owner's account is erased (account/deletion.py)."
   },
   {
    "store": "storage/avatars/",
@@ -989,7 +1033,7 @@
    "personal_data": true,
    "client_confidential": false,
    "retention": "Until replaced or removed.",
-   "deletion": "Unlinked when the photo is replaced or removed."
+   "deletion": "Unlinked when the photo is replaced or removed, or the account is erased (account/deletion.py)."
   },
   {
    "store": "storage/exports/<organization>/",
@@ -1000,7 +1044,7 @@
    "personal_data": true,
    "client_confidential": true,
    "retention": "exports.ttl_hours.",
-   "deletion": "exports/service.py sweep."
+   "deletion": "exports/service.py sweep; a Personal workspace's folder goes when its owner's account is erased (account/deletion.py)."
   },
   {
    "store": "temporary export directories",

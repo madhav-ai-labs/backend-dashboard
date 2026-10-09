@@ -95,7 +95,7 @@ try:
             and anon.get("/policies/hollow").status_code == 404)
 
     s.section("published: accepting it")
-    anon = api.anonymous()      # the client above registered, so it carries a session now
+    anon = api.anonymous()      # a fresh client: nothing above may have left a cookie on it
     s.check("accepting needs a session", anon.post("/policies/terms/accept", json={"version": "2026-01-01"}).status_code == 401
             and anon.get("/policies/pending").status_code == 401)
     pending = A.get("/policies/pending").json()["results"]

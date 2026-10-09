@@ -188,7 +188,8 @@ try:
 
     def configured(**changes):
         base = dict(environment="production", auth_disabled=False, session_cookie_secure=True,
-                    cors_origins=["https://app.example"], anonymous_rate_per_minute=30, platform_require_2fa=True)
+                    cors_origins=["https://app.example"], anonymous_rate_per_minute=30, platform_require_2fa=True,
+                    email_verification_required=True, smtp_host="smtp.example")
         return SimpleNamespace(**{**base, **changes})
 
     s.check("locally, sign-in may be off (this is how the product runs on a laptop)",
@@ -208,6 +209,12 @@ try:
     s.check("weakened controls are each named at startup", len(warned) == 4
             and any("SESSION_COOKIE_SECURE" in w for w in warned) and any("PLATFORM_REQUIRE_2FA" in w for w in warned),
             warned)
+    unconfirmed = startup.check(configured(email_verification_required=False))
+    s.check("accounts usable without a confirmed address is named too",
+            len(unconfirmed) == 1 and "EMAIL_VERIFICATION_REQUIRED" in unconfirmed[0], unconfirmed)
+    no_mail = startup.check(configured(smtp_host=None))
+    s.check("and so is requiring a code with no way to send one",
+            len(no_mail) == 1 and "SMTP_HOST" in no_mail[0], no_mail)
     s.check("the application calls the guard before it builds a route",
             "security_startup.enforce(settings)" in (BACKEND / "main.py").read_text(encoding="utf-8"))
 

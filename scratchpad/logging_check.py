@@ -153,7 +153,8 @@ try:
         "an API key": ("LLM_FALLBACK api_key: gsk_123456789", "gsk_123456789"),
         "a refresh token": ("refresh_token=rt-0011223344", "rt-0011223344"),
         "an email address": ("invitation for priya.sharma@example.co.in failed", "priya.sharma@example.co.in"),
-        "a payment key": ("using rzp_live_AbCdEf123456 for checkout", "AbCdEf123456"),
+        # A made-up value the redaction filter is tested on, not a credential.  secret-scan: allow
+        "a payment key": ("using rzp_live_AbCdEf123456 for checkout", "AbCdEf123456"),  # secret-scan: allow
         "a phone number": ("callback requested on +91 98765 43210 by the client", "98765"),
         "a bare ten-digit mobile": ("contact 9876543210 failed validation", "9876543210"),
     }
