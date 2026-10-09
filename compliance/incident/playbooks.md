@@ -66,7 +66,8 @@ or share misconfigured in front of it) or a route's check failed.
    matter and workspace. Also `storage/exports/` and `storage/avatars/`.
 5. **Classify** by each document's `classification` and matter.
 6. **Rotate** anything that was readable from the same place, starting with `Backend/.env` if the
-   storage folder is beside it.
+   storage folder is beside it: the database password with `scripts/rotate_db_password.py`
+   (`../credential_rotation.md`), the others at their providers.
 7. **Expire exports**: any file in `storage/exports/` that was reachable is a copy of a workspace.
 8. **Decide who must be told.** Counsel.
 9. **Add a check** that the storage folder is not reachable from outside. That check belongs to the

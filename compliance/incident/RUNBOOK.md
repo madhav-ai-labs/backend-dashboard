@@ -69,12 +69,13 @@ Each of these exists today. "Restart" means the API process must be restarted fo
 | Stop anything leaving for an outside model | `EXTERNAL_LLM_ENABLED=false`, restart; or remove `external_llm` from the workspace's settings | The local model is still used. |
 | Stop all AI generation | `ENABLE_LLM=false`, restart | Search and evidence still work. |
 | Stop new accounts | `ALLOW_REGISTRATION=false`, restart | Existing accounts are unaffected. |
-| Stop housekeeping (so nothing is purged mid-incident) | `MAINTENANCE_INTERVAL_SECONDS=0`, restart | Due deletions, export expiry and record pruning pause. |
+| Stop housekeeping (so nothing is purged mid-incident) | `MAINTENANCE_INTERVAL_SECONDS=0`, restart | Due deletions, account removals, export expiry and record pruning pause. |
+| Rotate the database password | `python Backend/scripts/rotate_db_password.py --apply` (see `../credential_rotation.md`) | Anything else that connects as the same role fails at its next connection until it is given the new password from `Backend/.env`. |
+| Let an account in without its confirmation code (mail is down) | `python Backend/scripts/verify_email.py --email … --apply` | One account is recorded as confirmed by an operator; audited. |
 
-Things there is **no** switch for, which an incident may need: rotating the database password, the
-payment provider's keys or the mail relay's password (done at the provider and in the environment);
-taking the API off the network (infrastructure); restoring from a backup (not described in these
-repositories).
+Things there is **no** switch for, which an incident may need: rotating the payment provider's keys or
+the mail relay's password (done at the provider, then in the environment); taking the API off the
+network (infrastructure); restoring from a backup (not described in these repositories).
 
 ## 5. Finding out what happened
 

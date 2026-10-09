@@ -23,6 +23,7 @@ does, where, and how that is checked, so that the people who do decide have fact
 | `processors.json` | Every outside service the code can send data to, and what each receives. |
 | `retention_matrix.md` | How long each kind of data is kept today, and which setting changes it. |
 | `incident/RUNBOOK.md`, `incident/playbooks.md` | What to do when a control fails, using the switches that exist. |
+| `credential_rotation.md` | How to rotate the database password, who else needs the new one, and how to recover if it goes wrong. |
 | `policies/` | The published notices (none yet) and how acceptance of them is recorded. |
 | `claims_register.md` | Statements the product makes about itself, and what would have to be true. |
 | `regulatory_watch.md` | Sources to watch and the record to keep for each. |
