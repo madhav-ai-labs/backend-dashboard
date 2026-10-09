@@ -38,7 +38,7 @@ from Backend.rag.verification_report import build_verification_report
 from Backend.research import archive, context as context_builder, source_version
 from Backend.research.presets import Preset, resolve as resolve_preset
 from Backend.research.retrieval import retrieve_evidence
-from Backend.utils.sanitize import mask_case_uid_in_text, remove_case_uid_recursive
+from Backend.utils.sanitize import mask_case_uid_in_text, mask_case_uids
 
 log = logging.getLogger("madhav.research")
 
@@ -282,8 +282,8 @@ def _present(query: str, preset: Preset | None, internal: dict[str, Any], **extr
         "preset": preset.id if preset else None,
         "status": internal["status"],
         "answer": mask_case_uid_in_text(internal.get("answer") or ""),
-        "evidence": remove_case_uid_recursive(internal.get("evidence") or []),
-        "verification": remove_case_uid_recursive(internal.get("verification")),
+        "evidence": mask_case_uids(internal.get("evidence") or []),
+        "verification": mask_case_uids(internal.get("verification")),
         "candidates": [],
         "diagnostics": internal.get("diagnostics"),
         **extra,

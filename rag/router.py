@@ -17,8 +17,8 @@ from Backend.rag.hallucination_guard import guard_answer
 from Backend.rag.verification_report import build_verification_report
 from Backend.research.service import run_research
 from Backend.security.errors import report
-from Backend.llm.adapter import stream_llm_answer
-from Backend.utils.sanitize import mask_case_uid_in_text, remove_case_uid_recursive
+from Backend.llm.adapter import STYLE_PRESETS, stream_llm_answer
+from Backend.utils.sanitize import mask_case_uid_in_text, mask_case_uids
 
 router = APIRouter(prefix="/rag", tags=["RAG Guardrails"])
 log = logging.getLogger("madhav.rag")
@@ -124,14 +124,15 @@ def corpus_answer(payload: RagRequest) -> dict:
     # function fail on the one path it exists for.
     verification = build_verification_report(guarded["answer"], evidence, guarded=guarded)
 
-    # Sanitize outputs for frontend: mask any visible case UIDs in the query and remove `case_uid` keys from
-    # evidence/semantic chunks/verification structures so internal UIDs are not exposed to users.
+    # On the way out: a UUID is masked wherever it sits in prose (the query, the
+    # answer, evidence text). Each evidence item keeps its `case_uid` field, which
+    # is what lets a cited source be opened (`utils/sanitize.py`).
     return {
         "query": mask_case_uid_in_text(payload.query or ""),
         "answer": mask_case_uid_in_text(guarded["answer"]),
-        "evidence": remove_case_uid_recursive(evidence),
-        "semantic_chunks": remove_case_uid_recursive(evidence_payload.get("semantic_chunks", [])),
-        "verification": remove_case_uid_recursive(verification),
+        "evidence": mask_case_uids(evidence),
+        "semantic_chunks": mask_case_uids(evidence_payload.get("semantic_chunks", [])),
+        "verification": mask_case_uids(verification),
         "search_diagnostics": evidence_payload["search"].get("diagnostics"),
     }
 
@@ -161,6 +162,11 @@ _BASE_SECTIONS = [
 
 _HEADING_RE = re.compile(r"(?m)^##\s+(.+?)\s*$")
 
+#: The styles whose streamed answer is the nine-part research brief.
+_SECTIONED_STYLES = frozenset({"research", "brief", "case_analysis"})
+#: The name of the one section every other style's answer arrives under.
+_SINGLE_SECTION = "Answer"
+
 
 def _ordered_sections() -> list[str]:
     sections: list[str] = []
@@ -181,7 +187,8 @@ def _ordered_sections() -> list[str]:
 
 
 def stream_frames(payload: RagRequest):
-    """The sectioned answer as (event, data) pairs, in order:
+    """The streamed answer as (event, data) pairs, in order. Nine sections for
+    the research styles; one section, "Answer", for every other style:
 
       meta     {"query": ..., "sections": [...]}
       token    {"section": <name or None>, "content": <incremental text>}  (repeated)
@@ -195,7 +202,15 @@ def stream_frames(payload: RagRequest):
         report(log, exc, "evidence build")
 
     evidence = evidence_payload.get("evidence", [])
-    ordered = _ordered_sections()
+    # The nine-part brief is what the *research* styles are. Any other style
+    # (study, simplify, notes, …) used to be handed the same nine headings
+    # whatever it had asked for, so a request for a plain explanation came back
+    # as Key Points / Judgements / Quick Brief. Those now get one answer, under
+    # their own style's instructions, as a single section.
+    # A style the adapter does not know is answered as research, so it is one too.
+    style = (payload.style or "").strip().lower()
+    sectioned = style in _SECTIONED_STYLES or style not in STYLE_PRESETS
+    ordered = _ordered_sections() if sectioned else [_SINGLE_SECTION]
 
     section_list_text = "\n".join(f"- {s}" for s in ordered)
     combined_query = (
@@ -205,18 +220,22 @@ def stream_frames(payload: RagRequest):
         "Use only the evidence provided. If no material exists for a section, state that "
         "explicitly under that section's heading rather than skipping it.\n\n"
         f"User query: {payload.query}"
-    )
+    ) if sectioned else payload.query
 
     yield "meta", {"query": mask_case_uid_in_text(payload.query or ""), "sections": ordered}
 
     full_text = ""
     matches_seen = 0
-    current_section: str | None = None
+    current_section: str | None = None if sectioned else _SINGLE_SECTION
 
     try:
         for token in stream_llm_answer(combined_query, evidence, style=payload.style):
             full_text += token
             yield "token", {"section": current_section, "content": mask_case_uid_in_text(token)}
+            if not sectioned:
+                # Headings in this answer are the model's own (study notes use
+                # them); they are part of the one answer, not section breaks.
+                continue
 
             matches = list(_HEADING_RE.finditer(full_text))
             if len(matches) > matches_seen:
@@ -238,14 +257,14 @@ def stream_frames(payload: RagRequest):
         yield "done", {"status": "error"}
         return
 
-    matches = list(_HEADING_RE.finditer(full_text))
+    matches = list(_HEADING_RE.finditer(full_text)) if sectioned else []
     if matches:
         last = matches[-1]
         yield "section", {"section": last.group(1).strip(), "content": mask_case_uid_in_text(full_text[last.end():].strip())}
     elif full_text.strip():
-        # Model didn't use section headers — fall back to one combined section
-        # rather than silently dropping the generated content.
-        yield "section", {"section": "Answer", "content": mask_case_uid_in_text(full_text.strip())}
+        # One section: a style that is not the nine-part brief, or a model that
+        # did not use the section headers — never silently dropped content.
+        yield "section", {"section": _SINGLE_SECTION, "content": mask_case_uid_in_text(full_text.strip())}
 
     yield "done", {"status": "complete"}
 

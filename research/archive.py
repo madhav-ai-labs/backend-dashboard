@@ -406,12 +406,12 @@ def summary(
             "provenance": prov,
         }
         if include_content:
-            from Backend.utils.sanitize import mask_case_uid_in_text, remove_case_uid_recursive
+            from Backend.utils.sanitize import mask_case_uid_in_text, mask_case_uids
 
             entry_out["analysis"] = {
                 "answer": mask_case_uid_in_text(current.get("answer") or ""),
-                "evidence": remove_case_uid_recursive(current.get("evidence") or []),
-                "verification": remove_case_uid_recursive(current.get("verification")),
+                "evidence": mask_case_uids(current.get("evidence") or []),
+                "verification": mask_case_uids(current.get("verification")),
             }
         presets.append(entry_out)
     return {"case_uid": case_uid, "source_version": (current_source or {}).get("version_no"), "presets": presets}

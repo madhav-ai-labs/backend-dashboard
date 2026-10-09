@@ -151,8 +151,11 @@ try:
     check("with its evidence, anchors intact",
           any(isinstance(e.get("paragraph_id"), str) for e in second["evidence"]),
           f"{len(second['evidence'])} evidence items")
-    check("no internal case_uid leaks from stored evidence",
-          all("case_uid" not in e for e in second["evidence"]))
+    # Evidence names its judgment, so a cited source can be opened; a UUID never
+    # appears in the words of the answer or of a passage (`utils/sanitize.py`).
+    check("stored evidence says which judgment it is from, and no id appears in prose",
+          all(e.get("case_uid") == str(CASE) for e in second["evidence"])
+          and str(CASE) not in second["answer"] and all(str(CASE) not in (e.get("text") or "") for e in second["evidence"]))
     third = research("key-points")
     check("a third reader also costs nothing", len(model.calls) == before and third["answer"] == first["answer"])
 
@@ -320,8 +323,8 @@ try:
     kp = next(p for p in body["presets"] if p["preset"] == "key-points")
     check("it carries each archived analysis, so a tab renders without its own request",
           bool((kp.get("analysis") or {}).get("answer")) and isinstance(kp["analysis"].get("evidence"), list))
-    check("with no internal case_uid in the carried evidence",
-          all("case_uid" not in e for e in kp["analysis"]["evidence"]))
+    check("with the judgment named on each piece of carried evidence",
+          all(e.get("case_uid") == str(CASE) for e in kp["analysis"]["evidence"]))
     missing_entry = next(p for p in body["presets"] if p["state"] == "missing")
     check("a missing preset carries no analysis", "analysis" not in missing_entry)
     lean = client.get(f"/research/archive/{CASE}", params={"include_content": "false"}).json()

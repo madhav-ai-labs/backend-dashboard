@@ -9,7 +9,7 @@ from Backend.authz import guard
 from Backend.research import archive, source_version
 from Backend.research.presets import PRESET_IDS, PRESETS, resolve as resolve_preset
 from Backend.research.service import UnknownPreset, run_research
-from Backend.utils.sanitize import mask_case_uid_in_text, remove_case_uid_recursive
+from Backend.utils.sanitize import mask_case_uid_in_text, mask_case_uids
 
 router = APIRouter(prefix="/research", tags=["Research Mode"])
 
@@ -209,8 +209,8 @@ def _analysis_payload(row: dict, source: dict) -> dict:
     return {
         "preset": row["preset"],
         "answer": mask_case_uid_in_text(row.get("answer") or ""),
-        "evidence": remove_case_uid_recursive(row.get("evidence") or []),
-        "verification": remove_case_uid_recursive(row.get("verification")),
+        "evidence": mask_case_uids(row.get("evidence") or []),
+        "verification": mask_case_uids(row.get("verification")),
         "provenance": prov,
     }
 
