@@ -47,9 +47,56 @@ check("it also reports that enforcement is on", anon.get("/auth/session").json()
 print("\n[2] Register")
 c = httpx.Client(base_url=BASE, timeout=30.0)
 r = c.post("/auth/register", json={"email": EMAIL, "password": PASSWORD, "full_name": "Auth Check"})
-check("registering returns a session", r.status_code == 200 and r.json().get("authenticated"), r.text[:120])
+registered = r.json() if r.status_code == 200 else {}
+check("registering is accepted, and signs nobody in",
+      r.status_code == 200 and registered.get("authenticated") is False
+      and registered.get("email_verification_required") is True, r.text[:160])
+check("no session cookie is set by registering", "madhav_session" not in c.cookies)
+check("and the answer shows the address only masked", EMAIL not in r.text and "@" in registered.get("email_verification_to", ""))
+
+print("\n[2b] The address has to be confirmed before anything else works")
+
+
+def mailed_code(email: str) -> str:
+    """The confirmation code, read from the outbox it was queued in (this suite shares the server's database)."""
+    import re
+
+    sys.path.insert(0, ".")
+    from Backend.db import fetch_one, init_pool
+
+    init_pool()
+    row = fetch_one("SELECT body FROM outbound_messages WHERE recipient = %s AND kind = 'email_verification' "
+                    "ORDER BY id DESC LIMIT 1", [email]) or {}
+    found = re.search(r"code is (\d{6})", row.get("body") or "")
+    return found.group(1) if found else ""
+
+
+check("with no session, a protected route answers 401", c.get("/workspaces?limit=1").status_code == 401)
+# The password does sign in before the code is returned — to a session that can
+# only return the code.
+early = httpx.Client(base_url=BASE, timeout=30.0)
+r = early.post("/auth/login", json={"email": EMAIL, "password": PASSWORD})
+check("signing in before confirming says the account is waiting on its address",
+      r.status_code == 200 and r.json().get("email_verification_required") is True
+      and r.json().get("email_verified") is False, r.text[:160])
+held = early.get("/workspaces?limit=1")
+check("and that session is refused everything else, with 403",
+      held.status_code == 403 and held.json().get("detail", {}).get("code") == "email_unverified", held.text[:120])
+check("it can sign out", early.post("/auth/logout").json().get("signed_out") is True)
+
+code = mailed_code(EMAIL)
+check("a code was queued to the address", len(code) == 6)
+wrong = f"{(int(code or 0) + 1) % 1_000_000:06d}"
+r = c.post("/auth/email/verify", json={"code": wrong, "email": EMAIL})
+check("a wrong code is refused, and starts no session", r.status_code == 400 and "madhav_session" not in c.cookies)
+check("a code for an address with no account is refused in the same words",
+      anon.post("/auth/email/verify", json={"code": wrong, "email": "nobody-" + EMAIL}).json() == r.json())
+confirmed = c.post("/auth/email/verify", json={"code": code, "email": EMAIL})
+check("the right one confirms the address and signs in",
+      confirmed.status_code == 200 and confirmed.json().get("email_verified") is True
+      and confirmed.json().get("authenticated") is True, confirmed.text[:160])
 check("the token comes back as a cookie, not in the body", "madhav_session" in c.cookies)
-check("and the body never contains the token", "madhav_session" not in r.text)
+check("and the body never contains the token", "madhav_session" not in confirmed.text)
 check("the protected route now works", c.get("/workspaces?limit=1").status_code == 200)
 check("/auth/session names the user", c.get("/auth/session").json().get("email") == EMAIL)
 ctxs = c.get("/contexts").json()
@@ -59,8 +106,12 @@ check("and is a member of nothing else (never the dev organization)",
       c.get("/organizations/members").json()["results"][0]["email"] == EMAIL
       and len(c.get("/organizations/members").json()["results"]) == 1)
 check("it sees none of anyone else's matters", c.get("/workspaces").json()["results"] == [])
-check("a duplicate registration is refused",
-      anon.post("/auth/register", json={"email": EMAIL, "password": PASSWORD, "full_name": "x"}).status_code == 409)
+again = anon.post("/auth/register", json={"email": EMAIL, "password": "Another-pass-456", "full_name": "x"})
+check("registering the same address again is answered exactly as the first time, so it says nothing",
+      again.status_code == 200 and again.json() == registered and "madhav_session" not in anon.cookies, again.text[:160])
+check("and changes nothing: the first password still signs in, the second does not",
+      httpx.post(BASE + "/auth/login", json={"email": EMAIL, "password": PASSWORD}, timeout=30.0).status_code == 200
+      and httpx.post(BASE + "/auth/login", json={"email": EMAIL, "password": "Another-pass-456"}, timeout=30.0).status_code == 401)
 check("a weak password is refused",
       anon.post("/auth/register", json={"email": "w-" + EMAIL, "password": "short", "full_name": "x"}).status_code == 400)
 check("a malformed email is refused",
@@ -77,9 +128,11 @@ check("the wrong password is refused", s.post("/auth/login", json={"email": EMAI
 r = s.post("/auth/login", json={"email": EMAIL, "password": "wrong"})
 check("an unknown account gives the same answer, so accounts cannot be enumerated",
       s.post("/auth/login", json={"email": "nobody@madhav-check.local", "password": "wrong"}).json()["detail"] == r.json()["detail"])
+before = len(c.get("/account/sessions").json()["results"])
 r = s.post("/auth/login", json={"email": EMAIL, "password": PASSWORD})
 check("the right password signs in", r.json().get("authenticated") is True)
-check("a second session is issued alongside the first", len(c.get("/account/sessions").json()["results"]) == 2)
+check("a new session is issued alongside the others",
+      len(c.get("/account/sessions").json()["results"]) == before + 1, before)
 
 print("\n[5] Two-factor")
 secret = c.post("/account/2fa/enrol").json()["secret"]
@@ -157,7 +210,14 @@ execute("DELETE FROM auth_sessions WHERE user_id IN (SELECT id FROM app_users WH
 execute("DELETE FROM user_credentials WHERE user_id IN (SELECT id FROM app_users WHERE email = %s)", [EMAIL])
 execute("DELETE FROM user_profiles WHERE user_id IN (SELECT id FROM app_users WHERE email = %s)", [EMAIL])
 execute("DELETE FROM user_preferences WHERE user_id IN (SELECT id FROM app_users WHERE email = %s)", [EMAIL])
+execute("DELETE FROM email_verifications WHERE user_id IN (SELECT id FROM app_users WHERE email = %s)", [EMAIL])
+execute("DELETE FROM outbound_messages WHERE recipient = %s", [EMAIL])
+from Backend.auth import throttle  # noqa: E402
 from Backend.db import db_cursor  # noqa: E402
+
+# Sign-in attempts against addresses with no account are counted too, by key.
+execute("DELETE FROM login_throttle WHERE key_hash = ANY(%s)",
+        [[throttle._key("nobody@madhav-check.local"), throttle._key("nobody-" + EMAIL)]])
 
 with db_cursor(commit=True) as cur:
     cur.execute("SET LOCAL madhav.audit_maintenance = 'on'")
