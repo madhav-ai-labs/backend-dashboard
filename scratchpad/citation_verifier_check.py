@@ -74,6 +74,15 @@ try:
     quotes = cv.quotations_in('The Court said "the existence of the power to arrest is one thing" and called it '
                               '"routine". It added “the justification for the exercise of it is quite another”.')
     s.check("a quoted passage is read, straight or curly; a quoted word is not", len(quotes) == 2, quotes)
+    # A short quoted term between two quotations, all in straight quotes. The
+    # term's closing mark used to be read as an opening one, so the prose up to
+    # the next quotation was "quoted" — and, not being in any source, made a
+    # sound answer unverified. Found by a real model's answer, not by a test.
+    paired = cv.quotations_in('It is "bail sought in anticipation of an arrest" and needs a "special case" for the '
+                              'exercise of the power to grant it, which the Court called "an extraordinary remedy '
+                              'to be used with care".')
+    s.check("the words between two quotations are not themselves a quotation",
+            paired == ["bail sought in anticipation of an arrest", "an extraordinary remedy to be used with care"], paired)
 
     s.section("an answer that says only what its sources say")
     good = ('The Court held that an arrest is not automatic merely because an offence is non-bailable [E1]. '

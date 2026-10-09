@@ -85,7 +85,13 @@ _CITATIONS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\d{4}\s*(?:Cri\.?\s*L\.?\s*J\.?|CriLJ)\s*\d{1,5}"),                       # 2019 Cri LJ 123
 )
 
-_QUOTED = re.compile(r"[\"“]([^\"“”]{20,1200})[\"”]")
+#: Every quoted span, however short. The length test is applied afterwards
+#: (`quotations_in`), not here: a pattern that refuses a short quotation at its
+#: opening mark goes on to treat its *closing* mark as an opening one, and then
+#: reads the prose between two quotations as if it were a quotation.
+_QUOTED = re.compile(r"[\"“]([^\"“”]{1,1200})[\"”]")
+#: A quoted span shorter than this is a term or a name, not a passage.
+MIN_QUOTE_CHARS = 20
 
 #: Words that say nothing about which case is meant.
 _GENERIC = frozenset("""
@@ -199,7 +205,8 @@ def citations_in(text: str) -> list[str]:
 
 
 def quotations_in(text: str) -> list[str]:
-    return [q.strip() for q in _QUOTED.findall(text or "") if len(_words(q)) >= MIN_QUOTE_WORDS]
+    return [q.strip() for q in _QUOTED.findall(text or "")
+            if len(q) >= MIN_QUOTE_CHARS and len(_words(q)) >= MIN_QUOTE_WORDS]
 
 
 # ---------------------------------------------------------------------------
