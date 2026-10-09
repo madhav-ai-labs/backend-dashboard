@@ -18,9 +18,14 @@ def boolean_search(query: str, filters: SearchFilters | None = None, limit: int 
     """One boolean search over cases and paragraphs.
 
     Unlike the research search, this is genuinely ONE statement: the union of
-    `case_hits` and `para_hits` is issued once, and the whole of a broad query's
-    ~116 s is spent inside it. So there are only three phases, and the middle one
-    is the entire search.
+    `case_hits` and `para_hits` is issued once, and all of the search's time is
+    spent inside it. So there are only three phases, and the middle one is the
+    entire search.
+
+    Both halves match and rank on the stored, indexed vector columns
+    (`case_search_vector`, `search_vector`). Matching an inline
+    `to_tsvector(...)` instead returns the same rows without the index, and was
+    what made a broad query take ~116 s; the broadest single term is now ~12 s.
 
     That has a consequence worth stating where it is visible: a caller passing
     `JobContext.stage` as `on_phase` gets cancellation points either side of the
@@ -53,7 +58,7 @@ def boolean_search(query: str, filters: SearchFilters | None = None, limit: int 
     try:
         rows = fetch_all(
             f"""
-        WITH q AS (SELECT to_tsquery('english', %s) AS tsq),
+        WITH q AS (SELECT to_tsquery('english', immutable_unaccent(%s)) AS tsq),
         case_hits AS (
             SELECT
                 c.id AS case_id,
@@ -69,14 +74,14 @@ def boolean_search(query: str, filters: SearchFilters | None = None, limit: int 
                 c.acts,
                 c.sections,
                 c.judges,
-                ts_rank_cd(to_tsvector('english', concat_ws(' ', c.case_title, c.petitioner, c.respondent, c.summary, c.primary_citation, c.neutral_citation)), q.tsq)::float AS score,
+                ts_rank_cd(c.case_search_vector, q.tsq)::float AS score,
                 'boolean_case' AS match_type,
                 c.summary AS snippet,
                 NULL::bigint AS paragraph_id,
                 NULL::int AS paragraph_number,
                 NULL::int AS page_number
             FROM legal_cases c, q
-            WHERE to_tsvector('english', concat_ws(' ', c.case_title, c.petitioner, c.respondent, c.summary, c.primary_citation, c.neutral_citation)) @@ q.tsq
+            WHERE c.case_search_vector @@ q.tsq
             {case_filter_sql}
         ),
         para_hits AS (
@@ -94,15 +99,15 @@ def boolean_search(query: str, filters: SearchFilters | None = None, limit: int 
                 c.acts,
                 c.sections,
                 c.judges,
-                (ts_rank_cd(to_tsvector('english', COALESCE(p.clean_text, p.para_text, '')), q.tsq) + COALESCE(p.importance_score,0) * 0.12)::float AS score,
+                (ts_rank_cd(p.search_vector, q.tsq) + COALESCE(p.importance_score,0) * 0.12)::float AS score,
                 'boolean_paragraph' AS match_type,
-                p.para_text AS snippet,
+                left(p.para_text, 4000) AS snippet,
                 p.id AS paragraph_id,
                 p.paragraph_number,
                 p.page_number
             FROM legal_paragraphs p
             JOIN legal_cases c ON c.id = p.case_id, q
-            WHERE to_tsvector('english', COALESCE(p.clean_text, p.para_text, '')) @@ q.tsq
+            WHERE p.search_vector @@ q.tsq
             {para_filter_sql}
         )
         SELECT * FROM (
@@ -110,7 +115,7 @@ def boolean_search(query: str, filters: SearchFilters | None = None, limit: int 
             UNION ALL
             SELECT * FROM para_hits
         ) hits
-        ORDER BY score DESC NULLS LAST, judgment_year DESC NULLS LAST
+        ORDER BY score DESC NULLS LAST, judgment_year DESC NULLS LAST, case_id, paragraph_id NULLS FIRST
         LIMIT %s OFFSET %s
         """,
             [tsquery, *case_filter_params, *para_filter_params, limit, offset],

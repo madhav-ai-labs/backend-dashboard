@@ -131,7 +131,7 @@ times out. A client should not present Stop on a boolean search as immediate.
 
 ### Performance
 
-A broad single-term query over the whole corpus was measured at about 116 seconds in October 2026.
+A single term that most of the corpus contains ("court") takes about 12 seconds; an ordinary query is under a second. Before boolean search matched on the stored, indexed vector columns (9 October 2026) a broad query was measured at about 116 seconds.
 All of that is the `searching` statement.
 
 ---

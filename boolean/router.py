@@ -27,9 +27,10 @@ def perform_boolean_search(request: BooleanSearchRequest, on_phase=None) -> dict
 
 @router.post("/search")
 def search_boolean(request: BooleanSearchRequest, http_request: Request = None):
-    """Boolean search over the corpus — measured at ~116 s on a broad query, so it
-    runs as a HEAVY job: a heavy database slot, a statement timeout, and admission
-    that refuses before the connection pool is exhausted."""
+    """Boolean search over the corpus. Seconds at most since it uses the corpus's
+    indexed vector columns, but still a HEAVY job: a heavy database slot, a
+    statement timeout, and admission that refuses before the connection pool is
+    exhausted — a term most of the corpus contains ranks most of the corpus."""
     from Backend.orchestration import request_manager as rm
 
     if not rm.enforced():
