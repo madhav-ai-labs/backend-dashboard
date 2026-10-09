@@ -14,6 +14,10 @@ changing one needs no release. `0` switches that step off. Housekeeping runs eve
 | Data | Kept for | Setting | Mechanism |
 |---|---|---|---|
 | A deleted matter, document, draft, session or calendar entry | Hidden at once; removed after 30 days | `retention.grace_days.default`, or `retention.grace_days.org.<id>` for one workspace | `retention/deletion.py`: a tracked request, a recorded step per store, a tombstone kept |
+| A deleted account | Closed at once; removed after 30 days, with the Personal workspace, profile, photo, sign-in details and the records naming the person. Signing in before then restores it | The same grace-period settings, read for the Personal workspace | `account/deletion.py`: a tracked request, a recorded step per store. The account row is kept, emptied |
+| An account that never confirmed its address | 7 days | `auth.unverified_account_days` | Removed the same way, with no further waiting. Registering the address again removes it sooner |
+| A confirmation code | 15 minutes, or five wrong guesses | — | The stored hash is removed; a new code replaces the old |
+| A count of failed sign-ins against an address with no account (`login_throttle`) | 1 day after the last attempt | — | Pruned by housekeeping. Holds a keyed hash of the address, never the address |
 | Job records: what a job was asked, what it produced, the frames it streamed (failed and dead-lettered jobs included) | 30 days after the job finished; the row and its counts are kept | `retention.job_records_days` | Emptied, not deleted |
 | The search log: what was searched, by which workspace | 180 days | `retention.search_events_days` | Deleted |
 | Sent email in the outbox (invitation links, one-time codes, notices) | 30 days after sending | `retention.outbound_messages_days` | Deleted. Unsent mail is kept until sent |
@@ -36,15 +40,15 @@ A retention period has not been decided for any of these, and nothing removes th
 | Data | What accumulates | Who decides |
 |---|---|---|
 | The audit stream (`audit_events`, and the older `audit_logs`) | Every audited action, indefinitely | UNASSIGNED |
-| Sessions (`auth_sessions`) | Expired and revoked rows: IP address and user agent | UNASSIGNED |
+| Sessions (`auth_sessions`) | Expired and revoked rows of a live account: IP address and user agent. (Removed when the account is erased.) | UNASSIGNED |
 | External sharing records | Recipients' email addresses, expired links, used codes | UNASSIGNED |
 | Invitations | Invited addresses after acceptance or expiry | UNASSIGNED |
 | Notifications | Titles of items, until the item itself is purged | UNASSIGNED |
 | Billing records | Subscriptions, payments, provider events | Finance and counsel — UNASSIGNED |
 | Enterprise enquiries and contracts | Contact details and terms | UNASSIGNED |
 | Support access records | Who was granted access to which workspace, and every read | UNASSIGNED |
-| Research loader events | That a workspace opened a judgment's analysis | UNASSIGNED |
-| Closed accounts | The account row, marked deleted (see below) | UNASSIGNED |
+| Research loader events | That a workspace opened a judgment's analysis. (A person's are removed when their account is erased.) | UNASSIGNED |
+| What is kept of an erased account | The emptied account row, the record of which notices it accepted, its payment records, and the audit stream | UNASSIGNED |
 
 ## What is not in these repositories
 
@@ -56,8 +60,9 @@ A retention period has not been decided for any of these, and nothing removes th
 
 ## Known mismatches between what is said and what is done
 
-- **Closing an account.** The dialog describes deletion. The backend marks the account deleted and ends
-  its sessions; the account row and everything the person created remain. Open by decision; recorded as
-  DP-009 and POLICY-005 in the control register.
+- **Accounts closed before closing meant deleting.** Closing an account used to mark it deleted and keep
+  everything. It now removes it (`account/deletion.py`), and the dialog says exactly what. Accounts closed
+  under the old behaviour are still in that state: `scripts/erase_closed_accounts.py` lists them (a dry
+  run) and, with `--apply`, finishes the job.
 - **Anything a notice promises.** No privacy notice or terms have been published, so nothing has been
   promised yet. When they are written, each period they state must be one of the rows above.

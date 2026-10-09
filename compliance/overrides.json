@@ -85,12 +85,14 @@
   },
   "EX-008": {
    "state": "partial",
-   "note": "No secret is in a tracked file (a scanner checks), and the frontend carries no secret. Open: the database password that was once committed in .env.example is still in git history and has not been confirmed rotated; the scanner is not yet run by a hook or a CI job.",
+   "note": "No secret is in a tracked file (a scanner checks) and the frontend carries no secret. A rotation script exists and is tested; it changes nothing until an operator runs it with --apply. OPEN: the database password that was committed in .env.example is still the one in use and is in pushed history. It has to be rotated (compliance/credential_rotation.md). The scanner is not yet run by a hook or CI.",
    "control": [
-    "Backend/scripts/check_secrets.py"
+    "Backend/scripts/check_secrets.py",
+    "Backend/scripts/rotate_db_password.py"
    ],
    "suite": [
-    "Frontend/scratchpad/security-check.mjs"
+    "Frontend/scratchpad/security-check.mjs",
+    "Backend/scratchpad/rotate_db_password_check.py"
    ],
    "owner": "unassigned"
   },
@@ -295,26 +297,32 @@
   },
   "DP-008": {
    "state": "partial",
-   "note": "Every store in this codebase is covered by the deletion walk. Backups and any copy held by an outside service are not reachable from here.",
-   "control": [
-    "Backend/retention/deletion.py"
-   ],
-   "suite": [
-    "Backend/scratchpad/deletion_graph_check.py"
-   ]
-  },
-  "DP-009": {
-   "state": "partial",
-   "note": "Deleting a matter says what happens: hidden now, removable after a date, restorable until then. OPEN BY DECISION: closing an account only marks it deleted, while the dialog describes deletion.",
+   "note": "Every store in this codebase is covered by the deletion walk, for a matter and for a whole account (Personal workspace, profile, sign-in records, the records naming the person). Backups and any copy held by an outside service are not reachable from here.",
    "control": [
     "Backend/retention/deletion.py",
-    "Frontend/components/workspace/useMatterMenu.tsx"
+    "Backend/account/deletion.py"
    ],
    "suite": [
     "Backend/scratchpad/deletion_graph_check.py",
-    "Frontend/scratchpad/menu-check.mjs"
+    "Backend/scratchpad/account_deletion_check.py"
+   ]
+  },
+  "DP-009": {
+   "state": "implemented",
+   "note": "Deleting a matter or an account says what will happen, read from the server for that item: hidden or closed now, removed after a stated date, restorable until then. Both then do exactly that, and a refused delete looks refused.",
+   "control": [
+    "Backend/retention/deletion.py",
+    "Frontend/components/workspace/useMatterMenu.tsx",
+    "Backend/account/deletion.py",
+    "Frontend/components/settings/DeleteAccountDialog.tsx"
    ],
-   "owner": "unassigned"
+   "suite": [
+    "Backend/scratchpad/deletion_graph_check.py",
+    "Frontend/scratchpad/menu-check.mjs",
+    "Backend/scratchpad/account_deletion_check.py",
+    "Frontend/scratchpad/account-lifecycle-ui-check.mjs",
+    "Frontend/scratchpad/account-blockers-ui-check.mjs"
+   ]
   },
   "DP-010": {
    "state": "implemented",
@@ -458,7 +466,9 @@
     "Backend/security/models.py"
    ],
    "suite": [
-    "Backend/scratchpad/access_controls_check.py"
+    "Backend/scratchpad/access_controls_check.py",
+    "Backend/scratchpad/account_deletion_check.py",
+    "Backend/scratchpad/email_verification_check.py"
    ]
   },
   "SEC-004": {
@@ -1206,13 +1216,20 @@
   },
   "API-006": {
    "state": "implemented",
-   "note": "A missing item and a forbidden one answer alike; a wrong password and an unknown account answer alike.",
+   "note": "A missing item and a forbidden one answer alike. A wrong password and an unknown account answer alike, take the same time, and lock out alike (auth/throttle.py). Registering an address that already has an account answers exactly as a new one does and signs nobody in; the holder is told. Returning or re-requesting a code without a session has one answer whatever the cause. Changing to an address someone else holds looks like any other pending change and can never be completed. An invitation shows a masked address. There is no password-reset route. CONDITION: this holds while EMAIL_VERIFICATION_REQUIRED is on (the default, with a startup warning when it is off); with it off, registration answers 409 for a taken address, because a new account is then signed in on the spot and no answer could hide it.",
    "control": [
     "Backend/authz/guard.py",
-    "Backend/auth/router.py"
+    "Backend/auth/router.py",
+    "Backend/auth/throttle.py",
+    "Backend/auth/email_verification.py",
+    "Backend/account/service.py"
    ],
    "suite": [
-    "Backend/scratchpad/authz_api_check.py"
+    "Backend/scratchpad/authz_api_check.py",
+    "Backend/scratchpad/enumeration_check.py",
+    "Backend/scratchpad/email_verification_check.py",
+    "Frontend/scratchpad/auth-ui-check.mjs",
+    "Frontend/scratchpad/account-lifecycle-ui-check.mjs"
    ]
   },
   "API-007": {
@@ -1857,12 +1874,15 @@
   },
   "SECRET-002": {
    "state": "partial",
-   "note": ".env is ignored and .env.example holds placeholders. OPEN: an earlier commit of .env.example held a real database password, which is still in history.",
+   "note": ".env and every .env.* are ignored and .env.example holds placeholders (a suite checks both). OPEN: an earlier commit of .env.example held a real database password, which stays in history; rotating it is what makes that copy useless.",
    "control": [
     "Backend/.gitignore",
-    "Backend/scripts/check_secrets.py"
+    "Backend/scripts/check_secrets.py",
+    "Backend/scripts/rotate_db_password.py"
    ],
-   "suite": [],
+   "suite": [
+    "Backend/scratchpad/rotate_db_password_check.py"
+   ],
    "owner": "unassigned"
   },
   "SECRET-003": {
@@ -1883,19 +1903,28 @@
    "owner": "unassigned"
   },
   "SECRET-005": {
-   "state": "gap",
-   "note": "The database password exposed in git history has not been confirmed rotated.",
-   "control": [],
-   "suite": [],
+   "state": "partial",
+   "note": "A tested script rotates the database password without displaying it, rolls back if anything fails, and finishes or undoes an interrupted run. It has been run for real against a separate, disposable PostgreSQL instance (apply, apply again, both recovery paths, old password refused, the backend restarted on the new one). OPEN: it has not been run against the real role. The password that was committed is still the one in use until an operator runs it.",
+   "control": [
+    "Backend/scripts/rotate_db_password.py",
+    "Backend/compliance/credential_rotation.md"
+   ],
+   "suite": [
+    "Backend/scratchpad/rotate_db_password_check.py"
+   ],
    "owner": "unassigned"
   },
   "SECRET-006": {
    "state": "partial",
-   "note": "The runbook says how to end sessions and remove staff. Rotating infrastructure credentials is not written down.",
+   "note": "Written down for sessions and staff (incident/RUNBOOK.md) and for the database credential (credential_rotation.md, with a script and a recovery path). Payment, mail and model-provider keys are rotated at the provider by hand; that is stated, not automated.",
    "control": [
-    "Backend/compliance/incident/RUNBOOK.md"
+    "Backend/compliance/incident/RUNBOOK.md",
+    "Backend/scripts/rotate_db_password.py",
+    "Backend/compliance/credential_rotation.md"
    ],
-   "suite": [],
+   "suite": [
+    "Backend/scratchpad/rotate_db_password_check.py"
+   ],
    "owner": "unassigned"
   },
   "CI-001": {
@@ -2021,17 +2050,19 @@
   },
   "ID-001": {
    "state": "implemented",
-   "note": "One internal identity per account; an email address is unique whatever its case.",
+   "note": "One internal identity per account; an email address is unique whatever its case, and belongs to the account that confirmed it.",
    "control": [
-    "Backend/auth/router.py"
+    "Backend/auth/router.py",
+    "Backend/auth/email_verification.py"
    ],
    "suite": [
-    "Backend/scratchpad/web_hardening_check.py"
+    "Backend/scratchpad/web_hardening_check.py",
+    "Backend/scratchpad/email_verification_check.py"
    ]
   },
   "ID-002": {
    "state": "partial",
-   "note": "Addresses are compared case-insensitively and nothing is merged by guesswork. Provider aliases and plus-addresses are treated as different addresses.",
+   "note": "Addresses are compared case-insensitively and nothing is merged by guesswork. Provider aliases and plus-addresses are treated as different addresses, each confirmed on its own.",
    "control": [
     "Backend/auth/router.py"
    ],
@@ -2040,13 +2071,20 @@
    ]
   },
   "ID-003": {
-   "state": "gap",
-   "note": "An email address is never verified when an account is registered, so registering proves nothing about who holds it. Joining a workspace still needs an invitation token sent to that address.",
+   "state": "implemented",
+   "note": "A new account must return a code mailed to its address before it can do anything else; a changed address takes effect only once the new one is confirmed; an address nobody confirmed is released. Deleting an account frees its address, and a later registration under it is a new account with no link to the old one's data.",
    "control": [
-    "Backend/auth/router.py"
+    "Backend/auth/router.py",
+    "Backend/auth/email_verification.py",
+    "Backend/auth/middleware.py",
+    "Backend/account/deletion.py"
    ],
-   "suite": [],
-   "owner": "unassigned"
+   "suite": [
+    "Backend/scratchpad/email_verification_check.py",
+    "Backend/scratchpad/account_deletion_check.py",
+    "Frontend/scratchpad/auth-ui-check.mjs",
+    "Frontend/scratchpad/account-blockers-ui-check.mjs"
+   ]
   },
   "ID-004": {
    "state": "not_applicable",
@@ -2057,12 +2095,14 @@
   },
   "ID-005": {
    "state": "implemented",
-   "note": "Changing a password ends every other session.",
+   "note": "Changing a password ends every other session, and so does changing the sign-in address.",
    "control": [
-    "Backend/account/router.py"
+    "Backend/account/router.py",
+    "Backend/auth/email_verification.py"
    ],
    "suite": [
-    "Backend/scratchpad/web_hardening_check.py"
+    "Backend/scratchpad/web_hardening_check.py",
+    "Backend/scratchpad/email_verification_check.py"
    ]
   },
   "ID-006": {
@@ -2102,32 +2142,36 @@
   },
   "ID-010": {
    "state": "implemented",
-   "note": "An invitation is bound to its address and expires.",
+   "note": "An invitation is bound to its address and expires. Only the account registered under that address can accept it.",
    "control": [
     "Backend/authz/admin.py"
    ],
    "suite": [
-    "Backend/scratchpad/authz_api_check.py"
+    "Backend/scratchpad/authz_api_check.py",
+    "Backend/scratchpad/email_verification_check.py"
    ]
   },
   "ID-011": {
    "state": "implemented",
-   "note": "Accepting one means signing in as the invited address.",
+   "note": "Accepting one means signing in as the invited address; a forwarded link does nothing for another account.",
    "control": [
     "Backend/authz/admin.py"
    ],
    "suite": [
-    "Backend/scratchpad/authz_api_check.py"
+    "Backend/scratchpad/authz_api_check.py",
+    "Backend/scratchpad/email_verification_check.py"
    ]
   },
   "ID-012": {
    "state": "implemented",
-   "note": "Membership is read on every request.",
+   "note": "Membership is read on every request. Deleting an account ends every session at once and, when it is removed, every membership.",
    "control": [
-    "Backend/authz/principal.py"
+    "Backend/authz/principal.py",
+    "Backend/account/deletion.py"
    ],
    "suite": [
-    "Backend/scratchpad/authz_offboarding_check.py"
+    "Backend/scratchpad/authz_offboarding_check.py",
+    "Backend/scratchpad/account_deletion_check.py"
    ]
   },
   "ID-013": {
@@ -4342,13 +4386,18 @@
    "owner": "unassigned"
   },
   "POLICY-005": {
-   "state": "partial",
-   "note": "Matter deletion does what its dialog says. Account deletion does not: OPEN BY DECISION.",
+   "state": "implemented",
+   "note": "The matter and account delete dialogs state what the server does, and suites compare the two. No notice is published yet; when one is, any period it states must match retention_matrix.md.",
    "control": [
-    "Backend/retention/deletion.py"
+    "Backend/retention/deletion.py",
+    "Backend/account/deletion.py",
+    "Frontend/components/settings/DeleteAccountDialog.tsx"
    ],
    "suite": [
-    "Backend/scratchpad/deletion_graph_check.py"
+    "Backend/scratchpad/deletion_graph_check.py",
+    "Backend/scratchpad/account_deletion_check.py",
+    "Frontend/scratchpad/account-lifecycle-ui-check.mjs",
+    "Frontend/scratchpad/account-blockers-ui-check.mjs"
    ]
   },
   "POLICY-006": {
