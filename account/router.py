@@ -3,9 +3,9 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, File, HTTPException, UploadFile
+from fastapi import APIRouter, Body, File, HTTPException, UploadFile
 from fastapi.responses import FileResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from Backend.account import service
 from Backend.auth import credentials, events as auth_events, sessions
@@ -47,6 +47,13 @@ class CodeBody(StrictModel):
 
 class PasswordBody(StrictModel):
     password: str
+
+
+class CloseAccount(StrictModel):
+    # Asked for again, when the account has one: a session left open is not
+    # enough to delete an account.
+    password: Optional[str] = Field(default=None, max_length=1000)
+    reason: Optional[str] = Field(default=None, max_length=500)
 
 
 # -- Profile ----------------------------------------------------------------
@@ -226,6 +233,28 @@ def export():
     return service.export_account()
 
 
+@router.get("/deletion")
+def deletion_preview():
+    """What deleting the account would remove, what would stay, and anything in the way."""
+    return service.deletion_preview()
+
+
+@router.delete("/email-change")
+def cancel_email_change():
+    """Withdraw a new address that has not been confirmed yet. The account keeps the one it has."""
+    from Backend.auth import email_verification
+
+    return {"withdrawn": email_verification.cancel_change(int(get_current_context()["user_id"]))}
+
+
 @router.delete("")
-def close():
-    return service.close_account()
+def close(payload: Optional[CloseAccount] = Body(default=None)):
+    """Delete the account. Closed at once; removed, with the Personal workspace, after the grace period."""
+    from Backend.account.deletion import AccountDeletionError
+
+    body = payload or CloseAccount()
+    try:
+        return service.close_account(password=body.password, reason=body.reason or "")
+    except AccountDeletionError as exc:
+        raise HTTPException(status_code=exc.status, detail={"code": exc.code, "message": exc.message,
+                                                            "blockers": exc.blockers})

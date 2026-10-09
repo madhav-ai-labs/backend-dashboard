@@ -7,19 +7,26 @@ this, `retention.sweep()` and `exports.sweep()` existed and were called by
 nothing, finished jobs kept the text they were given and the text they produced
 for ever, and the search query log only grew.
 
-One pass does six things, each on its own so that one failing does not stop
-the rest:
+One pass does nine things, each on its own so that one failing does not stop
+the rest (the ninth, not numbered below: counters of failed sign-ins against
+addresses that have no account are dropped a day after they went quiet):
 
 1. **Due deletion requests** (`retention/deletion.execute_due`) — a matter
    deleted thirty days ago is actually removed, from every store.
-2. **The retention sweep** — items marked before deletion requests existed.
-3. **Expired exports** — the file leaves the disk when its link expires.
-4. **Old job records** — a job that finished more than
+2. **Due account deletions** (`account/deletion.execute_due`) — an account
+   closed thirty days ago is removed: its Personal workspace, its sign-in
+   details, its profile and the records naming it.
+3. **Unconfirmed accounts** — an account registered more than
+   `auth.unverified_account_days` ago (7) that never returned its code is
+   removed, so the address is free for whoever really holds it.
+4. **The retention sweep** — items marked before deletion requests existed.
+5. **Expired exports** — the file leaves the disk when its link expires.
+6. **Old job records** — a job that finished more than
    `retention.job_records_days` ago (30) is emptied of its payload, result and
    stream frames. The row stays: counts and provenance do not need the text.
-5. **Old search events** — query-log rows tied to a workspace and older than
+7. **Old search events** — query-log rows tied to a workspace and older than
    `retention.search_events_days` (180) are deleted.
-6. **Delivered mail** — outbox rows that were sent more than
+8. **Delivered mail** — outbox rows that were sent more than
    `retention.outbound_messages_days` ago (30) are deleted. Unsent ones stay.
 
 The windows are platform settings, read each pass, and `0` switches that step
@@ -50,6 +57,38 @@ def _due_deletions() -> dict[str, Any]:
     from Backend.retention import deletion
 
     return deletion.execute_due(limit=100)
+
+
+def _due_accounts() -> dict[str, Any]:
+    """Accounts whose grace period has ended: removed, store by store."""
+    from Backend.account import deletion
+
+    return deletion.execute_due(limit=50)
+
+
+def _unconfirmed_accounts() -> dict[str, Any]:
+    """Accounts registered and never confirmed: removed, so the address is free again."""
+    from Backend.account import deletion
+    from Backend.auth import email_verification
+
+    days = platform_settings.get_int("auth.unverified_account_days", email_verification.DEFAULT_UNVERIFIED_DAYS)
+    removed = failed = 0
+    for user_id in email_verification.stale_unverified(days):
+        try:
+            done = deletion.erase_now(user_id, reason="registration was never confirmed")["state"] == "completed"
+        except Exception as exc:  # noqa: BLE001  (one account must not stop the pass)
+            log.error("removing unconfirmed account %s failed: %s", user_id, type(exc).__name__)
+            done = False
+        removed += int(done)
+        failed += int(not done)
+    return {"window_days": days, "accounts_removed": removed, "failed": failed}
+
+
+def _login_throttle() -> dict[str, Any]:
+    """Counters for sign-in attempts against addresses with no account, a day after they went quiet."""
+    from Backend.auth import throttle
+
+    return throttle.prune(days=1)
 
 
 def _retention_sweep() -> dict[str, Any]:
@@ -139,6 +178,11 @@ def prune_outbound_messages(days: int | None = None, *, organization_id: int | N
 
 STEPS: tuple[tuple[str, Callable[[], dict[str, Any]]], ...] = (
     ("deletions", _due_deletions),
+    # After the items: an account's own content is removed by the walk above
+    # when it is due, and by the account's removal when it is not.
+    ("accounts", _due_accounts),
+    ("unconfirmed_accounts", _unconfirmed_accounts),
+    ("login_throttle", _login_throttle),
     ("retention", _retention_sweep),
     ("exports", _expired_exports),
     ("job_records", prune_job_records),

@@ -78,7 +78,52 @@ def get_profile() -> Dict[str, Any]:
     has_avatar = bool(row.get("avatar_path") and Path(row["avatar_path"]).exists())
     row.pop("avatar_path", None)
     row["avatar_url"] = f"/account/avatar/{row['user_uid']}" if has_avatar else None
+    # Whether the address is confirmed, and a new one still waiting on its code.
+    from Backend.auth import email_verification
+
+    state = email_verification.status(int(ctx["user_id"]))
+    row["email_verified"] = state["email_verified"]
+    row["pending_email"] = state["pending_email"]
     return to_jsonable(row)
+
+
+def _change_email(user_id: int, organization_id: int, requested: Any) -> Optional[str]:
+    """Decide what a profile save does with its `email`. Returns the address to
+    write now, or None when nothing is written.
+
+    Where accounts confirm their address, a new one is not written here: a code
+    goes to it and the account keeps the address it has until the code comes
+    back (`auth/email_verification.py`). Otherwise a typo would lock a person
+    out, and a borrowed session could move an account to another mailbox.
+    """
+    from Backend.auth import email_verification
+
+    try:
+        new = email_verification.normalize(requested)
+    except email_verification.VerificationError as exc:
+        raise AccountError(exc.message)
+    current = (fetch_one("SELECT lower(email) AS email FROM app_users WHERE id = %s", [user_id]) or {}).get("email")
+    if new == current:
+        # Not a change. A profile screen saves every field it shows, so this is
+        # the common case, and it must leave a change that is waiting on its
+        # code alone; that is withdrawn explicitly (DELETE /account/email-change).
+        return None
+    taken = email_verification.address_taken(new, except_user=user_id)
+    if not email_verification.enforced():
+        # Written at once, so a taken address cannot be accepted and cannot be
+        # answered any other way. Only where confirmation is switched off.
+        if taken:
+            raise AccountError("That email address is already in use.")
+        return new
+    # An address somebody else holds is answered exactly like a free one: a
+    # change is recorded as waiting on its code. No code is sent, so it can
+    # never complete, and the address's holder is told someone tried. Saying
+    # "already in use" here would let any signed-in person ask, one address at
+    # a time, who has an account.
+    email_verification.start(user_id, new, purpose="change", organization_id=organization_id, deliver=not taken)
+    if taken:
+        email_verification.notify_holder(new, attempt="change")
+    return None
 
 
 def update_profile(patch: Dict[str, Any]) -> Dict[str, Any]:
@@ -89,7 +134,6 @@ def update_profile(patch: Dict[str, Any]) -> Dict[str, Any]:
 
     user_cols = {
         "full_name": patch.get("full_name"),
-        "email": patch.get("email"),
         "phone": patch.get("phone"),
     }
     sets, params = [], []
@@ -97,6 +141,11 @@ def update_profile(patch: Dict[str, Any]) -> Dict[str, Any]:
         if col in patch:
             sets.append(f"{col} = %s")
             params.append(value)
+    if "email" in patch:
+        direct = _change_email(user_id, int(ctx["organization_id"]), patch.get("email"))
+        if direct is not None:
+            sets.append("email = %s")
+            params.append(direct)
     if sets:
         params.append(user_id)
         try:
@@ -317,27 +366,23 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def close_account() -> Dict[str, Any]:
-    """Soft delete: mark the user and revoke every session.
+def deletion_preview() -> Dict[str, Any]:
+    """What deleting this account would remove, keep and wait on. Changes nothing."""
+    from Backend.account import deletion
 
-    Deliberately NOT a cascade. The organisation's matters, documents and drafts
-    may be shared with colleagues, and one person closing their account is not a
-    decision to destroy the firm's files. The row stays so audit history still
-    resolves a name.
+    return deletion.preview(int(get_current_context()["user_id"]))
+
+
+def close_account(*, password: Optional[str] = None, reason: str = "") -> Dict[str, Any]:
+    """Delete the account: closed now, removed after the grace period.
+
+    This used to set one flag and call that deletion. It is now a tracked
+    request that removes the person's Personal workspace, their sign-in
+    details, their profile and the records naming them (`account/deletion.py`).
+    A firm's work stays the firm's: the membership ends, the files do not go.
     """
+    from Backend.account import deletion
+
     ctx = get_current_context()
-    user_id = int(ctx["user_id"])
-    execute("UPDATE app_users SET status = 'deleted', updated_at = NOW() WHERE id = %s", [user_id])
-    execute(
-        "UPDATE auth_sessions SET revoked_at = NOW() WHERE user_id = %s AND revoked_at IS NULL",
-        [user_id],
-    )
-    audit_event(
-        "account.close",
-        "app_user",
-        user_id,
-        organization_id=int(ctx["organization_id"]),
-        user_id=user_id,
-        metadata={"soft_delete": True},
-    )
-    return {"closed": True, "user_uid": ctx.get("user_uid")}
+    outcome = deletion.request(int(ctx["user_id"]), password=password, reason=reason)
+    return {"closed": True, "user_uid": ctx.get("user_uid"), **outcome}
