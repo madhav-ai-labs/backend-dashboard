@@ -354,8 +354,12 @@ def _remove_payload(resource_type: str, resource_id: int, org: int) -> dict[str,
         elif resource_type == "session":
             cur.execute("DELETE FROM workspace_messages WHERE session_id = %s RETURNING id", [resource_id])
             removed["messages"] = len(cur.fetchall())
-            cur.execute("UPDATE workspace_sessions SET title = %s WHERE id = %s",
+            # The title is not all a session says. `metadata` holds what it was
+            # about — the search query as typed, the judgment or draft it
+            # opened — and a study session's question. It goes with the title.
+            cur.execute("UPDATE workspace_sessions SET title = %s, metadata = '{}'::jsonb WHERE id = %s",
                         [_TOMBSTONE_TITLES["session"], resource_id])
+            removed["recorded_subject"] = True
         elif resource_type == "event":
             cur.execute("UPDATE workspace_events SET notes = NULL, location = NULL, title = %s, "
                         "assignees = '[]'::jsonb WHERE id = %s", [_TOMBSTONE_TITLES["event"], resource_id])

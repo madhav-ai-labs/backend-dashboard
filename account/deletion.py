@@ -468,7 +468,44 @@ def _personal_records(row: dict[str, Any], user: dict[str, Any]) -> dict[str, An
         ):
             cur.execute(sql + " RETURNING 1", params)
             out[name] = len(cur.fetchall())
+    out.update(_private_history(uid, org))
     return out
+
+
+def _private_history(uid: int, personal_org: int | None) -> dict[str, int]:
+    """The person's own history kept inside other workspaces.
+
+    A session outside any matter is private to whoever made it, whichever
+    workspace it was made in: the searches someone ran and the judgments they
+    opened while working in a firm are readable by them alone. Those are not
+    the firm's work, and once the account is gone nobody could see them or
+    remove them. They go through the same deletion walk as everything else, so
+    a session a firm has placed under a legal hold is left exactly as it is.
+    (A session *inside* a matter belongs to that matter and stays with it.)
+    """
+    rows = fetch_all(
+        "SELECT id, session_uid::text AS uid, organization_id FROM workspace_sessions "
+        "WHERE user_id = %s AND matter_id IS NULL AND organization_id IS DISTINCT FROM %s "
+        "AND retention_state <> 'deleted' ORDER BY id", [uid, personal_org])
+    now = clock.now()
+    removed = held = 0
+    for item in rows:
+        sid, org = int(item["id"]), int(item["organization_id"])
+        if holds.blocks("session", sid, matter_id=None) is not None:
+            held += 1
+            continue
+        if deletion.open_request("session", sid) is None:
+            with db_cursor(commit=True) as cur:
+                retention._write_state(cur, org, "session", sid, "marked_for_deletion",
+                                       reason="account deleted", purge_after=now, actor=None)
+            deletion.ensure_request("session", sid, item["uid"], org, reason="account deleted", actor=None,
+                                    purge_after=now)
+        request = fetch_one("SELECT id FROM deletion_requests WHERE resource_type = 'session' AND resource_id = %s "
+                            "AND state NOT IN ('completed', 'cancelled') ORDER BY id DESC LIMIT 1", [sid])
+        if request and deletion.execute(int(request["id"]), reason="account deleted",
+                                        force_after=True)["state"] == "completed":
+            removed += 1
+    return {"history_elsewhere": removed, "history_held": held}
 
 
 def _work_records(row: dict[str, Any], user: dict[str, Any]) -> dict[str, Any]:
