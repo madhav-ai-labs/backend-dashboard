@@ -99,6 +99,23 @@ STORES = {
     "search_learning_events": "organization_id = %s",
     "purge_tombstones": "organization_id = %s",
     "deletion_request_steps": "request_id IN (SELECT id FROM deletion_requests WHERE organization_id = %s)",
+    # CaseSpace: what was recorded about the matter, and what was waiting for review.
+    "matter_facts": "organization_id = %s",
+    "matter_fact_resolutions": "organization_id = %s",
+    "matter_proposals": "organization_id = %s",
+    # ...and its people, its records with their earlier versions, and its links.
+    "matter_entities": "organization_id = %s",
+    "matter_records": "organization_id = %s",
+    "matter_record_versions": "record_id IN (SELECT id FROM matter_records WHERE organization_id = %s)",
+    "matter_links": "organization_id = %s",
+    # ...and the research done in it: its questions, runs, saved items, collections and trail.
+    "matter_research_questions": "organization_id = %s",
+    "matter_research_question_versions":
+        "question_id IN (SELECT id FROM matter_research_questions WHERE organization_id = %s)",
+    "matter_research_runs": "organization_id = %s",
+    "matter_research_items": "organization_id = %s",
+    "matter_research_collections": "organization_id = %s",
+    "matter_research_events": "organization_id = %s",
 }
 
 
@@ -165,6 +182,63 @@ try:
     event = fx.event(firm, alice, matter=matter)
     run("UPDATE workspace_events SET title = %s, notes = %s, location = %s WHERE event_uid::text = %s",
         [f"Hearing {SECRET}", f"bring {SECRET}", f"Court 4 {SECRET}", event.uid])
+
+    # What was recorded about the matter (CaseSpace): a value read from the
+    # document with its passage, one a lawyer confirmed, a settled conflict's
+    # explanation, and a proposal still waiting.
+    for status in ("extracted", "user_confirmed"):
+        run("INSERT INTO matter_facts (organization_id, matter_id, field_key, label, value_type, value_text, "
+            "value_norm, status, origin, document_id, page_number, quote, method) "
+            "VALUES (%s, %s, 'allegations', 'Allegations', 'text', %s, %s, %s, 'document', %s, 1, %s, 'model')",
+            [firm.id, matter.id, f"alleged {SECRET} {status}", f"alleged {SECRET} {status}".lower(), status, doc.id,
+             f"passage {SECRET}"])
+    run("INSERT INTO matter_fact_resolutions (organization_id, matter_id, field_key, values_hash, resolution, "
+        "explanation) VALUES (%s, %s, 'allegations', 'h', 'kept_all', %s)", [firm.id, matter.id, f"because {SECRET}"])
+    run("INSERT INTO matter_proposals (organization_id, matter_id, kind, title, payload, origin, document_id, quote) "
+        "VALUES (%s, %s, 'fact', %s, %s, 'document', %s, %s)",
+        [firm.id, matter.id, f"Court: {SECRET}", as_jsonb({"field_key": "court", "value": f"court {SECRET}"}),
+         doc.id, f"passage {SECRET}"])
+    # Its people, its records (one read from the document, with an earlier
+    # version, and a potential contradiction quoting it) and a link.
+    run("INSERT INTO matter_entities (organization_id, matter_id, kind, name, normalized_name, roles, aliases, notes, "
+        "status, origin, method, document_id, quote) VALUES (%s, %s, 'person', %s, %s, '{witness}', %s, %s, "
+        "'suggested', 'document', 'model', %s, %s)",
+        [firm.id, matter.id, f"Witness {SECRET}", f"witness {SECRET}".lower(), [f"W. {SECRET}"], f"notes {SECRET}",
+         doc.id, f"named {SECRET}"])
+    run("INSERT INTO matter_records (organization_id, matter_id, kind, title, body, state, data, status, origin, "
+        "method, document_id, quote) VALUES (%s, %s, 'timeline_event', %s, %s, 'recorded', '{}'::jsonb, 'extracted', "
+        "'document', 'model', %s, %s)",
+        [firm.id, matter.id, f"Event {SECRET}", f"what happened {SECRET}", doc.id, f"passage {SECRET}"])
+    run("INSERT INTO matter_record_versions (record_id, version, title, body, state, data) "
+        "SELECT id, 0, %s, %s, 'recorded', '{}'::jsonb FROM matter_records WHERE matter_id = %s AND kind = 'timeline_event'",
+        [f"Earlier {SECRET}", f"earlier text {SECRET}", matter.id])
+    run("INSERT INTO matter_records (organization_id, matter_id, kind, title, state, data, status, origin, method) "
+        "VALUES (%s, %s, 'contradiction', 'Two sources differ', 'potential', %s, 'suggested', 'system', 'rule')",
+        [firm.id, matter.id, as_jsonb({"dimension": "date", "a": {"value": "1 March", "quote": f"side {SECRET}",
+                                                                  "document_uid": doc.uid},
+                                       "b": {"value": "2 March", "source_label": "A note"}})])
+    run("INSERT INTO matter_links (organization_id, matter_id, from_type, from_uid, to_type, to_uid, relation, note) "
+        "VALUES (%s, %s, 'document', %s, 'field', 'court', 'evidences', %s)",
+        [firm.id, matter.id, doc.uid, f"because {SECRET}"])
+    # The research done in the matter: a question with an adopted position and an earlier version, a
+    # run holding a draft Madhav wrote, a private note, a collection and the trail.
+    run("INSERT INTO matter_research_questions (organization_id, matter_id, question, normalized_question, "
+        "conclusion, conclusion_status, notes) VALUES (%s, %s, %s, %s, %s, 'user_confirmed', %s)",
+        [firm.id, matter.id, f"Whether {SECRET} is entitled to bail?", f"whether {SECRET} bail".lower(),
+         f"position {SECRET}", f"notes {SECRET}"])
+    run("INSERT INTO matter_research_question_versions (question_id, version, question, status, conclusion, "
+        "conclusion_status) SELECT id, 0, %s, 'open', %s, 'provisional' FROM matter_research_questions "
+        "WHERE matter_id = %s", [f"Earlier {SECRET}?", f"earlier position {SECRET}", matter.id])
+    run("INSERT INTO matter_research_runs (organization_id, matter_id, kind, query, result) "
+        "VALUES (%s, %s, 'position', %s, %s)",
+        [firm.id, matter.id, f"query {SECRET}", as_jsonb({"answer": f"draft {SECRET}"})])
+    run("INSERT INTO matter_research_items (organization_id, matter_id, kind, title, note, proposition, visibility) "
+        "VALUES (%s, %s, 'note', %s, %s, %s, 'private')",
+        [firm.id, matter.id, f"Note {SECRET}", f"thought {SECRET}", f"proposition {SECRET}"])
+    run("INSERT INTO matter_research_collections (organization_id, matter_id, name) VALUES (%s, %s, %s)",
+        [firm.id, matter.id, f"Collection {SECRET}"])
+    run("INSERT INTO matter_research_events (organization_id, matter_id, event, detail) "
+        "VALUES (%s, %s, 'searched', %s)", [firm.id, matter.id, as_jsonb({"note": f"trail {SECRET}"})])
 
     # Things written about it, and copies that left.
     run("INSERT INTO resource_comments (organization_id, resource_type, resource_id, author_user_id, body) "
@@ -406,6 +480,20 @@ try:
         "SELECT count(*) AS n FROM orch_jobs WHERE organization_id = %s AND payload ->> 'document_uid' = %s "
         "AND status IN ('created', 'queued', 'running', 'retrying') AND NOT cancel_requested",
         [firm.id, upload_uid])["n"] == 0)
+    s.check("nothing recorded about the matter is left: no value, no settled conflict, no proposal", fetch_one(
+        "SELECT (SELECT count(*) FROM matter_facts WHERE matter_id = %s) + (SELECT count(*) FROM matter_proposals "
+        "WHERE matter_id = %s) + (SELECT count(*) FROM matter_fact_resolutions WHERE matter_id = %s) AS n",
+        [matter.id, matter.id, matter.id])["n"] == 0)
+    s.check("nor a person, a record, an earlier version of one, or a link", fetch_one(
+        "SELECT (SELECT count(*) FROM matter_entities WHERE matter_id = %s) + (SELECT count(*) FROM matter_records "
+        "WHERE matter_id = %s) + (SELECT count(*) FROM matter_links WHERE matter_id = %s) "
+        "+ (SELECT count(*) FROM matter_record_versions v WHERE NOT EXISTS (SELECT 1 FROM matter_records r "
+        "WHERE r.id = v.record_id)) AS n", [matter.id, matter.id, matter.id])["n"] == 0)
+    s.check("nor any of the research done in it: no question, run, saved item, collection or trail", fetch_one(
+        "SELECT (SELECT count(*) FROM matter_research_questions WHERE matter_id = %s) + (SELECT count(*) FROM "
+        "matter_research_runs WHERE matter_id = %s) + (SELECT count(*) FROM matter_research_items WHERE "
+        "matter_id = %s) + (SELECT count(*) FROM matter_research_collections WHERE matter_id = %s) + (SELECT "
+        "count(*) FROM matter_research_events WHERE matter_id = %s) AS n", [matter.id] * 5)["n"] == 0)
     s.check("the marker is in no store at all", where_is(SECRET, firm.id) == [], where_is(SECRET, firm.id))
 
     s.section("purge: what remains, and what was never touched")
