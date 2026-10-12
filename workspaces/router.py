@@ -62,6 +62,20 @@ def _matter(matter_uid: str, verb: str = "view") -> res.Resource:
     return guard.matter_or_404(matter_uid, verb)
 
 
+def _not_reserved(*keys: str) -> None:
+    """Some metadata keys are settings with their own route and their own
+    permission. `processing` decides where a matter's content may be sent; an
+    editor patching the matter must not be able to change it on the way."""
+    from Backend.casespace.policy import reserved
+
+    taken = reserved(keys)
+    if taken:
+        raise HTTPException(status_code=422, detail={
+            "code": "reserved_key",
+            "message": f"'{taken[0]}' is not set here. Use /casespace/{{matter_uid}}/{taken[0]}.",
+        })
+
+
 def _section(matter_uid: str, section: str, verb: str) -> res.Resource:
     """A section of a matter the caller may `verb`. Sections are governed by
     their own feature (tasks, notes, timeline, evidence, ...)."""
@@ -71,6 +85,7 @@ def _section(matter_uid: str, section: str, verb: str) -> res.Resource:
 
 @router.post("")
 def create(payload: WorkspaceCreate):
+    _not_reserved(*payload.metadata)
     try:
         return create_workspace(payload.title, payload.description, payload.court_name, payload.case_number,
                                 payload.client_name, payload.metadata, payload.classification)
@@ -200,6 +215,7 @@ def patch(matter_uid: str, payload: WorkspacePatch):
     matter = _matter(matter_uid)
     # Every part of the patch is authorized for what it touches.
     if payload.metadata is not None:
+        _not_reserved(*payload.metadata)
         for section in payload.metadata:
             guard.require("section.edit", res.section(matter, section), not_found=False)
     if any(v is not None for v in (payload.title, payload.description, payload.court_name,
@@ -302,6 +318,7 @@ def replace_section(matter_uid: str, section: str, payload: SectionItems):
     changes should use the item routes below, which merge server-side and so
     cannot lose a concurrent edit.
     """
+    _not_reserved(section)
     _section(matter_uid, section, "edit")
     try:
         items = replace_items(matter_uid, section, payload.items)
@@ -321,6 +338,7 @@ def upsert_section_item(matter_uid: str, section: str, item_id: str, payload: Se
     different items of the same list keep both changes — the whole-array PATCH
     this replaces would silently drop one.
     """
+    _not_reserved(section)
     _section(matter_uid, section, "edit")
     try:
         item = validate_item(section, payload.item)
@@ -341,6 +359,7 @@ def delete_section_item(matter_uid: str, section: str, item_id: str):
     Deleting the event here rather than trusting the client means a failed
     browser request cannot leave a reminder for a task that no longer exists.
     """
+    _not_reserved(section)
     _section(matter_uid, section, "edit")
     existing = find_item(matter_uid, section, item_id)
     items = delete_item(matter_uid, section, item_id)

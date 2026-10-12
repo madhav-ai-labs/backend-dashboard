@@ -64,11 +64,33 @@ def create_workspace(title: str, description: str | None = None, court_name: str
         )
         matter = dict(cur.fetchone())
         assign_creator(cur, p.org_id, int(matter["id"]), p.user_id)
+        _record_columns(cur, int(matter["id"]), int(p.org_id),
+                        {"title": title, "description": description, "court_name": court_name,
+                         "case_number": case_number, "client_name": client_name},
+                        actor_id=p.user_id, created=True)
     audit_event("workspace.create", "workspace_matter", matter["id"], organization_id=p.org_id, user_id=p.user_id,
                 metadata={"matter_uid": matter["matter_uid"]})
     created = to_jsonable(matter)
     producers.matter_created(created)
     return created
+
+
+#: The matter's own columns that are also fields of its recorded context.
+_CONTEXT_COLUMNS = ("title", "description", "court_name", "case_number", "client_name")
+
+
+def _record_columns(cur, matter_id: int, organization_id: int, changed: dict[str, Any], *,
+                    actor_id: int | None, created: bool = False) -> None:
+    """A title or a court typed here is a fact about the matter like any other:
+    it gets a source and a history (`casespace/facts.sync_columns`), in the same
+    transaction as the change. A deployment without the CaseSpace tables skips
+    this and works as it always did."""
+    from Backend.casespace import facts
+
+    if facts.available():
+        facts.sync_columns(cur, matter_id, organization_id,
+                           {k: v for k, v in changed.items() if k in _CONTEXT_COLUMNS},
+                           actor_id=actor_id, created=created)
 
 
 #: What `include=` may ask `list_workspaces` to add. Opt-in, because the matter
@@ -209,6 +231,11 @@ def update_workspace_fields(
             params,
         )
         row = cur.fetchone()
+        if row:
+            _record_columns(cur, int(row["id"]), int(ctx["organization_id"]),
+                            {"title": title, "description": description, "court_name": court_name,
+                             "case_number": case_number, "client_name": client_name},
+                            actor_id=int(ctx["user_id"]) if ctx.get("user_id") is not None else None)
         if row and classification is not None:
             # Who can open the matter may have changed.
             from Backend.authz.principal import bump_versions
