@@ -136,6 +136,11 @@ class JobContext:
         self.model_used: str | None = None
         self.model_override: str | None = None
         self.external_target: ModelTarget | None = None
+        #: Set when a matter's content is rendered into one of this job's
+        #: prompts (`llm/governance.mark_matter_content`), and the routing
+        #: decision the adapter then took for it.
+        self.matter_content: dict[str, Any] | None = None
+        self.matter_routing: Any = None
         #: Set by the watchdog when the deadline passes: the cancel token fires,
         #: and the job ends as a timeout rather than a cancellation.
         self.timed_out = False

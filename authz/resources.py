@@ -90,7 +90,7 @@ def _item_hold_sql(kind: str, alias: str) -> str:
 # ---------------------------------------------------------------------------
 
 _MATTER_COLS = ("id, matter_uid::text AS uid, organization_id, classification, status, created_by_user_id, "
-                "retention_state, legal_hold_id, legal_hold_until, "
+                "retention_state, legal_hold_id, legal_hold_until, metadata->>'processing' AS processing, "
                 "EXISTS (SELECT 1 FROM legal_hold_items i JOIN legal_holds h ON h.id = i.hold_id "
                 "WHERE i.resource_type = 'matter' AND i.resource_id = workspace_matters.id "
                 "AND h.status = 'active' AND (h.until IS NULL OR h.until > NOW())) AS item_hold")
@@ -105,7 +105,10 @@ def _matter_resource(row: dict) -> Resource:
         state={"matter_status": row.get("status"), "retention_state": row.get("retention_state"),
                # A hold is a preservation obligation: it blocks deletion and
                # nothing else, so it rides along rather than hiding the row.
-               "legal_hold": _hold_active(row)},
+               "legal_hold": _hold_active(row),
+               # Where the matter's content may be processed (`llm/governance.route`).
+               # Unset means the organisation's policy decides.
+               "processing": row.get("processing") or "policy"},
     )
 
 

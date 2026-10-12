@@ -89,6 +89,12 @@ class Operation:
     refresh_payload: Callable[[dict[str, Any], TenantContext], dict[str, Any]] | None = None
     #: Retrieval method recorded in provenance for AI results.
     retrieval_method: str | None = None
+    #: Whether this operation's prompts carry a matter's content, and if so
+    #: where they may be sent: `none`, `local_only` or `policy`
+    #: (`llm/governance.route`). Rendering a context pack marks the job whatever
+    #: is declared here; declaring it lets admission and the contracts check
+    #: know before the job runs.
+    matter_content: str = "none"
 
     def profile_for(self, payload: dict[str, Any]) -> ResourceProfile:
         rp = self.resource_profile
@@ -123,6 +129,10 @@ class Operation:
             missing.append("a controlled-failure rung")
         if self.timeout_s <= 0 or self.max_attempts < 1:
             missing.append("a positive timeout and retry budget")
+        if self.matter_content not in ("none", "local_only", "policy"):
+            missing.append("a matter_content declaration of none, local_only or policy")
+        if self.matter_content != "none" and not (self.authorize or self.internal):
+            missing.append("an authorize hook: it reads a matter's content")
         return missing
 
 

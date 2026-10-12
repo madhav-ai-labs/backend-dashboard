@@ -100,6 +100,13 @@ SECTION_FEATURES: dict[str, str] = {
     "verification_report": "research",
     "tags": "matter",
     "shared_with": "matter",
+    # CaseSpace (`casespace/`): what is recorded about the matter itself.
+    "facts": "matter",
+    "entities": "matter",
+    "links": "matter",
+    "hearings": "calendar",
+    "gaps": "evidence",
+    "authorities": "research",
 }
 
 
