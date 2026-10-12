@@ -36,7 +36,32 @@ def _limit_memory() -> None:
         pass
 
 
-def _pdf(path: Path, max_pages: int, max_chars: int) -> str:
+def _own_marker(text: str) -> str:
+    """A page whose own text has a line that looks like our page marker must not
+    be able to move the pages after it: "page 3" in a source has to mean page 3."""
+    import re
+
+    return re.sub(r"(?m)^\[Page (\d+)([^\]\n]*)\]", r"(Page \1\2)", text)
+
+
+def _ocr_image(image) -> str:
+    """Text of one picture of a page, read by Tesseract on this machine."""
+    import pytesseract
+
+    return pytesseract.image_to_string(image) or ""
+
+
+def _ocr_pdf_page(path: Path, index: int) -> str:
+    import pypdfium2
+
+    document = pypdfium2.PdfDocument(str(path))
+    try:
+        return _ocr_image(document[index].render(scale=2.0).to_pil())
+    finally:
+        document.close()
+
+
+def _pdf(path: Path, max_pages: int, max_chars: int, ocr: bool = False) -> str:
     from pypdf import PdfReader
 
     reader = PdfReader(str(path))
@@ -49,7 +74,17 @@ def _pdf(path: Path, max_pages: int, max_chars: int) -> str:
             text = page.extract_text() or ""
         except Exception:
             text = ""
-        chunk = f"\n\n[Page {number}]\n{text}"
+        marker = f"[Page {number}]"
+        if ocr and not text.strip():
+            # A page with no text layer: a picture of a page. Read it, and say
+            # in the marker that it was read that way.
+            try:
+                text = _ocr_pdf_page(path, number - 1)
+            except Exception:
+                text = ""
+            if text.strip():
+                marker = f"[Page {number} · OCR]"
+        chunk = f"\n\n{marker}\n{_own_marker(text)}"
         parts.append(chunk)
         total += len(chunk)
         if max_chars and total >= max_chars:
@@ -60,10 +95,18 @@ def _pdf(path: Path, max_pages: int, max_chars: int) -> str:
 def main(argv: list[str]) -> int:
     path, mime = Path(argv[1]), (argv[2] or None)
     max_pages, max_chars = int(argv[3]), int(argv[4])
+    # Set by the parent only when an OCR engine is installed (`documents/ocr.py`).
+    ocr = len(argv) > 5 and argv[5] == "ocr"
     _limit_memory()
     try:
         if path.suffix.lower() == ".pdf" or mime == "application/pdf":
-            text = _pdf(path, max_pages, max_chars)
+            text = _pdf(path, max_pages, max_chars, ocr)
+        elif ocr and (mime or "").startswith("image/"):
+            from PIL import Image
+
+            with Image.open(str(path)) as image:
+                found = _ocr_image(image)
+            text = f"[Page 1 · OCR]\n{_own_marker(found)}" if found.strip() else ""
         else:
             from Backend.documents.parser import extract_text
 

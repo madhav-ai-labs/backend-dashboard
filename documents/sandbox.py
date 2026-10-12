@@ -92,6 +92,12 @@ def extract(path: Path, mime: str | None = None) -> Extracted:
     max_chars = int(s.max_extract_chars)
     command = [sys.executable, "-m", "Backend.documents.extract_worker", str(path), mime or "",
                str(int(s.max_upload_pages)), str(max_chars)]
+    from Backend.documents import ocr
+
+    if ocr.available():
+        # The child reads pages that have no text layer, on this machine. The
+        # flag is only ever set when an engine is installed.
+        command.append("ocr")
     try:
         done = subprocess.run(command, capture_output=True, timeout=float(s.extract_timeout_seconds),
                               cwd=str(_PROJECT_ROOT), env=_child_environment(), check=False)
