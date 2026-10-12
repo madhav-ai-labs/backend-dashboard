@@ -15,7 +15,7 @@ An item that does not apply is answered "not applicable, because …", not left 
 | Retention defined | A row in `retention_matrix.md`, or the words "kept until deleted". |
 | Deletion defined | Purging the parent removes it, and `deletion_graph_check.py` has a case for it. A legal hold still blocks. |
 | Vendor flow reviewed | Nothing new leaves the process, or `processors.json` says what does and to whom. |
-| AI flow reviewed | Text from a document, a judgment or a draft reaches a prompt only inside a fenced block (`llm/prompt_safety.py`). No uploaded document's text reaches any prompt. Output that names an authority is checked (`rag/citation_verifier.py`). |
+| AI flow reviewed | Text from a document, a judgment or a draft reaches a prompt only inside a fenced block (`llm/prompt_safety.py`). A matter's content (its documents' text, its recorded facts) reaches a prompt only as a context pack assembled through a matter scope (`casespace/scope.py`, `casespace/context.py`), in an operation that declares `matter_content` and has an `authorize` hook; nothing else reads a matter's tables for a model, and `authz_leakage_check.py` and `casespace_policy_check.py` are green. Output that names an authority is checked (`rag/citation_verifier.py`). |
 | Export behavior reviewed | An export applies the same authorization as the screen, and a draft's export carries the review notice. |
 | Error handling reviewed | Failures answer with a generic message and a reference (`security/errors.py`). A refusal for "not yours" is indistinguishable from "not there". |
 | Security tests added | A `*_check.py` suite, or cases in an existing one, run by `run_battery.py`. It cleans up after itself and asserts nothing is left. |

@@ -2,10 +2,11 @@
 
     python Backend/scratchpad/authz_leakage_check.py
 
-* a static scan: no retrieval, search, research, drafting-evidence, LLM or
-  healing module reads tenant workspace tables — private documents can never
-  reach a model or a search result through them — and private document tables
-  are read only by the modules that authorize first;
+* a static scan: no retrieval, search, research, study, drafting-evidence, LLM
+  or healing module reads tenant workspace tables or imports the package that
+  does — a matter's content reaches a model only as a context pack assembled
+  by `casespace/`, through a scope that authorized it — and private document
+  tables are read only by the modules that authorize first;
 * search suggestions never surface unreviewed aliases;
 * notification feeds, counts and previews follow current access;
 * denied probes are recorded in the prober's own audit chain, without the
@@ -38,20 +39,52 @@ try:
     # ------------------------------------------------------------ static scan
     s.section("static: private tables stay behind the authorization layer")
     CORPUS_PACKAGES = ("rag", "retrieval", "search", "research", "drafting", "precedent", "traditional",
-                       "boolean", "llm", "embeddings", "healing", "cases")
+                       "boolean", "llm", "embeddings", "healing", "cases", "study")
     TENANT_TABLES = re.compile(r"\bworkspace_(documents|document_chunks|artifacts|sessions|messages|matters|events|"
                                r"practice_items)\b")
+    # The one named exception. Drafting inside a matter is the same drafting
+    # given that matter's context (CaseSpace specification §18), so the
+    # drafting router may import exactly one module, `casespace.draft_context`.
+    # That module opens the scope as the person the draft is for and hands back
+    # a fenced block; the router never sees the scope, the pack or the facts.
+    # Nothing else in these packages may import anything from `casespace`.
+    ALLOWED_IMPORTS = {"drafting/drafting_router.py": {"from Backend.casespace import draft_context"}}
     offenders = []
+    importers = []
+    used_exception: set[str] = set()
     for package in CORPUS_PACKAGES:
         for path in (BACKEND / package).rglob("*.py"):
             text = path.read_text(encoding="utf-8", errors="replace")
             code = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
+            rel = path.relative_to(BACKEND).as_posix()
             # docstrings may name a table; SQL does so inside FROM/JOIN/INTO/UPDATE
             for m in re.finditer(r"(FROM|JOIN|INTO|UPDATE)\s+" + TENANT_TABLES.pattern, code, re.IGNORECASE):
                 offenders.append(f"{path.relative_to(BACKEND)}: {m.group(0)}")
+            # The table rule would mean little if one of these could simply
+            # import the package that is allowed to read them.
+            for m in re.finditer(r"^\s*((?:from|import)\s+Backend\.casespace\b[^\n]*)", code, re.MULTILINE):
+                line = " ".join(m.group(1).split())
+                if line in ALLOWED_IMPORTS.get(rel, ()):
+                    used_exception.add(rel)
+                else:
+                    importers.append(f"{rel}: {line}")
     s.check("no corpus/search/AI/research/drafting/healing module reads a tenant workspace table",
             not offenders, offenders[:5])
+    s.check("and none of them imports the package that reads a matter's content",
+            not importers, importers[:5])
+    s.check("the one exception is the drafting router importing the drafting context, and nothing more",
+            used_exception == {"drafting/drafting_router.py"}, sorted(used_exception))
+    draft_door = (BACKEND / "casespace" / "draft_context.py").read_text(encoding="utf-8")
+    s.check("and that module reads a matter's documents only through a scope, and its text only through a pack",
+            not re.search(r"(FROM|JOIN)\s+workspace_document", draft_door, re.IGNORECASE)
+            and "cs_context.assemble(" in draft_door and ".render(" in draft_door
+            and "cs_scope.for_job(" in draft_door)
     DOC_READERS = {"documents/service.py", "workspaces/service.py", "account/service.py", "authz/resources.py",
+                   # The matter scope: the one door through which a matter's
+                   # documents reach a prompt, an index or a case-scoped search.
+                   # It authorizes on opening and filters every read
+                   # (`casespace_policy_check.py`).
+                   "casespace/scope.py",
                    "authz/admin.py", "sharing/service.py", "sharing/external.py", "orchestration/versions.py",
                    "admin/service.py", "scripts/authz_backfill.py", "scripts/backfill_notifications.py",
                    # Counts only, for staff diagnostics under an approved grant.
@@ -70,8 +103,15 @@ try:
     s.check("private documents are read only by the modules that authorize (or count) them",
             readers <= DOC_READERS, sorted(readers - DOC_READERS))
     chunk_readers = {r for r in readers if "workspace_document_chunks" in (BACKEND / r).read_text(encoding="utf-8")}
-    s.check("document chunks (the retrieval-shaped table) are read by the documents service alone",
-            chunk_readers <= {"documents/service.py", "admin/service.py"}, sorted(chunk_readers))
+    s.check("document chunks (the retrieval-shaped table) are read by the documents service and the matter scope",
+            chunk_readers <= {"documents/service.py", "admin/service.py", "casespace/scope.py"},
+            sorted(chunk_readers))
+    # Inside casespace/, text leaves a pack only through render(), which is
+    # what marks the job. A second way out would be a way round the routing.
+    pack_source = (BACKEND / "casespace" / "context.py").read_text(encoding="utf-8")
+    s.check("a context pack's text leaves it only through render(), which marks the job",
+            pack_source.count("mark_matter_content(") == 1 and "def render(" in pack_source
+            and pack_source.index("def render(") < pack_source.index("mark_matter_content("))
 
     # ------------------------------------------------------------ setup
     alice = fx.user("Alice")

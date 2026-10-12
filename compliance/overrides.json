@@ -16,12 +16,15 @@
   },
   "EX-002": {
    "state": "implemented",
-   "note": "There is no private vector retrieval: uploaded documents are chunked, never embedded, and no corpus, search, RAG or drafting module can read a workspace table (a static scan fails the suite if one does).",
+   "note": "A matter's documents are read for an AI task, an index or a search only through a matter scope: one matter, one person, one named task, authorized by the engine when it is opened and again when a job runs, with every read filtered by the same rules as the document list (classification, ethical walls, denies). No corpus, search, research, RAG, study, drafting or model module can read a workspace table, or import the package that does (a static scan fails the suite if one does). A document's passages are embedded by a model on this machine; the vectors are kept on the passage rows, read only through a matter scope, and removed with the passages. A document is read into its matter by fixed patterns and by the local model only: that task is never sent to an external model.",
    "control": [
-    "Backend/authz/engine.py"
+    "Backend/authz/engine.py",
+    "Backend/casespace/scope.py"
    ],
    "suite": [
-    "Backend/scratchpad/authz_leakage_check.py"
+    "Backend/scratchpad/authz_leakage_check.py",
+    "Backend/scratchpad/casespace_policy_check.py",
+    "Backend/scratchpad/casespace_documents_check.py"
    ]
   },
   "EX-003": {
@@ -36,14 +39,18 @@
   },
   "EX-004": {
    "state": "implemented",
-   "note": "Uploaded document text is never put in a prompt. An external model is used only for a workspace that authorized it, after redaction, with an audit event before anything leaves.",
+   "note": "A matter's content is put in a prompt only as a context pack built for one named task from that task's profile: fenced as material, contact details and identity numbers removed, and the assembly audited (matter, task, counts, never content). Where it may be sent is decided per job and recorded. It stays on this deployment unless all of these allow otherwise: the classification of the matter and of everything in the pack (privileged never leaves), the matter's own processing setting, the task (reading and indexing a document never leave), the user's permission to export the matter's documents, the firm's external-AI policy, and the firm's authorization for the matter_content data class, which an approval of case_data does not include. An external model is used only after redaction, with an audit event naming the matter before anything leaves. If the local model is unavailable and external use is not allowed, the job fails and says nothing was sent.",
    "control": [
     "Backend/llm/governance.py",
-    "Backend/llm/adapter.py"
+    "Backend/llm/adapter.py",
+    "Backend/casespace/context.py",
+    "Backend/casespace/policy.py"
    ],
    "suite": [
     "Backend/scratchpad/orchestration_trust_check.py",
-    "Backend/scratchpad/authz_leakage_check.py"
+    "Backend/scratchpad/orchestration_resilience_check.py",
+    "Backend/scratchpad/authz_leakage_check.py",
+    "Backend/scratchpad/casespace_policy_check.py"
    ]
   },
   "EX-005": {

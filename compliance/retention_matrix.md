@@ -30,6 +30,8 @@ changing one needs no release. `0` switches that step off. Housekeeping runs eve
 
 Matters and everything in them, documents and their extracted text, drafts and their earlier versions,
 sessions and their messages, calendar entries, practice-level tasks and notes, annotations on judgments.
+What is recorded about a matter (`matter_facts`, the settled conflicts, the review queue) is kept with
+the matter and goes when it is purged; a corrected value is kept as history, not erased.
 
 A legal hold stops any of it being deleted or purged, and is never lifted by the system.
 
