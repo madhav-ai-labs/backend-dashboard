@@ -133,6 +133,18 @@ STYLE_PRESETS: dict[str, StylePreset] = {
         "nothing else.",
         "llm_num_predict_default",
     ),
+    "matter_reading": StylePreset(
+        # CaseSpace (casespace/extraction.py). Like metadata verification, the
+        # prompt's job is to make the model quote: every line it returns is
+        # checked against the passage it names before anything is recorded.
+        "You read ONE document from a lawyer's case file and report only what it expressly "
+        "states. Use ONLY the supplied passages. Never guess, never infer, never use outside "
+        "knowledge, and never complete something the document leaves out. For everything you "
+        "report, copy the exact words from the passage that state it. If the document does not "
+        "state something, leave it out. Answer only in the line format you are asked for, with "
+        "no explanation before or after.",
+        "llm_num_predict_default",
+    ),
     "simplify": StylePreset(
         "You are Madhav, explaining Indian law to someone with no legal background. Use plain, "
         "simple language. If you must use a legal term, explain it immediately. Keep it short "
@@ -482,12 +494,29 @@ def _routes(settings: Any, ctx: Any) -> list[Any]:
     provider = (settings.llm_provider or "ollama").strip().lower()
     if provider != "ollama":
         raise RuntimeError(f"Unsupported primary LLM provider: {settings.llm_provider}")
+    from Backend.llm import governance
+
     if ctx is None:
+        if governance.matter_marker(None) is not None:
+            # A matter's content was rendered into a prompt with no job around
+            # it: nothing authorized the work, nothing would record it.
+            raise PermissionError("A matter's content is sent to a model only inside a job.")
         # Outside a job (a script, a check): the configured local model, nothing
         # else. No external provider is ever reachable from here.
         model = settings.ollama_model.strip()
         return [_Route("ollama", model, f"model:{model}")]
     targets = ctx.model_targets()
+    marker = governance.matter_marker(ctx)
+    if marker is not None or getattr(ctx.op, "matter_content", governance.MATTER_NONE) != governance.MATTER_NONE:
+        # This job carries a matter's content. Decide where it may go before any
+        # external rung is offered, rather than relying on the transfer refusing.
+        routing = governance.route(ctx.tenant, ctx.payload, operation=ctx.op, marker=marker)
+        ctx.matter_routing = routing
+        if routing.local_only:
+            local = [t for t in targets if t.provider != "external"]
+            if not local:
+                raise _matter_refusal(ctx)
+            targets = local
     if not targets:
         from Backend.orchestration.contracts import OrchestrationError
 
@@ -568,6 +597,13 @@ def _external_prompts(ctx: Any, system_prompt: str, user_prompt: str) -> tuple[s
     # The data class comes from the resource this job is working on, resolved
     # from the database — so a confidential or privileged draft is governed as
     # what it is, not as ordinary case data.
+    marker = governance.matter_marker(ctx)
+    if marker is not None or getattr(ctx.op, "matter_content", governance.MATTER_NONE) != governance.MATTER_NONE:
+        # Decided again here, at the moment of sending: access or policy may
+        # have changed since the ladder was built.
+        routing = governance.route(ctx.tenant, ctx.payload, operation=ctx.op, marker=marker)
+        return governance.prepare_transfer(ctx.tenant, system_prompt, user_prompt, operation=ctx.op.name,
+                                           job_id=ctx.job.get("id"), routing=routing)
     return governance.prepare_transfer(ctx.tenant, system_prompt, user_prompt, operation=ctx.op.name,
                                        job_id=ctx.job.get("id"),
                                        data_class=governance.data_class_for_job(ctx.payload))
@@ -578,6 +614,24 @@ def _no_model(reasons: list[str]) -> Exception:
 
     return OrchestrationError("dependency_unavailable", "No AI model is available right now. " + "; ".join(reasons),
                               retry_after_s=30.0, data={"dependency": "ollama"})
+
+
+def _matter_refusal(ctx: Any) -> Exception | None:
+    """The failure for a job whose matter content could only be processed here,
+    once every local model has been tried. It says what happened and what did
+    not: a bare "service unavailable" would leave a lawyer wondering whether
+    their client's documents had gone somewhere else instead."""
+    routing = getattr(ctx, "matter_routing", None) if ctx is not None else None
+    if routing is None or not routing.local_only:
+        return None
+    from Backend.orchestration.contracts import OrchestrationError
+
+    return OrchestrationError(
+        "dependency_unavailable",
+        "The model on this deployment is not available right now, and this matter's content is not sent to an "
+        "external one (" + "; ".join(routing.reasons) + "). Nothing was sent. Try again shortly.",
+        retry_after_s=30.0, data={"dependency": "ollama", "matter_content": True, "reasons": list(routing.reasons)},
+    )
 
 
 def _is_job_control(exc: BaseException) -> bool:
@@ -628,6 +682,9 @@ def _generate_text(system_prompt: str, user_prompt: str, *, style: str, max_toke
             _record(ctx, route, started, provider=route.provider)
             _degrade_for(ctx, route, reasons)
             return text
+    refusal = _matter_refusal(ctx)
+    if refusal is not None:
+        raise refusal from last_error
     if last_error is not None and not isinstance(last_error, PermissionError):
         raise last_error
     raise _no_model(reasons)
@@ -715,6 +772,9 @@ def _stream_routes(settings: Any, ctx: Any, routes: list[Any], system_prompt: st
             breaker.record_success()
         _record(ctx, route, started, provider=route.provider)
         return
+    refusal = _matter_refusal(ctx)
+    if refusal is not None:
+        raise refusal from last_error
     if last_error is not None and not isinstance(last_error, PermissionError):
         raise last_error
     raise _no_model(reasons)

@@ -36,6 +36,8 @@ import re
 KINDS: dict[str, str] = {
     "evidence": "RETRIEVED MATERIAL",
     "draft": "DRAFT",
+    # A matter's own documents and recorded facts (`casespace/context.py`).
+    "matter": "MATTER MATERIAL",
 }
 
 RULE = (
