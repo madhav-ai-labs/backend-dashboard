@@ -31,6 +31,136 @@ READ_CHUNK_SIZE = 1024 * 1024  # 1 MB
 
 DOCUMENT_FEATURES = ("documents", "evidence", "strategy")
 
+#: What a document can be. The classifier guesses one of the first eight from
+#: the name and the opening text; a lawyer can set any of them, and a type a
+#: lawyer set is never overwritten by a later guess (`details.type_set_by`).
+DOCUMENT_TYPES: tuple[str, ...] = (
+    "fir", "charge_sheet", "affidavit", "contract", "petition", "court_order", "notice", "document",
+    "complaint", "police_report", "judgment", "bail_application", "written_statement", "reply",
+    "medical_report", "forensic_report", "witness_statement", "evidence", "legal_notice", "correspondence",
+    "annexure", "photo", "video", "audio", "other",
+)
+
+#: The details a lawyer may record about a document (`metadata.details`).
+DETAIL_FIELDS: tuple[str, ...] = ("document_date", "source", "author", "description", "tags")
+
+#: How a document list may be ordered.
+SORTS: dict[str, str] = {"uploaded": "d.created_at", "title": "lower(d.title)", "type": "d.document_type",
+                         "size": "d.file_size_bytes"}
+
+_IMAGE_KINDS = ("image/png", "image/jpeg", "image/tiff", "image/bmp", "image/webp")
+
+
+class DuplicateDocument(Exception):
+    """The same file is already in this matter, and the caller asked to be told
+    rather than to store it twice. Answers 409 with the existing document."""
+
+    def __init__(self, existing: list[dict[str, Any]]):
+        super().__init__("This file is already in this matter.")
+        self.existing = existing
+
+
+class DocumentError(Exception):
+    """Something that cannot be done to a document as it stands."""
+
+    def __init__(self, code: str, message: str, *, status: int = 409):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.status = status
+
+
+# ---------------------------------------------------------------------------
+# What state a document is in
+# ---------------------------------------------------------------------------
+#
+# "Uploaded" and "understood" are different things, and a screen must be able
+# to tell them apart. The stages a document goes through are recorded on it as
+# they happen (`metadata.processing`); `processing_view` turns them into one
+# answer on every read. Nothing here says a document was read when it was not.
+
+#: Whether Madhav has read a document into its matter (`processing.reading.state`).
+READING_STATES: tuple[str, ...] = ("not_applicable", "not_started", "queued", "reading", "read", "partly_read",
+                                   "waiting", "not_queued")
+
+_STATE_LABELS = {
+    "processing": "Being processed.",
+    "failed": "This document could not be read.",
+    "stored": "Stored. This kind of file is kept and can be opened, but is not read.",
+    "no_text": "Stored. It has no text layer, so nothing in it could be read.",
+    "partial": "Partly read. Some pages have no text layer.",
+    "indexed": "Processed. Its text can be searched.",
+    "reading": "Processed. Madhav is reading it.",
+    "read": "Processed and read.",
+    "partly_read": "Processed. Madhav read part of it.",
+}
+
+
+def processing_view(row: dict[str, Any]) -> dict[str, Any]:
+    """One answer to "what has happened to this document so far"."""
+    from Backend.documents import ocr
+
+    meta = row.get("metadata") or {}
+    proc = meta.get("processing") or {}
+    reading = proc.get("reading") or {}
+    status = row.get("extraction_status") or "pending"
+    without = int(proc.get("pages_without_text_count") or 0)
+    pages = proc.get("pages")
+    if status == "pending":
+        state = "processing"
+    elif status == "failed":
+        state = "failed"
+    elif status == "empty":
+        state = "no_text" if pages or (row.get("mime_type") or "") in _IMAGE_KINDS else "stored"
+    elif without:
+        state = "partial"
+    elif reading.get("state") in ("reading", "queued"):
+        state = "reading"
+    elif reading.get("state") in ("read", "partly_read"):
+        state = reading["state"]
+    else:
+        state = "indexed"
+    label = _STATE_LABELS[state]
+    if state in ("no_text", "partial") and not ocr.available():
+        label += " " + ocr.status()["reason"]
+    return {
+        "state": state,
+        "label": meta.get("parse_error") if state == "failed" and meta.get("parse_error") else label,
+        "pages": pages,
+        "pages_without_text": without,
+        "truncated": bool(meta.get("extraction_truncated")),
+        # Whether its words can be found, and whether its meaning can.
+        "searchable": status == "completed",
+        "semantic": bool(proc.get("embedded")),
+        "reading": {
+            "state": reading.get("state") or ("not_started" if status == "completed" else "not_applicable"),
+            "pages_read": reading.get("pages_read"),
+            "complete": reading.get("complete"),
+            "recorded": int(reading.get("recorded") or 0) + int((proc.get("scan") or {}).get("recorded") or 0),
+            "proposed": int(reading.get("proposed") or 0) + int((proc.get("scan") or {}).get("proposed") or 0),
+            "reason": reading.get("reason"),
+        },
+    }
+
+
+def _shaped(row: dict[str, Any]) -> dict[str, Any]:
+    """A document row as the API returns it: with its state and its details."""
+    out = dict(row)
+    meta = out.get("metadata") or {}
+    out["processing"] = processing_view(out)
+    out["details"] = {k: meta.get("details", {}).get(k) for k in DETAIL_FIELDS}
+    out["supersedes"] = meta.get("supersedes")
+    out["superseded_by"] = meta.get("superseded_by")
+    return out
+
+
+def _set_processing(cur, document_id: int, patch: dict[str, Any]) -> None:
+    """Merge into `metadata.processing`, on the caller's cursor."""
+    cur.execute(
+        "UPDATE workspace_documents SET metadata = jsonb_set(COALESCE(metadata, '{}'::jsonb), '{processing}', "
+        "COALESCE(metadata -> 'processing', '{}'::jsonb) || %s::jsonb), updated_at = NOW() WHERE id = %s",
+        [as_jsonb(patch), document_id])
+
 
 def _resolve_matter(matter_uid: str | None, feature: str = "documents") -> int | None:
     """
@@ -79,7 +209,8 @@ async def _read_upload_limited(file: UploadFile, max_bytes: int) -> bytes:
 
 
 async def save_upload(file: UploadFile, matter_uid: str | None = None, *, idempotency_key: str | None = None,
-                      feature: str = "documents", classification: str | None = None) -> dict[str, Any]:
+                      feature: str = "documents", classification: str | None = None,
+                      duplicates: str = "keep", supersedes: str | None = None) -> dict[str, Any]:
     """Store the file and its document row now; extract in the background.
 
     Storing is fast and synchronous, so the caller gets the document back at
@@ -87,22 +218,49 @@ async def save_upload(file: UploadFile, matter_uid: str | None = None, *, idempo
     `documents.ingest` workflow — HEAVY work that used to hold the upload request
     open. The response carries `workflow_id` / `job_id` to follow; the document's
     `extraction_status` is `pending` until the workflow finishes it.
+
+    `duplicate_of` lists documents already in the same matter with exactly
+    these bytes. With `duplicates="refuse"` such an upload is not stored at all
+    (`DuplicateDocument`); by default it is, and says so.
     """
     from Backend.orchestration import request_manager as rm
 
-    stored = await _store_upload(file, matter_uid, feature=feature, classification=classification)
+    stored, same = await _store_upload(file, matter_uid, feature=feature, classification=classification,
+                                       duplicates=duplicates, supersedes=supersedes)
     if not rm.enforced():
-        return _legacy_ingest(stored)
+        done = _legacy_ingest(stored)
+        done["duplicate_of"] = same
+        return done
     handle = rm.submit("documents.ingest", {"document_uid": stored["document_uid"]}, idempotency_key=idempotency_key)
-    result = to_jsonable(stored)
+    result = to_jsonable(_shaped(stored))
+    result["duplicate_of"] = same
     result["workflow_id"] = str(handle.workflow["workflow_uid"])
     result["job_id"] = handle.job_uid
     result["links"] = handle.accepted()["links"]
     return result
 
 
+def _same_file(digest: str, matter_id: int | None, organization_id: int) -> list[dict[str, Any]]:
+    """Documents the caller can see, in the same place, with exactly these bytes."""
+    from Backend.retention.service import listed
+
+    where, params = guard.scope("document", "view", "d")
+    rows = fetch_all(
+        f"""
+        SELECT d.document_uid::text AS document_uid, d.title, d.created_at
+        FROM workspace_documents d
+        WHERE {where} AND d.organization_id = %s AND d.storage_hash = %s AND d.is_deleted = false
+              AND {listed('d')} AND d.matter_id IS NOT DISTINCT FROM %s
+        ORDER BY d.created_at
+        """,
+        [*params, organization_id, digest, matter_id],
+    )
+    return rows_to_jsonable(rows)
+
+
 async def _store_upload(file: UploadFile, matter_uid: str | None, *, feature: str = "documents",
-                        classification: str | None = None) -> dict[str, Any]:
+                        classification: str | None = None, duplicates: str = "keep",
+                        supersedes: str | None = None) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     s = get_settings()
     ctx = get_current_context()
     if feature not in DOCUMENT_FEATURES:
@@ -124,6 +282,12 @@ async def _store_upload(file: UploadFile, matter_uid: str | None, *, feature: st
     # What the bytes are, not what the browser said. A blocked type raises
     # here, before anything is written (BlockedFile is a ValueError).
     detected = filetype.sniff(content, safe_name)
+    if duplicates not in ("keep", "refuse"):
+        raise ValueError("'duplicates' is 'keep' or 'refuse'.")
+    same = _same_file(digest, matter_id, int(ctx["organization_id"]))
+    if same and duplicates == "refuse":
+        # Before anything is written: a refused upload leaves no file behind.
+        raise DuplicateDocument(same)
     dest_dir = s.storage_path / "uploads" / str(ctx["organization_id"])
     dest_dir.mkdir(parents=True, exist_ok=True)
     # An internal key: the client's filename can carry a party's name, and has
@@ -132,21 +296,34 @@ async def _store_upload(file: UploadFile, matter_uid: str | None, *, feature: st
     path = dest_dir / f"{digest[:32]}-{secrets.token_hex(4)}{detected.extension}"
     path.write_bytes(content)
     declared = (file.content_type or "").split(";")[0].strip().lower()
-    upload_meta = {"detected_kind": detected.kind}
+    upload_meta: dict[str, Any] = {"detected_kind": detected.kind}
     if declared and declared != detected.mime:
         upload_meta["declared_mime"] = declared[:120]
+    if supersedes:
+        upload_meta["supersedes"] = supersedes
 
-    rows = execute(
-        """
-        INSERT INTO workspace_documents(organization_id, matter_id, uploaded_by_user_id, document_type, title, file_name, mime_type, file_size_bytes, storage_path, storage_hash, extracted_text, extraction_status, metadata, feature, classification)
-        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, '', 'pending', %s, %s, %s)
-        RETURNING id, document_uid::text, organization_id, matter_id, uploaded_by_user_id, document_type, title, file_name, mime_type, file_size_bytes, extraction_status, feature, classification, metadata, created_at, updated_at
-        """,
-        [ctx["organization_id"], matter_id, ctx["user_id"], classify_document(safe_name, ""), safe_name, safe_name,
-         detected.mime, len(content), str(path), digest, as_jsonb(upload_meta), feature, classification],
-        returning=True,
-    )
-    return rows[0]
+    from Backend.authz import audit as authz_audit
+
+    with db_cursor(commit=True) as cur:
+        cur.execute(
+            """
+            INSERT INTO workspace_documents(organization_id, matter_id, uploaded_by_user_id, document_type, title, file_name, mime_type, file_size_bytes, storage_path, storage_hash, extracted_text, extraction_status, metadata, feature, classification)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, '', 'pending', %s, %s, %s)
+            RETURNING id, document_uid::text, organization_id, matter_id, uploaded_by_user_id, document_type, title, file_name, mime_type, file_size_bytes, extraction_status, feature, classification, metadata, created_at, updated_at
+            """,
+            [ctx["organization_id"], matter_id, ctx["user_id"], classify_document(safe_name, ""), safe_name, safe_name,
+             detected.mime, len(content), str(path), digest, as_jsonb(upload_meta), feature, classification],
+        )
+        row = dict(cur.fetchone())
+        # In the same transaction as the row: an upload is part of its matter's
+        # history from the moment it exists. The name is not recorded here; it
+        # is on the document, and goes when the document does.
+        authz_audit.change(cur, p, "DOCUMENT_UPLOADED", organization_id=int(ctx["organization_id"]),
+                           resource_type="document", resource_id=row["document_uid"], action="document.upload",
+                           matter_id=matter_id, feature=feature,
+                           metadata={"bytes": len(content), "kind": detected.kind, "duplicate": bool(same),
+                                     "replaces": bool(supersedes)})
+    return row, same
 
 
 # ---------------------------------------------------------------------------
@@ -170,8 +347,12 @@ def extract_document(document_uid: str, *, before_commit=None) -> dict[str, Any]
     doc = _document_row(document_uid)
     if not doc or doc["is_deleted"]:
         raise LookupError(f"Document {document_uid} no longer exists")
+    from Backend.documents import ocr
+
     truncated = False
-    if (doc.get("mime_type") or "") not in _EXTRACTABLE:
+    mime = doc.get("mime_type") or ""
+    # A picture of a page is read only where an OCR engine is installed.
+    if mime not in _EXTRACTABLE and not (mime in _IMAGE_KINDS and ocr.available()):
         text, status, parse_error = "", "empty", None
     else:
         try:
@@ -186,37 +367,125 @@ def extract_document(document_uid: str, *, before_commit=None) -> dict[str, Any]
             log.error("document %s could not be read: %s: %s", document_uid, type(exc).__name__, exc)
             text, status, parse_error = "", "failed", "This document could not be read."
 
-    doc_type = classify_document(doc["file_name"], text)
-    chunks = chunk_text(text)
+    from Backend.documents.chunker import ocr_pages, page_stats
+
+    existing = doc.get("metadata") or {}
+    # A type a lawyer set stands. The classifier only ever fills in a guess.
+    by_lawyer = bool((existing.get("details") or {}).get("type_set_by"))
+    doc_type = doc["document_type"] if by_lawyer else classify_document(doc["file_name"], text)
+    paged = mime == "application/pdf" or mime in _IMAGE_KINDS
+    chunks = chunk_text(text, paged=paged)
+    pages, without_text = page_stats(text) if paged else (0, [])
+    by_ocr = ocr_pages(text) if paged else []
+    if paged and pages and len(without_text) == pages:
+        # Every page is a picture of a page. There is no text to keep, and
+        # "completed" would claim the document had been read.
+        status = "empty" if status == "completed" else status
+    if by_ocr:
+        how = "done" if not without_text else "partial"
+    elif without_text or (mime in _IMAGE_KINDS and not text):
+        # Never "done" unless an engine actually produced text.
+        how = "found_nothing" if ocr.available() else "not_available"
+    else:
+        how = "not_needed"
+    processing = {
+        **(existing.get("processing") or {}),
+        "pages": pages or None,
+        "pages_without_text": without_text[:200],
+        "pages_without_text_count": len(without_text),
+        "ocr": how,
+        "ocr_pages": by_ocr[:200],
+        "chunks": len(chunks),
+        "embedded": 0,
+        "extracted_at": _now(),
+    }
+    processing.pop("reading", None)          # the text changed: what was read of the old text no longer applies
+    processing.pop("scan", None)
     if before_commit is not None:
         before_commit()
-    metadata = {**(doc.get("metadata") or {}), **({"parse_error": parse_error} if parse_error else {}),
-                **({"extraction_truncated": True} if truncated else {})}
-    execute(
-        """
-        UPDATE workspace_documents SET extracted_text = %s, extraction_status = %s, document_type = %s,
-               metadata = %s, updated_at = NOW()
-        WHERE id = %s
-        """,
-        [text, status, doc_type, as_jsonb(metadata), doc["id"]],
-    )
-    for c in chunks:
-        execute(
+    metadata = {**existing, "processing": processing}
+    metadata.pop("parse_error", None)
+    metadata.pop("extraction_truncated", None)
+    if parse_error:
+        metadata["parse_error"] = parse_error
+    if truncated:
+        metadata["extraction_truncated"] = True
+    with db_cursor(commit=True) as cur:
+        cur.execute(
             """
-            INSERT INTO workspace_document_chunks(document_id, organization_id, matter_id, chunk_index, chunk_text, chunk_type, token_count, word_count, metadata)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
-            ON CONFLICT(document_id, chunk_index) DO UPDATE
-            SET chunk_text = EXCLUDED.chunk_text,
-                chunk_type = EXCLUDED.chunk_type,
-                token_count = EXCLUDED.token_count,
-                word_count = EXCLUDED.word_count,
-                metadata = EXCLUDED.metadata
+            UPDATE workspace_documents SET extracted_text = %s, extraction_status = %s, document_type = %s,
+                   metadata = %s, updated_at = NOW()
+            WHERE id = %s
             """,
-            [doc["id"], doc["organization_id"], doc["matter_id"], c["chunk_index"], c["chunk_text"], c["chunk_type"],
-             c["token_count"], c["word_count"], as_jsonb({})],
+            [text, status, doc_type, as_jsonb(metadata), doc["id"]],
         )
+        for c in chunks:
+            cur.execute(
+                """
+                INSERT INTO workspace_document_chunks(document_id, organization_id, matter_id, chunk_index, page_number, chunk_text, chunk_type, token_count, word_count, metadata)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT(document_id, chunk_index) DO UPDATE
+                SET chunk_text = EXCLUDED.chunk_text,
+                    page_number = EXCLUDED.page_number,
+                    chunk_type = EXCLUDED.chunk_type,
+                    token_count = EXCLUDED.token_count,
+                    word_count = EXCLUDED.word_count,
+                    embedding_json = NULL,
+                    embedding_model = NULL,
+                    metadata = EXCLUDED.metadata
+                """,
+                [doc["id"], doc["organization_id"], doc["matter_id"], c["chunk_index"], c["page_number"],
+                 c["chunk_text"], c["chunk_type"], c["token_count"], c["word_count"], as_jsonb({})],
+            )
+        # Read again with fewer passages than before: the old tail must not
+        # stay behind as text of a document that no longer says it.
+        cur.execute("DELETE FROM workspace_document_chunks WHERE document_id = %s AND chunk_index >= %s",
+                    [doc["id"], len(chunks)])
     return {"extraction_status": status, "document_type": doc_type, "chunks_created": len(chunks),
-            "text_length": len(text), "parse_error": parse_error}
+            "text_length": len(text), "parse_error": parse_error, "pages": pages or None,
+            "pages_without_text": len(without_text)}
+
+
+def _now() -> str:
+    from datetime import datetime, timezone
+
+    return datetime.now(timezone.utc).isoformat()
+
+
+def embed_document(document_uid: str) -> dict[str, Any]:
+    """Index a document's passages by meaning, on this machine.
+
+    The embedding model is local (`retrieval/embedder.py`): the text is turned
+    into numbers here and nowhere else. The numbers live on the passage rows,
+    are read only through a matter scope, and go when the passages go. Where
+    embeddings are switched off (`ENABLE_EMBEDDINGS`) or the model cannot be
+    loaded, the document is still searchable by its words, and says which.
+    """
+    doc = _document_row(document_uid)
+    if not doc or doc["is_deleted"]:
+        raise LookupError(f"Document {document_uid} no longer exists")
+    rows = fetch_all("SELECT id, chunk_text FROM workspace_document_chunks WHERE document_id = %s ORDER BY chunk_index",
+                     [doc["id"]])
+    reason = None
+    vectors = None
+    if not rows:
+        reason = "no_text"
+    elif not get_settings().enable_embeddings:
+        reason = "switched_off"
+    else:
+        from Backend.retrieval.embedder import embed_texts_batch
+
+        vectors = embed_texts_batch([r["chunk_text"] for r in rows])
+        if vectors is None:
+            reason = "model_unavailable"
+    model = get_settings().embedding_model if vectors else None
+    with db_cursor(commit=True) as cur:
+        for row, vector in zip(rows, vectors or []):
+            cur.execute("UPDATE workspace_document_chunks SET embedding_json = %s, embedding_model = %s WHERE id = %s",
+                        [as_jsonb(vector), model, row["id"]])
+        _set_processing(cur, int(doc["id"]), {"embedded": len(vectors or []), "embedding_model": model,
+                                              "embedding_skipped": reason, "indexed_at": _now()})
+    return {"embedded": len(vectors or []), "skipped": reason}
 
 
 def timeline_candidates(document_uid: str) -> dict[str, Any]:
@@ -243,8 +512,10 @@ def finalise_document(document_uid: str, inputs: dict[str, Any], *, before_commi
     if before_commit is not None:
         before_commit()
     metadata = {**(doc.get("metadata") or {}), "document_intelligence": intelligence}
-    execute("UPDATE workspace_documents SET metadata = %s, updated_at = NOW() WHERE id = %s",
-            [as_jsonb(metadata), doc["id"]])
+    # Merged, not replaced: other steps of the same upload write their own keys
+    # (`processing`) and must not be undone by a copy read a moment earlier.
+    execute("UPDATE workspace_documents SET metadata = COALESCE(metadata, '{}'::jsonb) || %s::jsonb, "
+            "updated_at = NOW() WHERE id = %s", [as_jsonb({"document_intelligence": intelligence}), doc["id"]])
     result = to_jsonable({**{k: v for k, v in doc.items() if k not in ("extracted_text", "is_deleted", "storage_path")},
                           "extraction_status": extract.get("extraction_status", doc["extraction_status"]),
                           "document_type": extract.get("document_type", doc["document_type"]),
@@ -261,6 +532,75 @@ def _legacy_ingest(stored: dict[str, Any]) -> dict[str, Any]:
     extract = extract_document(uid)
     return finalise_document(uid, {"extract": extract, "timeline": timeline_candidates(uid),
                                    "issues": issue_candidates(uid)})
+
+
+# ---------------------------------------------------------------------------
+# Being read into a matter (casespace/reading.py)
+# ---------------------------------------------------------------------------
+
+def matter_of(document_uid: str) -> dict[str, Any] | None:
+    """The matter a document is in, and the hash of its current bytes. None for
+    a document in no matter, which nothing reads into anything."""
+    row = fetch_one(
+        "SELECT d.id, d.storage_hash, d.extraction_status, m.matter_uid::text AS matter_uid "
+        "FROM workspace_documents d JOIN workspace_matters m ON m.id = d.matter_id "
+        "WHERE d.document_uid::text = %s AND d.is_deleted = false", [document_uid])
+    return dict(row) if row else None
+
+
+def reading_progress(document_uid: str) -> dict[str, Any]:
+    row = fetch_one("SELECT metadata -> 'processing' -> 'reading' AS reading FROM workspace_documents "
+                    "WHERE document_uid::text = %s", [document_uid])
+    return dict((row or {}).get("reading") or {})
+
+
+def record_reading(document_uid: str, state: dict[str, Any], *, finished: bool = False, key: str = "reading") -> None:
+    """Write down how far the reading of a document has got, on the document."""
+    patch = {**state, "updated_at": _now(), **({"finished_at": _now()} if finished else {})}
+    with db_cursor(commit=True) as cur:
+        cur.execute(
+            "UPDATE workspace_documents SET metadata = jsonb_set(jsonb_set(COALESCE(metadata, '{}'::jsonb), "
+            "'{processing}', COALESCE(metadata -> 'processing', '{}'::jsonb)), ARRAY['processing', %s], "
+            "COALESCE(metadata -> 'processing' -> %s, '{}'::jsonb) || %s::jsonb), updated_at = NOW() "
+            "WHERE document_uid::text = %s", [key, key, as_jsonb(patch), document_uid])
+
+
+def reading_finished(document_uid: str, result: dict[str, Any]) -> None:
+    """Say, once, what reading a document produced: in the matter's history and
+    to the person who uploaded it. Counts only; the values are in the matter."""
+    from Backend.authz import audit as authz_audit
+
+    row = fetch_one("SELECT d.id, d.organization_id, d.matter_id, d.uploaded_by_user_id, d.title, d.file_name, "
+                    "d.feature, m.matter_uid::text AS matter_uid FROM workspace_documents d "
+                    "LEFT JOIN workspace_matters m ON m.id = d.matter_id WHERE d.document_uid::text = %s",
+                    [document_uid])
+    if not row:
+        return
+    with db_cursor(commit=True) as cur:
+        authz_audit.change(cur, None, "DOCUMENT_READ", organization_id=int(row["organization_id"]),
+                           resource_type="document", resource_id=document_uid, action="document.read",
+                           matter_id=row.get("matter_id"), feature=row.get("feature") or "documents",
+                           metadata={"recorded": result.get("recorded", 0), "proposed": result.get("proposed", 0),
+                                     "dropped": sum((result.get("dropped") or {}).values()),
+                                     "complete": bool(result.get("complete")), "version": result.get("version")})
+    recorded, proposed = int(result.get("recorded") or 0), int(result.get("proposed") or 0)
+    if not (recorded or proposed) or row.get("uploaded_by_user_id") is None:
+        return                                   # nothing to tell anyone
+    from Backend.notifications.service import notify
+
+    parts = []
+    if recorded:
+        parts.append(f"{recorded} {'detail' if recorded == 1 else 'details'} recorded")
+    if proposed:
+        parts.append(f"{proposed} for your review")
+    notify("document", "Madhav read a document",
+           body=f"{row.get('file_name') or row.get('title') or 'A document'}: " + ", ".join(parts) + ".",
+           href="/workspace/cases/" + str(row.get("matter_uid") or ""),
+           entity_type="workspace_document", entity_uid=document_uid,
+           organization_id=int(row["organization_id"]), user_id=int(row["uploaded_by_user_id"]),
+           # "Upload processed" already exists for this document; this is a
+           # second, different thing to say about it, once per reading.
+           dedupe=False)
 
 
 def _document_filters(matter_uid: str | None, feature: str | None = None) -> tuple[str, list[Any]]:
@@ -338,22 +678,56 @@ def count_documents_by_matter(matter_uids: list[str]) -> dict[str, int]:
 
 
 def list_documents(matter_uid: str | None = None, limit: int = 50, offset: int = 0,
-                   feature: str | None = None) -> list[dict[str, Any]]:
+                   feature: str | None = None, *, document_type: str | None = None, q: str | None = None,
+                   archived: str = "include", sort: str = "uploaded", order: str = "desc") -> list[dict[str, Any]]:
+    return list_page(matter_uid, limit, offset, feature, document_type=document_type, q=q, archived=archived,
+                     sort=sort, order=order)["results"]
+
+
+def list_page(matter_uid: str | None = None, limit: int = 50, offset: int = 0, feature: str | None = None, *,
+              document_type: str | None = None, q: str | None = None, archived: str = "include",
+              sort: str = "uploaded", order: str = "desc") -> dict[str, Any]:
+    """A page of documents the caller may read, and how many match in all.
+
+    A large case file is hundreds of documents: the list is paged, filtered and
+    ordered on the server, and each row says what state the document is in
+    (`processing`). `q` matches the title and the file name, not the contents;
+    searching inside a matter's documents is the case-scoped search.
+    """
     where, params = _document_filters(matter_uid, feature)
-    params.extend([limit, offset])
+    if document_type:
+        where += " AND d.document_type = %s"
+        params.append(document_type)
+    if q and q.strip():
+        where += " AND (d.title ILIKE %s OR d.file_name ILIKE %s)"
+        like = "%" + q.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+        params.extend([like, like])
+    if archived == "exclude":
+        where += " AND d.retention_state <> 'archived'"
+    elif archived == "only":
+        where += " AND d.retention_state = 'archived'"
+    elif archived != "include":
+        raise ValueError("'archived' is 'include', 'exclude' or 'only'.")
+    if sort not in SORTS or order not in ("asc", "desc"):
+        raise ValueError("Unknown sort.")
+    total = fetch_one(f"SELECT count(*) AS n FROM workspace_documents d "
+                      f"LEFT JOIN workspace_matters m ON m.id = d.matter_id WHERE {where}", params)
     rows = fetch_all(
         f"""
-        SELECT d.id, d.document_uid::text, d.document_type, d.title, d.file_name, d.mime_type, d.file_size_bytes, d.extraction_status, d.feature, d.classification, d.metadata, d.created_at, d.updated_at,
-               m.matter_uid::text
+        SELECT d.id, d.document_uid::text, d.document_type, d.title, d.file_name, d.mime_type, d.file_size_bytes, d.extraction_status, d.feature, d.classification, d.retention_state, d.metadata, d.created_at, d.updated_at,
+               m.matter_uid::text, u.full_name AS uploaded_by
         FROM workspace_documents d
         LEFT JOIN workspace_matters m ON m.id = d.matter_id
+        LEFT JOIN app_users u ON u.id = d.uploaded_by_user_id
         WHERE {where}
-        ORDER BY d.created_at DESC
+        ORDER BY {SORTS[sort]} {order.upper()}, d.id DESC
         LIMIT %s OFFSET %s
         """,
-        params,
+        [*params, limit, offset],
     )
-    return rows_to_jsonable(rows)
+    count = int((total or {}).get("n") or 0)
+    return {"results": [_shaped(r) for r in rows_to_jsonable(rows)], "total": count,
+            "has_more": offset + len(rows) < count}
 
 
 def get_document(document_uid: str, include_text: bool = False, verb: str = "view") -> dict[str, Any] | None:
@@ -365,15 +739,16 @@ def get_document(document_uid: str, include_text: bool = False, verb: str = "vie
     row = fetch_one(
         f"""
         SELECT d.id, d.document_uid::text, d.document_type, d.title, d.file_name, d.mime_type, d.file_size_bytes,
-               {cols} d.extraction_status, d.feature, d.classification, d.metadata, d.created_at, d.updated_at,
-               m.matter_uid::text
+               {cols} d.extraction_status, d.feature, d.classification, d.retention_state, d.metadata,
+               d.created_at, d.updated_at, m.matter_uid::text, u.full_name AS uploaded_by
         FROM workspace_documents d
         LEFT JOIN workspace_matters m ON m.id = d.matter_id
+        LEFT JOIN app_users u ON u.id = d.uploaded_by_user_id
         WHERE d.document_uid::text = %s AND d.organization_id = %s AND d.is_deleted = false
         """,
         [document_uid, ctx["organization_id"]],
     )
-    return to_jsonable(row) if row else None
+    return _shaped(to_jsonable(row)) if row else None
 
 
 def document_file(document_uid: str, *, download: bool) -> dict[str, Any] | None:
@@ -392,13 +767,53 @@ def document_file(document_uid: str, *, download: bool) -> dict[str, Any] | None
             "file_name": row.get("file_name")}
 
 
+def _clean_details(details: dict[str, Any]) -> dict[str, Any]:
+    """The details a lawyer records about a document, checked. An empty string
+    clears a detail; a key that is not a detail is refused."""
+    from Backend.casespace.fields import parse_date
+
+    unknown = sorted(set(details) - set(DETAIL_FIELDS))
+    if unknown:
+        raise ValueError(f"'{unknown[0]}' is not a detail of a document.")
+    out: dict[str, Any] = {}
+    for key, value in details.items():
+        if value is None:
+            continue
+        if key == "tags":
+            if not isinstance(value, list) or len(value) > 30:
+                raise ValueError("Tags are a list of at most 30.")
+            tags = list(dict.fromkeys(" ".join(str(t).split())[:60] for t in value if str(t).strip()))
+            out[key] = tags
+            continue
+        text = " ".join(str(value).split())
+        if key == "document_date" and text:
+            # Kept as written, with the date it was understood as beside it.
+            out["document_date_iso"] = parse_date(text)
+        if len(text) > (2000 if key == "description" else 300):
+            raise ValueError(f"That {key.replace('_', ' ')} is too long.")
+        out[key] = text or None
+    return out
+
+
 def update_document(document_uid: str, *, classification: str | None = None, feature: str | None = None,
-                    title: str | None = None) -> dict[str, Any] | None:
-    """Rename (edit), move between documents/evidence/strategy (classify — it
-    changes who can read it) or reclassify (classify)."""
+                    title: str | None = None, document_type: str | None = None,
+                    details: dict[str, Any] | None = None) -> dict[str, Any] | None:
+    """Rename or describe (edit), move between documents/evidence/strategy
+    (classify — it changes who can read it) or reclassify (classify).
+
+    `document_type` and `details` (its date, source, author, description and
+    tags) are what a lawyer knows about the document that the file does not
+    say. A type set here is kept: reading the document again never replaces it.
+    """
+    from Backend.authz import audit as authz_audit
     from Backend.authz.principal import bump_versions
 
     target = res.document(document_uid)
+    if document_type is not None and document_type not in DOCUMENT_TYPES:
+        raise ValueError("Unknown document type.")
+    cleaned = _clean_details(details) if details else {}
+    if title is not None and not title.strip():
+        raise ValueError("A document needs a name.")
     if classification is not None or feature is not None:
         guard.require("document.classify", target)
         p = guard.principal()
@@ -414,20 +829,176 @@ def update_document(document_uid: str, *, classification: str | None = None, fea
             matter = res.matter(id=target.matter_id) if target.matter_id else None
             guard.require("document.create", res.in_matter(matter, "document", feature=feature) if matter
                           else res.in_context(target.org_id, "document", feature=feature, creator=p.user_id))
-    if title is not None:
+    if title is not None or document_type is not None or cleaned:
         guard.require("document.edit", target)
     sets, params = [], []
-    for column, value in (("classification", classification), ("feature", feature), ("title", title)):
+    for column, value in (("classification", classification), ("feature", feature), ("title", title),
+                          ("document_type", document_type)):
         if value is not None:
             sets.append(f"{column} = %s")
-            params.append(value)
+            params.append(value.strip() if column == "title" else value)
+    if document_type is not None:
+        cleaned["type_set_by"] = guard.principal().user_id
+    if cleaned:
+        sets.append("metadata = jsonb_set(COALESCE(metadata, '{}'::jsonb), '{details}', "
+                    "COALESCE(metadata -> 'details', '{}'::jsonb) || %s::jsonb)")
+        params.append(as_jsonb(cleaned))
     if sets:
         with db_cursor(commit=True) as cur:
             cur.execute(f"UPDATE workspace_documents SET {', '.join(sets)}, updated_at = NOW() "
                         f"WHERE id = %s AND organization_id = %s", [*params, target.id, target.org_id])
             if classification is not None or feature is not None:
                 bump_versions(cur, f"org:{target.org_id}")
+            # Which things about it changed. Not what they were changed to.
+            changed = [name for name, value in (("classification", classification), ("kind", feature),
+                                                ("name", title), ("type", document_type)) if value is not None]
+            changed += sorted(k for k in cleaned if k in DETAIL_FIELDS)
+            authz_audit.change(cur, guard.principal(), "DOCUMENT_UPDATED", organization_id=target.org_id,
+                               resource_type="document", resource_id=target.uid, action="document.update",
+                               matter_id=target.matter_id, feature=target.feature, metadata={"changed": changed})
     return get_document(document_uid)
+
+
+# ---------------------------------------------------------------------------
+# Lifecycle: what depends on it, delete, archive, replace, read again
+# ---------------------------------------------------------------------------
+
+def dependents(document_uid: str) -> dict[str, Any]:
+    """What rests on this document, for the person about to delete it.
+
+    Deleting a document removes its words everywhere, so the things that quote
+    it change: values read from it lose their passage, and the ones nobody
+    confirmed leave the matter. This says how many, before it happens.
+    """
+    target = guard.document_or_404(document_uid)
+    out = {"document_uid": target.uid, "values_confirmed": 0, "values_unconfirmed": 0, "proposals_pending": 0,
+           "shares": 0, "may_delete": guard.check("document.delete", target).allowed,
+           "legal_hold": bool((target.state or {}).get("legal_hold"))}
+    from Backend.casespace import retention as casespace_retention
+
+    out.update(casespace_retention.document_dependents(int(target.id)))
+    shares = fetch_one("SELECT count(*) AS n FROM resource_shares WHERE resource_type = 'document' "
+                       "AND resource_id = %s AND status = 'active'", [target.id]) or {}
+    out["shares"] = int(shares.get("n") or 0)
+    parts = []
+    if out["values_unconfirmed"]:
+        n = out["values_unconfirmed"]
+        parts.append(f"{n} {'detail' if n == 1 else 'details'} read from it and not yet confirmed will leave the matter")
+    if out["values_confirmed"]:
+        n = out["values_confirmed"]
+        parts.append(f"{n} confirmed {'detail' if n == 1 else 'details'} will stay, without the passage "
+                     f"{'it was' if n == 1 else 'they were'} read from")
+    if out["proposals_pending"]:
+        n = out["proposals_pending"]
+        parts.append(f"{n} {'suggestion' if n == 1 else 'suggestions'} waiting for review will be removed")
+    if out["shares"]:
+        n = out["shares"]
+        parts.append(f"{n} shared {'link' if n == 1 else 'links'} will stop working")
+    out["message"] = ("Deleting this document removes it from the matter"
+                      + (": " + "; ".join(parts) + "." if parts else ". Nothing else in the matter rests on it.")
+                      + " It can be restored until it is permanently removed.")
+    return out
+
+
+def delete_document(document_uid: str, *, reason: str = "") -> dict[str, Any]:
+    """Schedule a document for deletion, like a matter or a draft: hidden at
+    once, restorable through the grace period, then removed with everything
+    derived from it. A legal hold refuses it."""
+    from Backend.retention import deletion
+
+    guard.document_or_404(document_uid)
+    return deletion.request(guard.principal(), "document", document_uid, reason=reason)
+
+
+def set_archived(document_uid: str, archived: bool) -> dict[str, Any] | None:
+    """Put a document aside without deleting it, or bring it back. An archived
+    document stays readable and stays the source of what was read from it; it
+    is simply no longer among the working papers."""
+    from Backend.retention import service as retention
+
+    guard.document_or_404(document_uid)
+    retention.schedule(guard.principal(), "document", document_uid, state="archived" if archived else "active",
+                       reason="archived from the matter" if archived else "restored to the matter")
+    return get_document(document_uid)
+
+
+async def replace_document(document_uid: str, file: UploadFile, *, idempotency_key: str | None = None
+                           ) -> dict[str, Any]:
+    """A new version of a document.
+
+    An uploaded file is never changed in place: what was read from it was read
+    from those bytes. Replacing it stores the new file as a new document that
+    says which one it supersedes, and puts the old one aside (archived, still
+    readable, still the source of what it was the source of). Reading the new
+    one may then propose updates, which a lawyer reviews like any other.
+    """
+    old = guard.document_or_404(document_uid, "edit")
+    matter = res.matter(id=old.matter_id) if old.matter_id else None
+    row = fetch_one("SELECT title, document_type, classification, feature, metadata FROM workspace_documents "
+                    "WHERE id = %s", [old.id]) or {}
+    new = await save_upload(file, matter.uid if matter else None, idempotency_key=idempotency_key,
+                            feature=row.get("feature") or "documents", classification=row.get("classification"),
+                            supersedes=old.uid)
+    details = (row.get("metadata") or {}).get("details") or {}
+    with db_cursor(commit=True) as cur:
+        # The new version starts with what the lawyer had said about the old one.
+        cur.execute("UPDATE workspace_documents SET title = %s, document_type = %s, metadata = jsonb_set("
+                    "COALESCE(metadata, '{}'::jsonb), '{details}', %s::jsonb) WHERE document_uid::text = %s",
+                    [row.get("title"), row.get("document_type"), as_jsonb(details), new["document_uid"]])
+        cur.execute("UPDATE workspace_documents SET metadata = COALESCE(metadata, '{}'::jsonb) || %s::jsonb "
+                    "WHERE id = %s", [as_jsonb({"superseded_by": new["document_uid"]}), old.id])
+    try:
+        set_archived(old.uid, True)
+    except Exception as exc:                     # the new version is stored either way
+        log.info("document %s was replaced but could not be archived: %s", old.uid, type(exc).__name__)
+    return {**(get_document(new["document_uid"]) or {}), "workflow_id": new.get("workflow_id"),
+            "job_id": new.get("job_id"), "duplicate_of": new.get("duplicate_of", [])}
+
+
+def versions(document_uid: str) -> list[dict[str, Any]]:
+    """This document and the ones it replaced or was replaced by, oldest first,
+    as far as the caller may read them."""
+    guard.document_or_404(document_uid)
+    where, params = guard.scope("document", "view", "d")
+    seen: dict[str, dict[str, Any]] = {}
+    frontier = [document_uid]
+    while frontier and len(seen) < 50:
+        rows = fetch_all(
+            f"""
+            SELECT d.document_uid::text AS document_uid, d.title, d.file_name, d.file_size_bytes, d.retention_state,
+                   d.created_at, d.metadata ->> 'supersedes' AS supersedes,
+                   d.metadata ->> 'superseded_by' AS superseded_by, u.full_name AS uploaded_by
+            FROM workspace_documents d LEFT JOIN app_users u ON u.id = d.uploaded_by_user_id
+            WHERE {where} AND d.is_deleted = false AND d.document_uid::text = ANY(%s)
+            """,
+            [*params, frontier])
+        frontier = []
+        for row in rows:
+            if row["document_uid"] in seen:
+                continue
+            seen[row["document_uid"]] = row
+            frontier += [u for u in (row.get("supersedes"), row.get("superseded_by")) if u and u not in seen]
+    ordered = sorted(seen.values(), key=lambda r: r["created_at"])
+    return rows_to_jsonable([{**r, "current": not r.get("superseded_by")} for r in ordered])
+
+
+def reprocess(document_uid: str) -> dict[str, Any]:
+    """Read a document again from its stored file: after a failure, or after an
+    OCR engine was installed. Nothing already recorded from it is removed; what
+    the new reading finds is weighed against it like any other source."""
+    from Backend.orchestration import request_manager as rm
+
+    target = guard.document_or_404(document_uid, "edit")
+    row = fetch_one("SELECT storage_path FROM workspace_documents WHERE id = %s", [target.id]) or {}
+    if stored_file_path(row.get("storage_path")) is None:
+        raise DocumentError("no_file", "The stored file for this document is no longer available.")
+    execute("UPDATE workspace_documents SET extraction_status = 'pending', updated_at = NOW() WHERE id = %s",
+            [target.id])
+    handle = rm.submit("documents.ingest", {"document_uid": target.uid, "again": _now()})
+    out = get_document(document_uid) or {}
+    out["workflow_id"] = str(handle.workflow["workflow_uid"])
+    out["job_id"] = handle.job_uid
+    return out
 
 
 def get_document_chunks(document_uid: str, limit: int = 100) -> list[dict[str, Any]]:

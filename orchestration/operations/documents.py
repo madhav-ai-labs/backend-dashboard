@@ -60,6 +60,21 @@ def _extract(ctx: JobContext) -> ExecutorResult:
         summary = service.extract_document(_uid(ctx), before_commit=ctx.before_commit)
     except LookupError as exc:
         raise _missing(exc) from None
+    # Indexed by meaning in the same job, on this machine. Not a step of its
+    # own: a second HEAVY job per upload would halve how many documents a
+    # lawyer can upload at once under the same quota. It never fails the
+    # extraction — a document that could not be embedded is still searchable
+    # by its words, and its record says which.
+    ctx.stage("indexing")
+    try:
+        summary["embedded"] = service.embed_document(_uid(ctx)).get("embedded", 0)
+    except LookupError as exc:
+        raise _missing(exc) from None
+    except Exception as exc:  # noqa: BLE001
+        from Backend.documents.service import log
+
+        log.warning("document %s was extracted but not embedded: %s", _uid(ctx), type(exc).__name__)
+        summary["embedded"] = 0
     return ExecutorResult(result=summary, emit_done=False)
 
 
@@ -105,12 +120,24 @@ def _ingest(payload: dict[str, Any], tenant) -> list[WorkflowStep]:
     if not uid:
         raise OrchestrationError("invalid_input", "document_uid is required.")
     step = {"document_uid": uid}
-    return [
+    steps = [
         WorkflowStep("extract", "documents.extract", step),
         WorkflowStep("timeline", "documents.timeline", step, depends_on=("extract",)),
         WorkflowStep("issues", "documents.issues", step, depends_on=("extract",)),
         WorkflowStep("finalise", "documents.finalise", step, depends_on=("extract", "timeline", "issues")),
     ]
+    from Backend.casespace import facts
+    from Backend.documents import service
+
+    where = service.matter_of(uid)
+    if where is not None and facts.available():
+        # A document in a matter is also read into that matter: the patterns at
+        # once, the model later (`operations/casespace.py`).
+        steps.append(WorkflowStep("scan", "casespace.scan_document",
+                                  {"document_uid": uid, "matter_uid": where["matter_uid"],
+                                   **({"again": payload["again"]} if payload.get("again") else {})},
+                                  depends_on=("finalise",)))
+    return steps
 
 
 registry.register(Operation(
