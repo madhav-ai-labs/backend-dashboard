@@ -326,6 +326,23 @@ def _derived(req: dict[str, Any]) -> dict[str, Any]:
         from Backend.documents.service import purge_derived
 
         out.update(purge_derived(rid))
+        # What was read from it and recorded on its matter: the quoted passages
+        # go, and a value nobody confirmed goes with them.
+        from Backend.casespace.retention import purge_document
+
+        out["casespace"] = purge_document(rid, req.get("resource_uid"))
+    elif rtype == "matter":
+        # Everything recorded about the matter. Its row stays as a tombstone,
+        # so nothing cascades; this is what removes it.
+        from Backend.casespace.retention import purge_matter
+
+        out["casespace"] = purge_matter(rid)
+    elif rtype == "artifact" and req.get("resource_uid"):
+        # What a lawyer said while drafting it and the matter was offered:
+        # undecided offers go with the draft; decided ones lose the sentence.
+        from Backend.casespace.draft_context import purge_artifact
+
+        out["casespace"] = purge_artifact(str(req["resource_uid"]))
     with db_cursor(commit=True) as cur:
         if rtype == "artifact":
             # Earlier versions kept for undo, and the evidence it was written from.
