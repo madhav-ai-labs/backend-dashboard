@@ -57,6 +57,13 @@ def _feature_error(exc: BaseException, legacy_code: str) -> BaseException:
         return exc
     if isinstance(exc, OrchestrationError) and (exc.code in _CONTROL or "code" in exc.data):
         return exc
+    if isinstance(exc, OrchestrationError) and exc.data.get("matter_content"):
+        # A draft for a matter that could only be written on this deployment,
+        # and could not be just now (`llm/adapter._matter_refusal`). It keeps
+        # its own class and its own words: a 503 to try again, saying that
+        # nothing was sent elsewhere. Relabelled as a generic generation
+        # failure it would reach a blocking caller as an unexplained 500.
+        return exc
     from fastapi import HTTPException
 
     err = classify_exception(exc)

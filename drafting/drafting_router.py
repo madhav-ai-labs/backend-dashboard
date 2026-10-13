@@ -414,7 +414,11 @@ def build_draft_prompt(
     evidence: list[dict[str, Any]],
     template_key: str,
     regime: str = statutory.REGIME_UNKNOWN,
+    matter_block: str = "",
 ) -> str:
+    """`matter_block` is what a matter's CaseSpace records, already fenced
+    (`casespace/draft_context.apply`). Empty outside a matter, where this
+    prompt is exactly what it was before a matter could supply anything."""
     tmpl = TEMPLATES[template_key]
     tone_instr = TONE_INSTRUCTIONS.get(req.tone, TONE_INSTRUCTIONS["formal"])
     language_instr = LANGUAGE_PROMPTS.get(req.language, "")
@@ -465,7 +469,7 @@ RELIEF SOUGHT:
 {req.relief_sought or '[TO BE SPECIFIED BASED ON THE FACTS ABOVE]'}
 {acts_block}
 {citations_block}
-{_evidence_block(evidence)}
+{_evidence_block(evidence)}{matter_block}
 {_criminal_extras(req)}
 {_civil_extras(req)}
 {_contract_extras(req)}
@@ -694,6 +698,24 @@ class _GeneratePrep:
     regime: str
     evidence: list[dict[str, Any]]
     prompt: str
+    #: What the draft's matter supplied (`casespace.draft_context.DraftContext`).
+    #: None for a draft that is not in a matter.
+    matter: Any = None
+
+
+def _matter_context(payload: DraftRequest):
+    """A draft in a matter starts from what that matter already records.
+
+    This is the one place drafting meets a matter's content, and it does not
+    read any of it itself: `casespace/draft_context.py` opens the scope as the
+    person the draft is for, fills the request's empty slots, and hands back a
+    fenced block. A draft with no matter never reaches it.
+    """
+    if not payload.matter_uid:
+        return payload, None
+    from Backend.casespace import draft_context
+
+    return draft_context.apply(payload)
 
 
 def _prepare_generate(payload: DraftRequest) -> _GeneratePrep:
@@ -706,6 +728,9 @@ def _prepare_generate(payload: DraftRequest) -> _GeneratePrep:
     template_match = _resolve_or_400(payload.draft_type)
     template_key = template_match.template_key
     payload = _absorb_inputs(payload)
+    # Before the regime is resolved: an FIR date the matter records decides
+    # which criminal code applies, exactly as one typed into the form does.
+    payload, matter = _matter_context(payload)
     regime = statutory.resolve_regime(statutory.parse_date(payload.fir_date))
 
     evidence: list[dict[str, Any]] = []
@@ -728,8 +753,42 @@ def _prepare_generate(payload: DraftRequest) -> _GeneratePrep:
         tmpl=TEMPLATES[template_key],
         regime=regime,
         evidence=evidence,
-        prompt=build_draft_prompt(payload, evidence, template_key, regime),
+        prompt=build_draft_prompt(payload, evidence, template_key, regime,
+                                  matter_block=matter.block if matter is not None else ""),
+        matter=matter,
     )
+
+
+def _matter_result(prep: _GeneratePrep, artifact: dict[str, Any]) -> dict[str, Any]:
+    """For a draft in a matter: what it was given, and anything the lawyer
+    typed that the matter does not record, offered back for review. Nothing
+    for a draft outside one, whose response is unchanged."""
+    if prep.matter is None:
+        return {}
+    updates: list[dict[str, Any]] = []
+    try:
+        from Backend.casespace import draft_context
+
+        updates = draft_context.after_generate(artifact, prep.matter)
+    except Exception:  # noqa: BLE001 - the draft is saved; an offer that could not be made does not undo it
+        log.exception("Could not offer what was said while drafting to the matter")
+    return {"matter_context": prep.matter.summary(), "context_updates": updates}
+
+
+def _said_while_editing(artifact: dict[str, Any], instruction: str) -> dict[str, Any]:
+    """A fact stated in an editing instruction ("custody started on 16 March,
+    not 14 March") is offered to the draft's matter as a proposal. It changes
+    nothing there until a lawyer accepts it. A draft outside a matter adds
+    nothing to the response."""
+    if not artifact.get("matter_id"):
+        return {}
+    try:
+        from Backend.casespace import draft_context
+
+        return {"context_updates": draft_context.offer(artifact, instruction)}
+    except Exception:  # noqa: BLE001 - an edit is never refused because an offer could not be made
+        log.exception("Could not offer what was said while editing to the matter")
+        return {"context_updates": []}
 
 
 def _finalise_generate(prep: _GeneratePrep, content: str) -> dict[str, Any]:
@@ -803,9 +862,13 @@ def _finalise_generate(prep: _GeneratePrep, content: str) -> dict[str, Any]:
             # drafting rules this draft was generated and checked under.
             "rule_versions": rule_versions(),
         },
-        payload.metadata,
+        # A draft in a matter remembers which recorded facts and which
+        # passages it was given, so it can say later that one has changed.
+        {**payload.metadata, "context_used": prep.matter.as_metadata()} if prep.matter is not None
+        else payload.metadata,
     )
     return {
+        **_matter_result(prep, artifact),
         "artifact": artifact,
         "evidence": prep.evidence,
         "verification_note": " ".join(notes),
@@ -1051,6 +1114,7 @@ def _commit_refine(prep: _RefinePrep, instruction: str, new_content: str,
     # reflow would train the lawyer to ignore the summary.
     if not new_content or refine.normalise(new_content) == refine.normalise(previous):
         return {
+            **_said_while_editing(prep.artifact, instruction),
             "status": refine.NO_CHANGE,
             "changes": [],
             "summary": refine.build_summary(refine.NO_CHANGE, [], []),
@@ -1109,6 +1173,7 @@ def _commit_refine(prep: _RefinePrep, instruction: str, new_content: str,
     update_artifact_content_json(uid, {"statutory_validation": validation.as_dict()})
 
     return {
+        **_said_while_editing(prep.artifact, instruction),
         "status": refine.CHANGED,
         "changes": [c.as_dict() for c in changes],
         "summary": refine.build_summary(refine.CHANGED, changes, sections, drift, rule),
