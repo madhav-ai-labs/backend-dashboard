@@ -49,6 +49,11 @@ from Backend.support.service import SupportError
 from Backend.authz.entitlements import LimitReached
 from Backend.authz.guard import AccessDenied
 from Backend.authz.router import router as authz_router
+from Backend.casespace.facts import ContextError
+from Backend.casespace.fields import FieldError
+from Backend.casespace.router import router as casespace_router
+from Backend.casespace.research.router import router as casespace_research_router
+from Backend.casespace.scope import ScopeError
 from Backend.config import get_settings
 from Backend.db import close_pool, init_pool
 from Backend.documents.router import router as documents_router
@@ -209,6 +214,10 @@ app.include_router(external_router)
 # Published notices and their acceptance. Reading needs no session.
 app.include_router(policies_router)
 app.include_router(study_router)
+# CaseSpace: what is recorded about one matter, and the one door through which
+# its content reaches a model.
+app.include_router(casespace_router)
+app.include_router(casespace_research_router)
 
 
 @app.get("/")
@@ -297,6 +306,22 @@ async def deletion_error(_: Request, err: DeletionError):
 @app.exception_handler(LimitReached)
 async def plan_limit_reached(_: Request, err: LimitReached):
     return _error(err.status, err.code, err.message)
+
+
+@app.exception_handler(ScopeError)
+async def scope_error(_: Request, err: ScopeError):
+    return _error(err.status, err.code, err.message)
+
+
+@app.exception_handler(ContextError)
+async def context_error(_: Request, err: ContextError):
+    return _error(err.status, err.code, err.message)
+
+
+@app.exception_handler(FieldError)
+async def field_error(_: Request, err: FieldError):
+    # A field or a value that cannot be recorded. The sentence is ours.
+    return _error(422, "invalid_value", str(err))
 
 
 @app.exception_handler(PolicyError)
