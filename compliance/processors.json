@@ -5,7 +5,7 @@
    "name": "Ollama (local model runtime)",
    "configured_by": "LLM_PROVIDER=ollama, OLLAMA_URL, OLLAMA_MODEL",
    "default": "on, at http://localhost:11434",
-   "receives": "Every prompt: passages of public judgments, the user's question, the facts typed for a draft, and the text of a draft being refined or reviewed. Never the text of an uploaded document.",
+   "receives": "Every prompt: passages of public judgments, the user's question, the facts typed for a draft, and the text of a draft being refined or reviewed. For work inside a matter, also a context pack built from that matter for the one task in hand (casespace/context.py): passages of its documents and its recorded facts, as far as the person asking may read them, with contact details and identity numbers removed.",
    "location": "The same host as the API, by default. Wherever OLLAMA_URL points.",
    "trains_on_data": "No: a local runtime serving fixed weights.",
    "due_diligence": "None needed while it runs on the deployment's own host. If OLLAMA_URL is moved to another machine, that machine becomes a processor."
@@ -14,7 +14,7 @@
    "name": "External model provider (OpenAI-compatible)",
    "configured_by": "EXTERNAL_LLM_ENABLED, LLM_FALLBACK_PROVIDER, LLM_FALLBACK_URL, LLM_FALLBACK_API_KEY, LLM_FALLBACK_MODEL",
    "default": "off: EXTERNAL_LLM_ENABLED=false",
-   "receives": "A redacted prompt, only for a workspace that has explicitly authorized sending case data outside (llm/governance.py). Every transfer is audited as EXTERNAL_LLM_TRANSFER before it leaves.",
+   "receives": "A redacted prompt, only for a workspace that has explicitly authorized sending case data outside (llm/governance.py). A prompt that carries a matter's content is sent only if, in addition, the workspace authorized the matter_content data class, the firm's external-AI policy is on, the person asking may export the matter's documents, the matter is not marked local-only, and nothing in it is privileged; reading and indexing a document are never sent. Every transfer is audited as EXTERNAL_LLM_TRANSFER, with the matter it came from, before it leaves.",
    "location": "Not known from this code: whichever provider is configured.",
    "trains_on_data": "Not known from this code: it depends on the provider's terms.",
    "due_diligence": "UNASSIGNED. Before this is switched on: purpose, data categories, region, retention, training, subprocessors, deletion and incident terms (risk register section 34)."
@@ -54,6 +54,15 @@
    "location": "In the API process.",
    "trains_on_data": "No.",
    "due_diligence": "Model licence: see model_licences.md."
+  },
+  {
+   "name": "Web research provider (none configured)",
+   "configured_by": "WEB_RESEARCH_PROVIDER, WEB_RESEARCH_API_KEY, WEB_RESEARCH_URL",
+   "default": "off: WEB_RESEARCH_PROVIDER is empty, and no provider adapter ships with this code, so naming one sends nothing until an adapter is registered (casespace/research/web/provider.py)",
+   "receives": "Nothing today. If a provider is added: one short, general legal question per search, after this matter's names, numbers, dates, amounts, quoted text and identifiers have been struck (casespace/research/web/sanitize.py). Never a document, a passage, a recorded detail or a client identifier. Nothing at all for a privileged matter, a matter marked for local processing only, or an organisation whose policy forbids sending anything outside. Each search is audited before it is sent (MATTER_WEB_SEARCH), with the question as sent.",
+   "location": "Not applicable until a provider is chosen.",
+   "trains_on_data": "Not known until a provider is chosen. Must be established before one is configured.",
+   "due_diligence": "UNASSIGNED. Choosing a provider is adding a processor: review it and record it here first."
   },
   {
    "name": "Hosting, database host and backups",

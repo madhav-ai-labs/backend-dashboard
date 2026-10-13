@@ -216,6 +216,12 @@ class Settings(BaseSettings):
     # ⚠️ The platform-wide switch for external models. Even when on, nothing is
     # sent without an organisation's explicit authorization (llm/governance.py).
     external_llm_enabled: bool = Field(default=False, alias="EXTERNAL_LLM_ENABLED")
+    # Web research for a matter (casespace/research/web/). Empty means off: no
+    # provider ships with this code, so naming one here does nothing until its
+    # adapter is registered. Only a sanitised, generic legal query is ever sent.
+    web_research_provider: str = Field(default="", alias="WEB_RESEARCH_PROVIDER")
+    web_research_api_key: str = Field(default="", alias="WEB_RESEARCH_API_KEY")
+    web_research_url: str = Field(default="", alias="WEB_RESEARCH_URL")
     orchestration_plan_weights: str = Field(default="", alias="ORCHESTRATION_PLAN_WEIGHTS")          # JSON
     orchestration_reserved_capacity: str = Field(default="", alias="ORCHESTRATION_RESERVED_CAPACITY")  # JSON
     orchestration_urgent_plans: str = Field(default="", alias="ORCHESTRATION_URGENT_PLANS")          # JSON list
