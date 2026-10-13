@@ -1,0 +1,16 @@
+{
+ "version": 1,
+ "about": "Questions for measuring matter research against expected authorities. An item is scored only when a lawyer has reviewed it (`reviewed: true`, with who and when) and listed the citations a correct search should surface. None has been reviewed yet: the expected lists below are empty on purpose, and the harness reports every item as unreviewed rather than inventing a score.",
+ "items": [
+  {"id": "bail-after-chargesheet", "question": "Whether anticipatory bail remains available after the chargesheet is filed", "area": "criminal procedure", "expected_citations": [], "reviewed": false, "reviewed_by": null, "reviewed_on": null},
+  {"id": "default-bail", "question": "When does the right to default bail accrue and when is it extinguished", "area": "criminal procedure", "expected_citations": [], "reviewed": false, "reviewed_by": null, "reviewed_on": null},
+  {"id": "delay-fir", "question": "Effect of unexplained delay in lodging the first information report", "area": "criminal evidence", "expected_citations": [], "reviewed": false, "reviewed_by": null, "reviewed_on": null},
+  {"id": "circumstantial-chain", "question": "Requirements for a conviction resting on circumstantial evidence", "area": "criminal evidence", "expected_citations": [], "reviewed": false, "reviewed_by": null, "reviewed_on": null},
+  {"id": "quashing-482", "question": "When may an FIR be quashed under Section 482 CrPC", "area": "criminal procedure", "expected_citations": [], "reviewed": false, "reviewed_by": null, "reviewed_on": null},
+  {"id": "cheque-dishonour-presumption", "question": "Presumption under Section 139 of the Negotiable Instruments Act and how it is rebutted", "area": "commercial", "expected_citations": [], "reviewed": false, "reviewed_by": null, "reviewed_on": null},
+  {"id": "temporary-injunction", "question": "Tests for the grant of a temporary injunction", "area": "civil procedure", "expected_citations": [], "reviewed": false, "reviewed_by": null, "reviewed_on": null},
+  {"id": "natural-justice-hearing", "question": "When is an order vitiated for want of an opportunity of hearing", "area": "administrative law", "expected_citations": [], "reviewed": false, "reviewed_by": null, "reviewed_on": null},
+  {"id": "article-21-speedy-trial", "question": "Right to speedy trial under Article 21 and its effect on bail", "area": "constitutional law", "expected_citations": [], "reviewed": false, "reviewed_by": null, "reviewed_on": null},
+  {"id": "condonation-delay", "question": "What is sufficient cause for condonation of delay", "area": "limitation", "expected_citations": [], "reviewed": false, "reviewed_by": null, "reviewed_on": null}
+ ]
+}
