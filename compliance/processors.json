@@ -5,7 +5,7 @@
    "name": "Ollama (local model runtime)",
    "configured_by": "LLM_PROVIDER=ollama, OLLAMA_URL, OLLAMA_MODEL",
    "default": "on, at http://localhost:11434",
-   "receives": "Every prompt: passages of public judgments, the user's question, the facts typed for a draft, and the text of a draft being refined or reviewed. For work inside a matter, also a context pack built from that matter for the one task in hand (casespace/context.py): passages of its documents and its recorded facts, as far as the person asking may read them, with contact details and identity numbers removed.",
+   "receives": "Every prompt: passages of public judgments, the user's question, the facts typed for a draft, and the text of a draft being refined or reviewed. For work inside a matter, also a context pack built from that matter for the one task in hand (casespace/context.py): passages of its documents and its recorded facts, as far as the person asking may read them, with contact details and identity numbers removed. For a Study Mode question that carries the person's own material, also that material: text they pasted or passages of a file they attached. Such a question is never sent to any other model.",
    "location": "The same host as the API, by default. Wherever OLLAMA_URL points.",
    "trains_on_data": "No: a local runtime serving fixed weights.",
    "due_diligence": "None needed while it runs on the deployment's own host. If OLLAMA_URL is moved to another machine, that machine becomes a processor."

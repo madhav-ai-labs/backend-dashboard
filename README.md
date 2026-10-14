@@ -40,6 +40,7 @@ Backend/
   cases/          case viewer, paragraphs, citations, PDF, annotations
   research/       Research Mode: presets, archive, progressive loader
   rag/            evidence-grounded answers and their guardrails
+  study/          Study Mode: intent, presentations, typed blocks, provenance, supplied material
   healing/        metadata corrections, review queue
   precedent/      treatment analysis and citation chains
   drafting/       templates, generation, refine, review, statutory validation, PDF export
@@ -189,6 +190,9 @@ Three suites read source and records rather than the database, and run in a seco
 `authz_fixture.py remove-matter <uid>` is for suites that make a matter to test with. Deleting a
 matter only schedules it, so the fixture runs the purge today and drops the rows a purge keeps. It
 refuses a matter that is more than two hours old or has not been deleted.
+`authz_fixture.py remove-session <uid>` does the same for the one History entry a browser suite
+makes (`history-check.mjs`, a Study session): it removes only a session under two hours old that
+carries the suite's own title.
 
 `scripts/test_parse_inputs.py` checks query parsing and `scripts/research_check.py` checks Research
 Mode retrieval. `boolean/tests/test_boolean.py` targets earlier parser modules, not the live
@@ -491,7 +495,7 @@ frame and no results**: when the stream closes, read the result from `GET /jobs/
 | `POST /research/refresh` | Regenerate stale analyses |
 | `POST /research` | One analysis, blocking |
 | `POST /rag/answer`, `POST /rag/answer/stream` | An evidence-grounded answer. The stream is the nine research sections for the research styles and one section, `Answer`, for any other `style` |
-| `POST /study/answer/stream` | Study Mode: one question (`question`, optional `template`) answered from the judgments, streamed. See below |
+| `POST /study/answer/stream`, `GET /study/...` | Study Mode. Its own section below; listed here only because it reads the same corpus |
 | `GET /rag/citation` | Resolve one citation |
 | `GET /healing/...`, `POST /healing/...` | Metadata health for a case, the correction review queue |
 
@@ -645,37 +649,153 @@ work as it happens, so the table grows with use and holds what people searched f
   no history, including for database and boolean searches and for drafts. That is how it has
   always been and is an access decision, not an oversight to fix in passing.
 - `POST /sessions/{uid}/messages`, `/branch` and the memory bridge are not used by the frontend.
-  Study Mode writes a session and its two messages together, in one transaction.
+  Study Mode writes a session and a turn's two messages together, in one transaction, and adds a
+  follow-up's two messages to the session it follows.
 
 ## Study Mode
 
-`POST /study/answer/stream` answers one question in plain language from the judgments
-(`study/service.py`). It is a `study.answer` job, admitted under the same plan allowance as a corpus
-answer (`rag_corpus`).
+Study Mode explains the law to someone learning it: one question, answered in the form the question
+needs, with every part of the answer marked with where it came from (`study/`). It is separate from
+Research Mode. Its job lives in `orchestration/operations/study.py`, it calls search, retrieval and
+the citation checks as a library, and it changes none of them. A question is a `study.answer` job,
+admitted under the same plan allowance as a corpus answer (`rag_corpus`).
 
-- **Request:** `question`, and optionally `template`, one of `constitutional-validity`,
-  `compare-procedures`, `summarize-case-law`, `check-citations`, `explain-judgment`,
-  `understand-doctrine` (`study/templates.py`; the ids and openings are a contract with the
-  frontend's `lib/study-data.ts`). Any other field or template is a `422`.
+**What it can and cannot consult** is the first thing to know, and `GET /study/capabilities` states
+it for the deployment: the judgments held here (Supreme Court of India, to the corpus's last date),
+text or a file the person supplies, and the model's general knowledge. It holds **no statute text**,
+no High Court or tribunal judgments, no official sources, and no web provider is configured. An
+answer that depends on one of those says so in its `coverage`; it does not approximate it.
+
+### How a question is answered
+
+| Step | Module | |
+|---|---|---|
+| Intent | `intent.py` | Rules, no model. From the question, the template, a requested `format` and a `follow_up` it decides a **presentation**, the depth, whether a judgment is named, year limits, and whether the question asks for a real-world decision. Versioned (`INTENT_VERSION`) |
+| Evidence | `retrieval.py`, `material.py` | The existing services, chosen by the plan: passages for a concept, one judgment's passages when the question identifies it beyond doubt, a search result set for "which cases…", both sides for a comparison. Supplied material becomes passages of its own |
+| Writing | `presentations.py`, `service.py` | The model writes Markdown under the presentation's fixed headings (style `study_tutor`). The four presentations in `intent.NO_MODEL` (`authorities`, `recent`, `status`, `clarify`) are assembled from results and records with no generation |
+| Structure | `blocks.py` | The Markdown is parsed into typed blocks (`blocks.TYPES`). Structure it cannot read becomes paragraphs and is counted. Nothing the model writes is treated as HTML |
+| Provenance | `provenance.py` | **The server decides where each sentence came from, not the model.** See below |
+| Checking | `rag/hallucination_guard`, `rag/verification_report` | Unchanged, and run on the source-backed text only |
+
+There are 22 presentations (`presentations.IDS`): `concept`, `plain`, `concise`, `provision`,
+`case_analysis`, `comparison`, `contrast`, `process`, `timeline`, `rule_exceptions`,
+`interpretations`, `hypothetical`, `what_if`, `document`, `relationships`, `learning_path`,
+`verify`, `practice`, `authorities`, `recent`, `status`, `clarify`. Nine may be asked for by name
+(`presentations.SELECTABLE`).
+
+### Provenance: sourced and general text are kept apart
+
+- A sentence that ends with a source label (`[E1]`, `[S2]`) is **sourced** (`madhav_database`, or
+  `user_material` for a passage the person supplied). A label covers the unlabelled sentences
+  before it in the same paragraph.
+- A sentence with no label is **`general_knowledge`** and is returned labelled, word for word,
+  "General model knowledge — not verified against a source". The two never share a block: a mixed
+  paragraph is split.
+- A label is not taken on trust. If the passage it points at does not share the sentence's words
+  (`provenance._supported`, a lexical test), the sentence is demoted to general knowledge and the
+  demotion is counted in a sentence of `verification.notes`.
+- **A general sentence may not name a judgment, give a citation or quote.** One that does is
+  removed, and the removal is reported in `removed[]` with its reason. Citations are never invented
+  into an answer: this is the rule that enforces it.
+- A worked example is always general, whatever it is labelled.
+- `verification_status` is still earned only from the existing guard, on the sourced text. An
+  answer with general parts is capped: `grounding: mixed` is at most `partially_verified`, and
+  `grounding: general` is `unverified`. General text never raises a status.
+- With no passages at all the answer is general knowledge only, says that nothing in the database
+  supports it, and is `unverified`. With the model off or failing, nothing is written and the
+  passages found are returned (`insufficient_evidence`).
+- **A judgment named in the question that cannot be identified** gets no analysis. The answer is
+  `needs_clarification`, with the closest judgments held to choose from.
+- A judgment's later treatment (`status`) is read from findings already derived, says how far the
+  reading went, and never says the judgment is or is not good law.
+
+### Routes
+
+| Route | |
+|---|---|
+| `POST /study/answer/stream` | One question, streamed as a job. Body: `question`, and optionally `template`, `format`, `depth` (`concise`, `standard`, `deep`), `plain_language`, `source_first`, `year_from`, `year_to`, `case_uid`, `material_text`, `material_uid`, `session_uid`, `follow_up`. Any other field or value is a `422`; a `follow_up` needs a `session_uid` |
+| `GET /study/sessions/{uid}` | A kept conversation: its turns in order, each with its blocks, sources and status. `404` for a session that is not the caller's or is not a study conversation |
+| `GET /study/capabilities` | What can be consulted here and what cannot, each with its reason; the corpus bounds; the formats, depths, follow-ups, feedback categories and provenance labels |
+| `POST /study/feedback` | `session_uid`, `turn`, `category`, optional `note`. One row per person, turn and category |
+| `POST /study/material`, `GET` and `DELETE /study/material/{uid}` | Attach a file to ask about, read its state, remove it |
+| `GET /study/material` | The study files the caller may see: their own, and under the organization's review policy those they may review |
+
 - **Frames:** `stage` (`retrieving`, `generating`, `validating`, each carrying the `job_id`),
   `token` (provisional text), then `done` with the result. Stop is `POST /jobs/{job_id}/cancel`.
-- **Result:** `status` (`ok` or `insufficient_evidence`), `answer`, `verification_status` (the
-  vocabulary Research Mode uses), `verification`, and `evidence`: each passage with its label,
-  text, paragraph and the `case_uid` that opens its judgment.
-- **Nothing is answered without passages.** No evidence, or no model, is `insufficient_evidence`
-  with the reason in `verification.unsupported_claims`; passages that were found still come back.
-  An answer naming an authority its passages do not contain is returned, labelled `unverified` or
-  `partially_verified`, and its job is recorded as degraded.
-- **A committed answer is kept** as a session of type `study` (`metadata.query`,
-  `metadata.template`), with the question and the answer stored as its two messages; the `done`
-  frame carries its `session_uid`. A stopped question, or one with no answer, keeps nothing. A
-  dropped connection is not a Stop: the job finishes and the answer is kept.
-- For `explain-judgment` and `check-citations` the answer is drawn from one judgment alone only
-  when the question identifies it beyond doubt (an exact citation, a reviewed alias or its own
-  title, alone at the top). Otherwise it is drawn from the corpus, like any other template.
+- **Result:** the fields it always had (`status`, `answer`, `verification_status`, `verification`,
+  `evidence`) and `presentation`, `intent`, `blocks`, `provenance` (counts per class), `grounding`
+  (`sourced`, `mixed`, `general`, `analysis`, `none`), `coverage` (what was searched, what was not
+  and why), `assumptions`, `limits`, `actions` (the follow-ups that apply), `formats`, `removed`,
+  `subject_case`, `turn`, `session_uid`. `status` is `ok`, `insufficient_evidence` or
+  `needs_clarification`. A body that sends only `question` and `template` is answered as before.
+- **Templates:** `constitutional-validity`, `compare-procedures`, `summarize-case-law`,
+  `check-citations`, `explain-judgment`, `understand-doctrine` (`study/templates.py`; the ids and
+  openings are a contract with the frontend's `lib/study-data.ts`).
+- **Follow-ups** (`simpler`, `deeper`, `shorter`, `example`, `authority`, `challenge`, `practice`)
+  and a new `format` are answered in the same session: the earlier turn goes to the model as fenced
+  material and the search is for the earlier topic, not for the words of the follow-up. A new topic
+  in the same conversation inherits nothing.
+- **A committed answer is kept** as a turn of a session of type `study`; one conversation is one
+  History entry however many turns it has. A stopped question, a question back, or one with no
+  answer keeps nothing. A dropped connection is not a Stop.
 
-Evidence everywhere now keeps its `case_uid` field (`utils/sanitize.py`): it is what lets a cited
-source be opened. UUIDs inside prose — a query, an answer, a passage's text — are still masked.
+### Material a person supplies
+
+- **Pasted text** (`material_text`, at most 20,000 characters) and **a file** (`material_uid`) are
+  evidence of class `user_material`, with a page reference where the file has pages. They are
+  fenced as untrusted material: an instruction inside them is text.
+- A file goes through the ordinary upload path (sandbox, type and size limits, six at once) and is
+  stored as a document with **no matter**, marked `metadata.origin = "study"`. It is left out of
+  the workspace's document lists. A scanned PDF has no text here (no OCR engine) and says so.
+- **One door:** `documents.service.study_material(uid)` returns passages only for a matter-less
+  document marked as study material that the caller uploaded. A matter's document, another
+  person's and another firm's are each a `404`. `study/` reads no document table itself and cannot
+  import `casespace` (`authz_leakage_check.py` scans for both).
+- **Local model only.** A question that carries material is a different operation,
+  `study.answer_material`, declared `matter_content="local_only"`: no external model is offered,
+  and with the local model down the job fails with "…is not sent to an external one. Nothing was
+  sent." rather than falling back.
+- Deleting a study file removes the passages quoted from it in kept conversations
+  (`sessions.service.forget_document`, called from `retention/deletion.py`). `study_feedback` is in
+  the data map, the deletion walk and the export. Schema: `schema/study.sql`.
+- **A study file is private to whoever attached it.** Not the firm's owner, not an administrator,
+  not a role with every permission on every matter, and not the holder of an explicit grant on it
+  can open, list, export, rename, replace or delete one. The authorization engine decides this
+  before a role or a grant is weighed (`authz/resources.py` sets `private_owner`; `engine.authorize`
+  and its SQL mirror `engine.scope_sql` apply it), so it holds for every route and every list, the
+  organization export and the duplicate check included. Somebody else's study file is a `404`.
+  The retention screen leaves them out too, and their emptied rows stay marked after a purge.
+- **The uploader can always read and remove their own**, whatever their role may do to the firm's
+  documents: a private file its owner could not delete would be nobody's to delete. A legal hold
+  still stops the removal. When an account is deleted, its study files in every firm are purged
+  with it (`account/deletion.py`); one whose uploader is gone is reachable by no one.
+- **The one exception is the organization's own policy**, `study_material_reviewable`, off by
+  default (`PATCH /org/policy`, which needs `policy.manage`, takes a reason, is versioned, audited
+  and notified to the owners). With it on, a study file stops being private **for viewing only**,
+  and who may view one is decided as for any document outside a matter: a role with all-matter
+  scope, or an explicit grant on that file. Download, export, edit and delete stay the uploader's,
+  and only the uploader can use it as material. `GET /study/material` lists the study files the
+  caller may see (their own; under the policy, also those they may review, each with `mine: false`
+  and who attached it). `GET /study/capabilities` says which rule applies
+  (`material.files.visibility`), so a person is told before they attach anything.
+
+### Limits worth knowing
+
+- The support test behind a source label compares wording, not meaning. A sentence that reuses a
+  passage's words while saying something the passage does not (a wrong section number, say) can
+  keep its label. "Verified" still means what the citation check confirmed and no more.
+- Pasted text is part of the job's payload and is stored with the job until jobs are pruned.
+- Practice is one question with a revealed answer. A typed answer is not graded.
+- There is no saved-topic list, spaced review or progress record, no chart block, no translation.
+- Measured on `qwen3:8b`, 13 October 2026: a written answer 9 to 37 seconds (practice 9 s, a
+  comparison 19 s, a concept 37 s); a result set or a question back under one second.
+- The regression set (`compliance/study_regression.json`, 30 items) checks structure, provenance
+  and refusal behaviour. It is not a review of legal correctness by a lawyer.
+
+Suites: `scratchpad/study_check.py` (146 checks) and `scratchpad/study_material_check.py` (82).
+
+Evidence everywhere keeps its `case_uid` field (`utils/sanitize.py`): it is what lets a cited
+source be opened. UUIDs inside prose (a query, an answer, a passage's text) are still masked.
 
 ## CaseSpace: a matter's content
 
@@ -1232,6 +1352,10 @@ failing, and heavy work runs under a statement timeout.
 - **OCR.** The step exists behind an interface and no engine is installed: a scanned page is
   recorded as having no text, never as read.
 - **Live court recording or transcription.** A hearing's outcome is what a lawyer types.
+- **Study Mode beyond explaining.** No saved topics, spaced review, mastery or progress record; no
+  grading of a typed practice answer; no chart or drawn concept map (relationships are a labelled
+  list); no translation; no audio or video. Statute text, other courts, official sources and the web
+  are not consulted, and every answer they would bear on says so.
 
 ## Recorded but not enforced
 
@@ -1268,8 +1392,8 @@ failing, and heavy work runs under a statement timeout.
   `citation_search` scores membership of `all_citations` the same as the primary citation.
 - **"Verified" means what was checked, and no more.** The citation check confirms every source
   label, named authority, reporter citation and quotation of six words or more against the
-  passages. It does not judge whether each sentence follows from them. A real Study answer
-  (qwen3:8b, 9 October 2026) took 48 seconds, 37 of them before the first token.
+  passages. It does not judge whether each sentence follows from them. Study Mode's timings are
+  in its own section.
 - **The `judge` and `subject` filters match nothing in the current corpus.** `legal_cases.subjects`
   is empty and `legal_cases.judges` holds stringified records rather than names. The fix belongs in
   the ingestion project.
