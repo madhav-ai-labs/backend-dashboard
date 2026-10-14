@@ -101,13 +101,20 @@ def create_artifact(title: str, content: str, artifact_type: str = "draft", matt
     return created
 
 
-def _artifact_filters(matter_uid: str | None, session_uid: str | None) -> tuple[str, list[Any]]:
-    """The WHERE shared by the list and the count, so the two cannot disagree."""
+def _artifact_filters(matter_uid: str | None, session_uid: str | None,
+                      standalone: bool = False) -> tuple[str, list[Any]]:
+    """The WHERE shared by the list and the count, so the two cannot disagree.
+
+    `standalone` keeps only what belongs to no matter: the studio's own drafts,
+    without a matter's drafts or research exports mixed in.
+    """
     from Backend.retention.service import listed
 
     where, scope_params = guard.scope("artifact", "view", "a")
     where += f" AND {listed('a')}"
     params: list[Any] = list(scope_params)
+    if standalone:
+        where += " AND a.matter_id IS NULL"
     if matter_uid:
         where += " AND m.matter_uid::text = %s"
         params.append(matter_uid)
@@ -117,9 +124,9 @@ def _artifact_filters(matter_uid: str | None, session_uid: str | None) -> tuple[
     return where, params
 
 
-def count_artifacts(matter_uid: str | None = None, session_uid: str | None = None) -> int:
+def count_artifacts(matter_uid: str | None = None, session_uid: str | None = None, *, standalone: bool = False) -> int:
     """An exact count for a nav badge -- no rows, no limit."""
-    where, params = _artifact_filters(matter_uid, session_uid)
+    where, params = _artifact_filters(matter_uid, session_uid, standalone)
     row = fetch_one(
         f"""
         SELECT COUNT(*) AS count
@@ -133,8 +140,9 @@ def count_artifacts(matter_uid: str | None = None, session_uid: str | None = Non
     return int(row["count"]) if row else 0
 
 
-def list_artifacts(matter_uid: str | None = None, session_uid: str | None = None, limit: int = 50, offset: int = 0) -> list[dict[str, Any]]:
-    where, params = _artifact_filters(matter_uid, session_uid)
+def list_artifacts(matter_uid: str | None = None, session_uid: str | None = None, limit: int = 50, offset: int = 0,
+                   *, standalone: bool = False) -> list[dict[str, Any]]:
+    where, params = _artifact_filters(matter_uid, session_uid, standalone)
     params.extend([limit, offset])
     rows = fetch_all(
         f"""
@@ -163,12 +171,15 @@ def get_artifact(artifact_uid: str, verb: str | tuple[str, ...] = "view") -> dic
     ctx = get_current_context()
     row = fetch_one(
         """
-        SELECT id, artifact_uid::text, session_id, matter_id, organization_id, created_by_user_id, artifact_type, title, content, content_json, status, workflow_state, classification, metadata, created_at, updated_at
+        SELECT id, artifact_uid::text, session_id, matter_id, organization_id, created_by_user_id, artifact_type, title, content, content_json, status, workflow_state, classification, metadata, created_at, updated_at,
+               (SELECT m.matter_uid::text FROM workspace_matters m WHERE m.id = workspace_artifacts.matter_id) AS matter_uid
         FROM workspace_artifacts
         WHERE artifact_uid::text = %s AND organization_id = %s
         """,
         [artifact_uid, ctx["organization_id"]],
     )
+    # `matter_uid` beside `matter_id`: the id a client can use to open the
+    # draft's matter. Null for a draft outside one.
     return to_jsonable(row) if row else None
 
 

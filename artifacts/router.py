@@ -77,10 +77,14 @@ def list_(
     limit: int = Query(50, ge=1, le=100),
     offset: int = Query(0, ge=0),
     count_only: bool = Query(False, description="Return only the count, with no rows and no limit"),
+    standalone: bool = Query(False, description="Only drafts that belong to no matter (the studio's own list)"),
 ):
+    if standalone and matter_uid:
+        raise HTTPException(status_code=422, detail={
+            "code": "invalid", "message": "A list cannot be of one matter and of no matter at once."})
     if count_only:
-        return {"count": count_artifacts(matter_uid, session_uid)}
-    return {"results": list_artifacts(matter_uid, session_uid, limit, offset)}
+        return {"count": count_artifacts(matter_uid, session_uid, standalone=standalone)}
+    return {"results": list_artifacts(matter_uid, session_uid, limit, offset, standalone=standalone)}
 
 
 @router.get("/{artifact_uid}")
