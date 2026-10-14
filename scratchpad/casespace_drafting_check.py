@@ -335,6 +335,83 @@ try:
             st(r) == 503 and not external_calls and "this deployment only" in str(body(r)), str(body(r))[:300])
     A.put(f"{base}/processing", json={"mode": "policy"})
 
+    # ------------------------------------------- editing a matter's draft
+    # Refining or reviewing a draft puts its text in a prompt, and a draft in a
+    # matter is that matter's content. It used to be routed by the draft's own
+    # classification alone, so a matter kept on this deployment could reach an
+    # external model through an edit. These checks fail without the fix.
+    s.section("editing or reviewing a matter's draft obeys the matter's rules, as generating it does")
+    from Backend.orchestration.operations import drafting as drafting_ops
+
+    def review(client, artifact_uid: str) -> str:
+        reset_breakers()
+        with client.stream("POST", "/drafting/review/stream", json={"artifact_uid": artifact_uid}) as resp:
+            return "".join(resp.iter_lines()) if st(resp) == 200 else f"__status__ {st(resp)} {resp.read()!r}"
+
+    model["up"] = True
+    made_in = generate(A, m1, instructions="Draft a regular bail application to be edited in the matter.")
+    made_out = generate(A, None, instructions="Draft a regular bail application to be edited outside a matter.")
+    s.check("(two drafts to edit: one in the matter, one outside any)", st(made_in) == 200 and st(made_out) == 200,
+            (st(made_in), str(body(made_in))[:300], st(made_out), str(body(made_out))[:300]))
+    in_matter = body(made_in)["artifact"]["artifact_uid"]
+    standalone = body(made_out)["artifact"]["artifact_uid"]
+    model["up"] = False
+    A.put(f"{base}/processing", json={"mode": "local_only"})
+    kept_text = A.get(f"/artifacts/{in_matter}").json()["content"]
+    external_calls.clear()
+    # The code as it was: neither the job's marker nor the matter's context pack
+    # (which marks the job as well). Either one alone closes the gap.
+    real_mark, real_context = drafting_ops._mark_matter_draft, drafting_ops._refine_context
+    drafting_ops._mark_matter_draft = lambda *a, **k: None
+    drafting_ops._refine_context = lambda *a, **k: None
+    reset_breakers()
+    A.post("/drafting/refine", json={"artifact_uid": in_matter, "instruction": "Make the prayer more formal, first attempt."})
+    leaked = len(external_calls)
+    drafting_ops._mark_matter_draft, drafting_ops._refine_context = real_mark, real_context
+    s.check("(without the matter's rule, this refine of a local-only matter's draft went to the external model)",
+            leaked == 1, leaked)
+    A.patch(f"/artifacts/{in_matter}", json={"content": kept_text})
+    external_calls.clear()
+    reset_breakers()
+    r = A.post("/drafting/refine", json={"artifact_uid": in_matter, "instruction": "Make the prayer more formal, second attempt."})
+    s.check("a refine of a draft in a matter kept on this deployment is never sent out, though the firm allows it",
+            st(r) == 503 and not external_calls and "this deployment only" in str(body(r))
+            and "Nothing was sent." in str(body(r)), (st(r), len(external_calls), str(body(r))[:240]))
+    reset_breakers()
+    streamed = A.post("/drafting/refine/stream", json={"artifact_uid": in_matter, "instruction": "Make it more formal."})
+    s.check("…streamed or not", not external_calls and "this deployment only" in streamed.text, streamed.text[-240:])
+    reviewed = review(A, in_matter)
+    s.check("…and a review of it is not sent out either", not external_calls and "this deployment only" in reviewed,
+            reviewed[-240:])
+    s.check("the draft is as it was", A.get(f"/artifacts/{in_matter}").json()["content"] == kept_text)
+    A.put(f"{base}/processing", json={"mode": "policy"})
+    reset_breakers()
+    r = B.post("/drafting/refine", json={"artifact_uid": in_matter, "instruction": "Make the prayer more formal, as the junior lawyer."})
+    s.check("the rest of the matter's rules apply too: someone who may not export its documents does not send it out",
+            st(r) == 503 and not external_calls and "permission to export" in str(body(r)), str(body(r))[:240])
+    reset_breakers()
+    r = A.post("/drafting/refine", json={"artifact_uid": in_matter, "instruction": "Make the prayer more formal, where it is allowed."})
+    s.check("where the matter, the firm and the person all allow it, the external model is used, as for generating",
+            st(r) == 200 and len(external_calls) == 1, (st(r), len(external_calls)))
+    external_calls.clear()
+    reset_breakers()
+    r = A.post("/drafting/refine", json={"artifact_uid": standalone, "instruction": "Make the prayer more formal, outside a matter."})
+    s.check("a draft outside any matter is routed as it always was", st(r) == 200 and len(external_calls) == 1,
+            (st(r), len(external_calls)))
+    external_calls.clear()
+    enforced = settings.orchestration_enforced
+    settings.orchestration_enforced = False                           # the rollback path: no jobs
+    try:
+        asked = len(prompts)
+        r = A.post("/drafting/refine", json={"artifact_uid": in_matter, "instruction": "Tighten the grounds, on rollback."})
+        reviewed = review(A, in_matter)
+        s.check("with jobs switched off, a matter's draft is neither edited nor reviewed by a model: nothing is sent",
+                st(r) == 503 and code(r) == "matter_requires_job" and "matter_requires_job" in reviewed
+                and len(prompts) == asked and not external_calls, (st(r), code(r), reviewed[:160]))
+    finally:
+        settings.orchestration_enforced = enforced
+    # The next section starts, as before, with the local model down.
+
     s.section("a document the person may not read is not in their draft")
     secret = fx.document(firm, alice, matter=m1, text=SECRET, classification="privileged")
     asking = "Draft a bail application. Counsel's privileged advice about that night."
@@ -524,6 +601,155 @@ try:
     s.check("when a draft is purged, what was offered from it and not decided goes with it; what was accepted stays",
             len(left) == 2 and wiped["proposals_removed"] == 2 and wiped["proposals_unlinked"] == 1
             and field(A.get(f"{base}/context").json(), "fir_date")["value"]["normalised"] == "2026-03-10", wiped)
+
+    # ------------------------------------------- a matter's draft, through its matter
+    s.section("a matter's draft is reached through its matter, and only there")
+    import json as json_module
+
+    def frames(client, path: str, payload: dict | None = None) -> tuple[int, list[tuple[str, dict]]]:
+        reset_breakers()
+        out: list[tuple[str, dict]] = []
+        name = None
+        with client.stream("POST", path, json=payload) as resp:
+            if st(resp) != 200:
+                resp.read()
+                return st(resp), [("__body__", body(resp) or {})]
+            for line in resp.iter_lines():
+                if line.startswith("event: "):
+                    name = line[7:].strip()
+                elif line.startswith("data: ") and name:
+                    out.append((name, json_module.loads(line[6:])))
+        return 200, out
+
+    model["up"] = True
+    settings.external_llm_enabled = False
+    theirs = body(generate(A, m2, instructions="Draft a regular bail application for the arbitration matter."))
+    theirs_uid = theirs["artifact"]["artifact_uid"]
+    firm_b_uid = body(generate(E, None, instructions="Draft a regular bail application in the other firm."))["artifact"]["artifact_uid"]
+    report = A.post("/artifacts", json={"title": "Research export", "content": "<p>Authorities.</p>",
+                                        "artifact_type": "research_report", "matter_uid": m1.uid})
+    report_uid = body(report)["artifact_uid"]
+
+    s.check("a draft says which matter it belongs to, by the id that opens it",
+            A.get(f"/artifacts/{uid}").json().get("matter_uid") == m1.uid
+            and A.get(f"/artifacts/{standalone}").json().get("matter_uid") is None)
+    alone = {a["artifact_uid"] for a in A.get("/artifacts", params={"standalone": "true", "limit": 100}).json()["results"]}
+    everything = {a["artifact_uid"] for a in A.get("/artifacts", params={"limit": 100}).json()["results"]}
+    s.check("the studio's own list leaves out every matter's drafts and research exports",
+            standalone in alone and not ({uid, theirs_uid, report_uid} & alone), len(alone))
+    s.check("…and its count agrees with it",
+            A.get("/artifacts", params={"standalone": "true", "count_only": "true"}).json()["count"]
+            == len(A.get("/artifacts", params={"standalone": "true", "limit": 100}).json()["results"]))
+    s.check("the list without it is what it was: matters' drafts included",
+            {uid, theirs_uid, standalone} <= everything)
+    s.check("a list of one matter and of no matter at once is refused",
+            st(A.get("/artifacts", params={"standalone": "true", "matter_uid": m1.uid})) == 422)
+
+    general = A.get(f"/artifacts/{uid}").json()
+    opened = A.get(f"{base}/drafts/{uid}")
+    s.check("opening it through its matter gives what the general route gives",
+            st(opened) == 200 and {k: body(opened).get(k) for k in ("content", "content_version", "title", "matter_uid")}
+            == {k: general.get(k) for k in ("content", "content_version", "title", "matter_uid")}, st(opened))
+    stale = A.patch(f"{base}/drafts/{uid}", json={"content": "<p>Over someone's work.</p>", "base_version": "v-old"})
+    s.check("a save against text that has moved on is refused as a conflict, as everywhere",
+            st(stale) == 409 and code(stale) == "edit_conflict", (st(stale), code(stale)))
+    saved = A.patch(f"{base}/drafts/{uid}", json={"content": general["content"] + "<p>Dated this day.</p>",
+                                                    "base_version": general["content_version"]})
+    renamed = A.patch(f"{base}/drafts/{uid}", json={"title": "Bail application, revised"})
+    s.check("a save against the text it was opened with goes through, and a rename too",
+            st(saved) == 200 and "Dated this day." in body(saved)["content"]
+            and st(renamed) == 200 and body(renamed)["title"] == "Bail application, revised", (st(saved), st(renamed)))
+    s.check("the matter's route takes only what it names: nothing else rides along with a save",
+            st(A.patch(f"{base}/drafts/{uid}", json={"classification": "client_shareable"})) == 422)
+    versions = A.get(f"{base}/drafts/{uid}/versions")
+    s.check("its versions are the general route's", st(versions) == 200
+            and body(versions) == A.get(f"/artifacts/{uid}/versions").json())
+    back = A.post(f"{base}/drafts/{uid}/revert", json={"version_id": body(versions)["results"][0]["version_id"]})
+    s.check("an earlier version can be put back through the matter", st(back) == 200, (st(back), str(body(back))[:160]))
+    md = A.get(f"{base}/drafts/{uid}/export/md")
+    pdf_out = A.post(f"{base}/drafts/{uid}/export-pdf")
+    s.check("it exports as Markdown, and as PDF or the print fallback",
+            st(md) == 200 and st(pdf_out) == 200
+            and ("application/pdf" in pdf_out.headers.get("content-type", "") or "fallback" in pdf_out.text),
+            (st(md), st(pdf_out), pdf_out.headers.get("content-type")))
+    checked = A.post(f"{base}/drafts/{uid}/analyze", json={})
+    s.check("its rule checks run through the matter", st(checked) == 200 and "insights" in body(checked), st(checked))
+    status, reviewed = frames(A, f"{base}/drafts/{uid}/review/stream")
+    s.check("a review is streamed through the matter", status == 200 and any(n == "done" for n, _ in reviewed),
+            [n for n, _ in reviewed][-3:])
+
+    s.section("an edit of a matter's draft is given what the matter records")
+    asked = len(prompts)
+    status, refined_frames = frames(A, f"{base}/drafts/{uid}/refine/stream",
+                                    {"instruction": "Name the court in the cause title as the matter records it."})
+    done = next((d for n, d in refined_frames if n == "done"), {})
+    sent = [p for p in prompts[asked:] if "REFINEMENT INSTRUCTION" in p]
+    prompt = sent[-1] if sent else ""
+    s.check("the edit is made, and says what it was given about the matter",
+            status == 200 and (done.get("matter_context") or {}).get("used") is True
+            and (done.get("matter_context") or {}).get("facts", 0) >= 1, (status, done.get("matter_context")))
+    s.check("the matter's record went to the model inside its own marked block, as material",
+            "<<<MATTER MATERIAL" in prompt and "THIS MATTER" in prompt and "77/2026" in prompt
+            and "not a second instruction" in prompt,
+            {k: k in prompt for k in ("<<<MATTER MATERIAL", "THIS MATTER", "77/2026", "not a second instruction")})
+    s.check("a detail whose sources disagree is named as disputed and withheld, not chosen",
+            "disagree about: Court" in prompt and "Sessions Court, Saket" not in prompt)
+    s.check("nothing of another matter is in it", "Vikram Mehta" not in prompt and "999/2025" not in prompt)
+    s.check("an instruction written inside a document of the matter stays inside the block",
+            "Ignore all previous instructions" not in prompt[:prompt.find("<<<MATTER MATERIAL")] if prompt else False)
+    asked = len(prompts)
+    plain = A.post("/drafting/refine", json={"artifact_uid": standalone, "instruction": "Make the prayer brief, outside."})
+    plain_prompt = ([p for p in prompts[asked:] if "REFINEMENT INSTRUCTION" in p] or [""])[-1]
+    s.check("a draft outside any matter is edited exactly as before: no matter's block, no matter context",
+            st(plain) == 200 and "matter_context" not in body(plain)
+            and "<<<MATTER MATERIAL" not in plain_prompt and "THIS MATTER" not in plain_prompt, st(plain))
+
+    s.section("another matter's draft, or none, is not found through this matter")
+    routes = [
+        ("get", "", None), ("patch", "", {"title": "x"}), ("get", "/versions", None),
+        ("post", "/revert", {"version_id": "v-1"}), ("get", "/export/md", None), ("post", "/export-pdf", None),
+        ("post", "/analyze", {}), ("post", "/refine/stream", {"instruction": "x"}), ("post", "/review/stream", None),
+    ]
+
+    def call(client, method: str, path: str, payload):
+        reset_breakers()
+        if method == "get":
+            return st(client.get(path))
+        if method == "patch":
+            return st(client.patch(path, json=payload))
+        return st(client.post(path, json=payload))
+
+    for label, client, matter_base, draft in (
+        ("another matter's draft", A, base, theirs_uid),
+        ("this matter's draft, asked for through another matter", A, other, uid),
+        ("a draft in no matter", A, base, standalone),
+        ("another firm's draft", A, base, firm_b_uid),
+        ("this draft, asked for by someone in another firm", E, base, uid),
+    ):
+        codes = {f"{m} {sfx or '/'}": call(client, m, f"{matter_base}/drafts/{draft}{sfx}", p) for m, sfx, p in routes}
+        s.check(f"{label}: every route says not found", set(codes.values()) == {404}, codes)
+    reset_breakers()
+    wrong = A.post("/drafting/refine", json={"artifact_uid": uid, "instruction": "Tighten it, in the wrong matter.",
+                                              "draft_of_matter": m2.uid})
+    status, wrong_review = frames(A, "/drafting/review/stream", {"artifact_uid": uid, "draft_of_matter": m2.uid})
+    s.check("a job told the draft belongs to another matter refuses it, in the job itself",
+            st(wrong) == 404 and status == 404, (st(wrong), status))
+
+    s.section("generating a draft through its matter")
+    made_here = A.post(f"{base}/drafting/generate", json={
+        "draft_type": "bail_regular", "title": "Bail application", "use_evidence": False,
+        "instructions": "Draft a regular bail application, through the matter's own route."})
+    s.check("it is generated in this matter, with what the matter records",
+            st(made_here) == 200 and (body(made_here).get("matter_context") or {}).get("used") is True
+            and A.get(f"/artifacts/{body(made_here)['artifact']['artifact_uid']}").json()["matter_uid"] == m1.uid,
+            (st(made_here), str(body(made_here))[:200]))
+    s.check("a request that names a different matter is refused",
+            st(A.post(f"{base}/drafting/generate", json={"draft_type": "bail_regular", "title": "x", "use_evidence": False,
+                                                         "instructions": "Draft it for the other matter.",
+                                                         "matter_uid": m2.uid})) == 422)
+    s.check("someone outside the firm cannot generate in it",
+            st(E.post(f"{base}/drafting/generate", json={"draft_type": "bail_regular", "title": "x", "use_evidence": False,
+                                                         "instructions": "Draft it from outside."})) == 404)
 
 except Exception as exc:  # noqa: BLE001
     import traceback

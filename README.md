@@ -529,7 +529,7 @@ only through CaseSpace (see "CaseSpace: a matter's content" below).
 | `POST /documents/upload`, `GET /documents`, `GET`, `PATCH /documents/{uid}`, `/chunks`, `/file` | Private documents. Every row carries `processing`: what state the document is in. See "CaseSpace: documents" |
 | `GET /documents/capabilities` | The document types, the size limits, and whether scanned pages, meaning-based search and reading are available on this deployment |
 | `DELETE /documents/{uid}`, `GET .../dependents`, `POST .../archive`, `/restore`, `/replace`, `/reprocess`, `GET .../versions` | A document's lifecycle |
-| `POST`, `GET /artifacts`, `GET`, `PATCH /artifacts/{uid}` | Stored drafts. `GET` returns `content_version`; send it back as `base_version` on `PATCH` and a save over someone else's newer save answers `409 edit_conflict` instead of overwriting it |
+| `POST`, `GET /artifacts`, `GET`, `PATCH /artifacts/{uid}` | Stored drafts (`?standalone=true`: only those in no matter; a draft carries `matter_uid`). `GET` returns `content_version`; send it back as `base_version` on `PATCH` and a save over someone else's newer save answers `409 edit_conflict` instead of overwriting it |
 | `GET /artifacts/{uid}/export/{fmt}`, `/versions`, `/collaborators`, `POST .../revert` | Export, history, revert |
 | `/drafting/...` | Generation, refine, review, analysis, PDF export: see the drafting guide |
 | `GET /sessions`, `POST /sessions`, `GET /sessions/{uid}`, `/messages`, `/branch` | Sessions: history entries and the exchanges kept in them. `GET` filters with `?session_type=` and returns `total` and `has_more` beside `results` |
@@ -1080,9 +1080,47 @@ model.
 
 ## CaseSpace: drafting in a matter
 
-Drafting inside a matter is the same drafting: the same routes, templates, checks and artifact.
-`POST /drafting/generate[/stream]` with a `matter_uid` now starts from what that matter records.
+Drafting inside a matter is the same drafting: the same templates, checks and artifact.
+`POST /drafting/generate[/stream]` with a `matter_uid` starts from what that matter records.
 Without a `matter_uid` nothing is different, and the prompt is byte for byte what it was.
+
+**A matter's drafts have routes of their own**, under `/casespace/{uid}/`. Each first confirms the
+draft is this matter's (`draft_context.in_matter`: a draft of another matter, of none, of another
+firm, or one the reader cannot see is not found), then hands over to the general route, so every
+check and every response is the general route's:
+
+| Route | Same as |
+|---|---|
+| `GET`, `PATCH .../drafts/{a}` | `GET`, `PATCH /artifacts/{a}`. The body is strict: `title`, `content`, `base_version` |
+| `GET .../drafts/{a}/versions`, `POST .../drafts/{a}/revert` | `/artifacts/{a}/versions`, `/revert` |
+| `GET .../drafts/{a}/export/{fmt}`, `POST .../drafts/{a}/export-pdf` | `/artifacts/{a}/export/{fmt}`, `POST /drafting/export-pdf` |
+| `POST .../drafts/{a}/analyze`, `.../refine/stream`, `.../review/stream` | `/drafting/analyze`, `/refine/stream`, `/review/stream` |
+| `POST .../drafting/generate[/stream]` | `/drafting/generate[/stream]` with this matter (a body naming another is a 422) |
+
+A refine or review sent this way carries `draft_of_matter` into its job, which refuses the draft
+again if it is not that matter's. (Its own key: `matter_uid` in a job's payload keeps its old
+meaning, "record this matter on the job if it checks out".) The general routes are unchanged and still reach a matter's draft the
+caller may see. `GET /artifacts/{uid}` returns `matter_uid` (null outside a matter), and
+`GET /artifacts?standalone=true` lists only drafts that belong to no matter, which is the studio's
+own list (the count with `count_only` agrees; with `matter_uid` as well it is a 422).
+
+**Editing or reviewing a matter's draft is governed as generating it is.** The draft's text is the
+matter's content, so `drafting.refine` and `drafting.review` mark the job as that matter's before a
+model is called (`orchestration/operations/drafting._mark_matter_draft`). `llm/governance.route`
+then applies the matter's processing setting, the firm's policy and the person's export
+permission. Until 14 October 2026 such a job was routed by the draft's own classification alone:
+with external AI allowed in general, a refine of a draft in a matter kept on this deployment could
+reach an external model. `casespace_drafting_check.py` shows that it did, and that it no longer
+does. With orchestration switched off (`ORCHESTRATION_ENFORCED=false`) there is no job to govern,
+so a matter's draft is neither refined nor reviewed by a model on that path (`503
+matter_requires_job`, nothing sent). An edit by substitution still runs, since it sends nothing.
+
+**A refine is given what the matter records** (`draft_context.for_refine`): the same pack as
+generation, with passages chosen for the instruction, under its own guidance (use a detail only
+where the instruction asks for that change; leave the rest of the draft as it is). A detail whose
+sources disagree is named and withheld. The `done` frame carries `matter_context` when a model was
+asked. A refine does not change what the draft says it was built on: that record is about how it
+was generated.
 
 **The one door.** `drafting/drafting_router.py` imports exactly one CaseSpace module,
 `casespace/draft_context.py`, and `authz_leakage_check.py` fails if it imports another or if any
@@ -1106,8 +1144,9 @@ request with its empty slots filled and one fenced block for the prompt.
   the person may export the matter's documents; never for privileged material or a matter marked
   local-only. With the local model down and no permission the job ends `503` saying the content
   "is not sent to an external one … Nothing was sent", and no draft is saved.
-- **Outside a job nothing of a matter is read** (the `ORCHESTRATION_ENFORCED=false` path): the
-  draft is written as if it had no matter, and its record says so.
+- **Outside a job nothing of a matter is read** (the `ORCHESTRATION_ENFORCED=false` path): a draft
+  is generated as if it had no matter, and its record says so; a matter's draft is not refined or
+  reviewed by a model at all.
 
 **Readiness** (`POST /casespace/{uid}/drafting/readiness`) answers before anything is generated:
 `known` (each with status and source), `missing` (each a question), `conflicting`,
