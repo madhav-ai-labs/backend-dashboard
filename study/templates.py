@@ -13,7 +13,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 #: Recorded with every answer, so a change to an instruction is visible in provenance.
-VERSION = "study-1"
+VERSION = "study-2"
 
 
 @dataclass(frozen=True)
