@@ -37,6 +37,12 @@ class Resource:
         return self.id is None
 
 
+#: `workspace_documents.metadata.origin` of a file attached to a Study Mode question.
+STUDY_ORIGIN = "study"
+#: A private owner no account has: what is private to it is reachable by no one.
+NOBODY = 0
+
+
 def _uuid_or_none(value: str | None) -> str | None:
     if not value:
         return None
@@ -137,7 +143,8 @@ def matters_by_id(ids: list[int]) -> dict[int, Resource]:
 
 def document(uid: str | None = None, *, id: int | None = None, include_deleted: bool = False) -> Resource | None:
     cols = """d.id, d.document_uid::text AS uid, d.organization_id, d.matter_id, d.feature, d.classification,
-              d.uploaded_by_user_id, d.is_deleted, d.retention_state, m.classification AS matter_classification,
+              d.uploaded_by_user_id, d.is_deleted, d.retention_state, d.metadata->>'origin' AS origin,
+              m.classification AS matter_classification,
               m.status AS matter_status, m.legal_hold_id, m.legal_hold_until,
               m.retention_state AS matter_retention_state, """ + _item_hold_sql("document", "d")
     base = f"SELECT {cols} FROM workspace_documents d LEFT JOIN workspace_matters m ON m.id = d.matter_id"
@@ -148,13 +155,19 @@ def document(uid: str | None = None, *, id: int | None = None, include_deleted: 
         row = fetch_one(base + " WHERE d.document_uid::text = %s", [uid]) if uid else None
     if not row or (row.get("is_deleted") and not include_deleted):
         return None
+    # A file attached to a Study Mode question is its uploader's alone, in
+    # whichever workspace it was attached. `NOBODY` stands in for an uploader
+    # whose account is gone, so the file never falls back to the firm's rules.
+    study = row.get("matter_id") is None and row.get("origin") == STUDY_ORIGIN
     return Resource(
         type="document", id=int(row["id"]), uid=row["uid"], org_id=int(row["organization_id"]),
         matter_id=row.get("matter_id"), feature=row.get("feature") or "documents",
         classification=row.get("classification") or "internal",
         matter_classification=row.get("matter_classification"), created_by=row.get("uploaded_by_user_id"),
+        private_owner=(row.get("uploaded_by_user_id") or NOBODY) if study else None,
         state={"deleted": bool(row.get("is_deleted")), "matter_status": row.get("matter_status"),
-               "retention_state": _worst_retention(row), "legal_hold": _hold_active(row)},
+               "retention_state": _worst_retention(row), "legal_hold": _hold_active(row),
+               "study_material": study},
     )
 
 

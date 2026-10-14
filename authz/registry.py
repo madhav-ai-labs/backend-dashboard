@@ -330,7 +330,15 @@ DEFAULT_POLICY: dict = {
     # Notification previews name resources only up to this classification.
     "notification_preview_max_classification": "internal",
     "member_directory_visible": True,
+    # A file someone attaches to a Study Mode question is theirs alone. An
+    # organization that has to be able to review such files says so here; then
+    # one can be viewed, and only viewed, by whoever its roles and grants let
+    # view a document outside a matter.
+    "study_material_reviewable": False,
 }
+
+#: The policy setting above, by name, for the engine.
+STUDY_MATERIAL_POLICY = "study_material_reviewable"
 
 #: Which administrative capability needs which plan allowance. A capability is
 #: permission to administer; an allowance is what the customer bought. Both

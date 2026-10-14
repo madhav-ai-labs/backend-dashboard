@@ -151,6 +151,35 @@ def _sources(snap: Snapshot, resource: Resource, user_id: int) -> list[tuple[fro
 # ---------------------------------------------------------------------------
 
 
+#: What the person who attached a study file may always do with it.
+_OWN_STUDY_VERBS: frozenset[str] = frozenset({"view", "delete"})
+
+
+def study_material_reviewable(principal: Principal, resource: Resource | None, verb: str) -> bool:
+    """Whether a study file that is somebody else's may be weighed for `verb` at all.
+
+    A file attached to a Study Mode question is private to whoever attached
+    it. The one exception is an organization that has said, in its policy, that
+    it has to be able to review them (`study_material_reviewable`). Then the
+    file stops being private **for viewing only**, and who may view it is
+    decided as for any document outside a matter: by role and by explicit
+    grant. Nobody but the uploader edits, replaces, shares, exports or deletes
+    one, policy or not.
+    """
+    snap = principal.snapshot
+    return bool(resource is not None and resource.type == "document" and resource.state.get("study_material")
+                and verb == "view" and snap is not None
+                and snap.policy.get(registry.STUDY_MATERIAL_POLICY, False) is True)
+
+
+def withheld(principal: Principal, resource: Resource | None, verb: str = "view") -> bool:
+    """Whether a resource is private to somebody else. For readers that list
+    rows without going through `authorize` and must leave these out."""
+    return bool(resource is not None and resource.private_owner is not None
+                and resource.private_owner != principal.user_id
+                and not study_material_reviewable(principal, resource, verb))
+
+
 def authorize(principal: Principal, action: str, resource: Resource | None) -> Decision:
     rtype, verb = registry.split_action(action)
     trace: list[str] = [f"{principal.kind}:{principal.user_id or principal.service or principal.identity_id} "
@@ -182,7 +211,11 @@ def authorize(principal: Principal, action: str, resource: Resource | None) -> D
     if context is None or resource.org_id != context.id:
         return _deny(action, "CONTEXT_MISMATCH", resource, trace)
     if resource.private_owner is not None and resource.private_owner != principal.user_id:
-        return _deny(action, "RESOURCE_ACCESS_DENIED", resource, trace)
+        if not study_material_reviewable(principal, resource, verb):
+            return _deny(action, "RESOURCE_ACCESS_DENIED", resource, trace)
+        # Not an allow: it only stops being private. Whether this person may
+        # view it is still decided below, by their role and grants.
+        trace.append("policy: study material is reviewable")
 
     feature = resource.feature
     snap = principal.snapshot
@@ -191,6 +224,17 @@ def authorize(principal: Principal, action: str, resource: Resource | None) -> D
     block = _principal_block(principal, feature=feature, verb=verb, trace=trace)
     if block:
         return _deny(action, block, resource, trace, snap)
+
+    if (resource.state.get("study_material") and resource.private_owner == principal.user_id
+            and verb in _OWN_STUDY_VERBS):
+        # Their own study file. It is theirs alone, so reading it and removing
+        # it do not depend on what their role may do to the firm's documents:
+        # a private file its owner could not delete would be nobody's to
+        # delete. Its state still counts (a legal hold stops the removal).
+        state = _state_block(resource, verb)
+        if state:
+            return _deny(action, state, resource, trace, snap)
+        return _allow(action, "ownership:study_material", resource, trace, snap)
 
     if principal.personal_owner:
         trace.append("personal context owner")
@@ -594,9 +638,23 @@ def scope_sql(principal: Principal, resource_type: str, verb: str, alias: str) -
         state_sql += (f" AND {alias}.retention_state = 'active'"
                       f" AND NOT EXISTS (SELECT 1 FROM workspace_matters rm WHERE rm.id = {alias}.matter_id"
                       f" AND rm.retention_state <> 'active')")
+    # A study file is its uploader's alone, as `authorize` applies per row
+    # through `private_owner`: somebody else's is in no list, whatever the role,
+    # unless the organization's policy makes them reviewable, and then only for
+    # viewing. Last in the fragment, so its parameter is the last one.
+    private_sql, private_params = "", []
+    if resource_type == "document":
+        probe = Resource(type="document", id=None, uid=None, org_id=org, matter_id=None, feature="documents",
+                         state={"study_material": True})
+        if not study_material_reviewable(principal, probe, verb):
+            # COALESCE: a document with no origin must compare false, not NULL,
+            # or `NOT (...)` would drop every ordinary document outside a matter.
+            private_sql = (f" AND NOT ({alias}.matter_id IS NULL AND COALESCE({alias}.metadata->>'origin', '') = %s"
+                           f" AND {alias}.uploaded_by_user_id IS DISTINCT FROM %s)")
+            private_params = [res.STUDY_ORIGIN, principal.user_id]
     if principal.personal_owner:
-        sql = f"{alias}.organization_id = %s{state_sql}"
-        return sql, [org]
+        sql = f"{alias}.organization_id = %s{state_sql}{private_sql}"
+        return sql, [org] + private_params
     if principal.context.personal:
         return "FALSE", []
 
@@ -674,8 +732,9 @@ def scope_sql(principal: Principal, resource_type: str, verb: str, alias: str) -
            f"({alias}.matter_id IS NOT NULL AND {in_matter})"
            f" OR ({alias}.matter_id IS NULL AND ({matterless}))"
            f" OR {alias}.id = ANY(%s)"
-           f") AND NOT ({alias}.id = ANY(%s)){state_sql}")
-    params = ([org, mids, feats, ranks] + feature_expr_params + matterless_params + [allow_ids, deny_ids])
+           f") AND NOT ({alias}.id = ANY(%s)){state_sql}{private_sql}")
+    params = ([org, mids, feats, ranks] + feature_expr_params + matterless_params + [allow_ids, deny_ids]
+              + private_params)
     return sql, params
 
 

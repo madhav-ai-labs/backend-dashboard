@@ -1076,7 +1076,7 @@ def remove_wall(p: Principal, wall_uid: str, *, reason: str | None = None) -> No
 
 _POLICY_TYPES = {
     "export_enabled": bool, "external_sharing_enabled": bool, "self_approval_allowed": bool,
-    "external_ai_allowed": bool, "member_directory_visible": bool,
+    "external_ai_allowed": bool, "member_directory_visible": bool, "study_material_reviewable": bool,
     "external_share_max_classification": str, "notification_preview_max_classification": str,
 }
 
@@ -1175,6 +1175,10 @@ def who_can_access(p: Principal, resource_type: str, resource_uid: str) -> dict:
     require_capability("access.review", who=p)
     target = res.by_type(resource_type, resource_uid)
     if target is None or p.context is None or target.org_id != p.context.id:
+        raise AdminError("not_found", "Not found.")
+    if target.type == "document" and engine.withheld(p, target):
+        # Somebody else's study file. Reviewing access does not make its
+        # existence, or whose it is, this person's to learn.
         raise AdminError("not_found", "Not found.")
     people = fetch_all(
         "SELECT u.id, u.user_uid::text AS user_uid, COALESCE(u.full_name, u.email) AS name, r.name AS role_name "
