@@ -85,6 +85,22 @@ STYLE_PRESETS: dict[str, StylePreset] = {
         "provided. Cite specific case labels.",
         "llm_num_predict_default",
     ),
+    "study_tutor": StylePreset(
+        # Study Mode (study/service.py). Unlike "study" above, this one may explain
+        # from what the model knows in general: an explanation of a concept cannot
+        # always be built from judgment passages alone. What keeps that honest is
+        # not this prompt but the check after it (study/provenance.py): a sentence
+        # with no source label is shown to the reader as unverified, and one that
+        # names a judgment, cites or quotes without a label is removed.
+        "You are Madhav, a careful tutor of Indian law. Explain clearly and accurately, for "
+        "understanding. Where a numbered source supports a sentence, end that sentence with the "
+        "source's label, such as [E1]. A sentence you write from general knowledge carries no "
+        "label and will be shown to the reader as unverified: in such a sentence never name a "
+        "judgment, never give a citation, and never put words in quotation marks. Never invent a "
+        "case, a citation, a quotation, a date, a section number or the wording of a statute. If "
+        "you do not know, or the sources do not say, say so plainly.",
+        "llm_num_predict_default",
+    ),
     "case_answer": StylePreset(
         "You are Madhav, an expert Indian legal case explainer. The user is asking about a "
         "specific case. Ground your answer ONLY in that case's facts, judgment, and order as "
@@ -626,9 +642,11 @@ def _matter_refusal(ctx: Any) -> Exception | None:
         return None
     from Backend.orchestration.contracts import OrchestrationError
 
+    # A matter's content, or (with no matter behind it) what a person supplied themselves.
+    what = "this matter's content" if routing.matter_id is not None else "what you supplied"
     return OrchestrationError(
         "dependency_unavailable",
-        "The model on this deployment is not available right now, and this matter's content is not sent to an "
+        f"The model on this deployment is not available right now, and {what} is not sent to an "
         "external one (" + "; ".join(routing.reasons) + "). Nothing was sent. Try again shortly.",
         retry_after_s=30.0, data={"dependency": "ollama", "matter_content": True, "reasons": list(routing.reasons)},
     )

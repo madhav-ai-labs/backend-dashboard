@@ -401,6 +401,13 @@ def route(tenant, payload: dict | None, *, operation=None, marker: dict | None =
         return Routing(False, base in NEVER_EXTERNAL, (base,))
 
     matter = _matter_resource(payload, marker)
+    if declared == MATTER_LOCAL_ONLY and marker is None and matter is None:
+        # Private content with no matter behind it, in an operation that is
+        # declared to stay here: what a person pasted or attached to a study
+        # question. The decision is the same as it would be below; the reason
+        # given is the one that is true of it.
+        return Routing(True, True, (MATTER_CONTENT,), ("this is carried out only on this deployment",),
+                       None, getattr(operation, "name", None))
     worst = max([c for c in ((marker or {}).get("classification"),
                              matter.classification if matter is not None else None) if c] or ["internal"],
                 key=lambda c: _RANK.index(c) if c in _RANK else len(_RANK))

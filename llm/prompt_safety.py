@@ -38,6 +38,11 @@ KINDS: dict[str, str] = {
     "draft": "DRAFT",
     # A matter's own documents and recorded facts (`casespace/context.py`).
     "matter": "MATTER MATERIAL",
+    # Study Mode: what a person pasted or attached to a question, and the
+    # earlier turn of the same conversation (`study/service.py`). Both are
+    # read; neither can give the model an instruction.
+    "supplied": "SUPPLIED MATERIAL",
+    "conversation": "EARLIER EXCHANGE",
 }
 
 RULE = (

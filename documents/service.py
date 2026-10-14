@@ -210,7 +210,8 @@ async def _read_upload_limited(file: UploadFile, max_bytes: int) -> bytes:
 
 async def save_upload(file: UploadFile, matter_uid: str | None = None, *, idempotency_key: str | None = None,
                       feature: str = "documents", classification: str | None = None,
-                      duplicates: str = "keep", supersedes: str | None = None) -> dict[str, Any]:
+                      duplicates: str = "keep", supersedes: str | None = None,
+                      origin: str | None = None) -> dict[str, Any]:
     """Store the file and its document row now; extract in the background.
 
     Storing is fast and synchronous, so the caller gets the document back at
@@ -226,7 +227,7 @@ async def save_upload(file: UploadFile, matter_uid: str | None = None, *, idempo
     from Backend.orchestration import request_manager as rm
 
     stored, same = await _store_upload(file, matter_uid, feature=feature, classification=classification,
-                                       duplicates=duplicates, supersedes=supersedes)
+                                       duplicates=duplicates, supersedes=supersedes, origin=origin)
     if not rm.enforced():
         done = _legacy_ingest(stored)
         done["duplicate_of"] = same
@@ -260,11 +261,16 @@ def _same_file(digest: str, matter_id: int | None, organization_id: int) -> list
 
 async def _store_upload(file: UploadFile, matter_uid: str | None, *, feature: str = "documents",
                         classification: str | None = None, duplicates: str = "keep",
-                        supersedes: str | None = None) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+                        supersedes: str | None = None,
+                        origin: str | None = None) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     s = get_settings()
     ctx = get_current_context()
     if feature not in DOCUMENT_FEATURES:
         raise ValueError("Unknown document kind.")
+    if origin is not None and (origin not in ORIGINS or matter_uid):
+        # Study material is a person's own, outside every matter. A file in a
+        # matter is that matter's, and is never also this.
+        raise ValueError("Study material is not stored in a matter.")
     classification = classification or "internal"
     if classification not in registry.CLASSIFICATIONS:
         raise ValueError("Unknown classification.")
@@ -301,6 +307,8 @@ async def _store_upload(file: UploadFile, matter_uid: str | None, *, feature: st
         upload_meta["declared_mime"] = declared[:120]
     if supersedes:
         upload_meta["supersedes"] = supersedes
+    if origin:
+        upload_meta["origin"] = origin
 
     from Backend.authz import audit as authz_audit
 
@@ -610,7 +618,9 @@ def _document_filters(matter_uid: str | None, feature: str | None = None) -> tup
 
     where, scope_params = guard.scope("document", "view", "d")
     params: list[Any] = list(scope_params)
-    where += f" AND d.is_deleted = false AND {listed('d')}"
+    # Something a person attached to a study question is theirs to study from.
+    # It is not one of the workspace's documents and is not listed among them.
+    where += f" AND d.is_deleted = false AND {listed('d')} AND COALESCE(d.metadata->>'origin', '') <> 'study'"
     if matter_uid:
         where += " AND m.matter_uid::text = %s"
         params.append(matter_uid)
@@ -1021,6 +1031,100 @@ def get_document_chunks(document_uid: str, limit: int = 100) -> list[dict[str, A
     return rows_to_jsonable(rows)
 
 
+#: Where an upload came from, when it is not one of the workspace's documents.
+ORIGINS: tuple[str, ...] = ("study",)
+#: How much of a file reaches a study question. More than this is narrowed by the caller.
+STUDY_MATERIAL_CHUNKS = 400
+
+
+def study_material(document_uid: str) -> dict[str, Any] | None:
+    """The text of a file a person attached to a study question, page by page.
+
+    The one way a document's text leaves this service for Study Mode, and it
+    answers for three kinds of document only by returning None: one that is in
+    a matter, one that was not uploaded as study material, and one that is
+    somebody else's. A matter's document can therefore never be study
+    material, whoever asks and however it is named. `passages` is empty, with
+    a `reason`, while the file is still being read or when no text could be
+    read from it.
+    """
+    from Backend.retention.service import listed
+
+    try:
+        guard.document_or_404(document_uid)
+    except guard.AccessDenied:
+        return None
+    ctx = get_current_context()
+    doc = fetch_one(
+        f"SELECT d.id, d.document_uid::text AS document_uid, d.title, d.mime_type, d.extraction_status, d.metadata, "
+        f"d.created_at FROM workspace_documents d WHERE d.document_uid::text = %s AND d.organization_id = %s "
+        f"AND d.is_deleted = false AND {listed('d')} AND d.matter_id IS NULL AND d.uploaded_by_user_id = %s "
+        f"AND d.metadata->>'origin' = 'study'",
+        [str(document_uid), ctx["organization_id"], ctx["user_id"]])
+    if not doc:
+        return None
+    view = processing_view(doc)
+    out = {"document_uid": doc["document_uid"], "title": doc["title"], "state": view["state"], "label": view["label"],
+           "pages": view["pages"], "complete": view["state"] != "partial" and not view["truncated"],
+           "created_at": to_jsonable(doc["created_at"]), "passages": [], "reason": None}
+    if view["state"] == "processing":
+        return {**out, "reason": "That file is still being read. Try again in a moment."}
+    rows = fetch_all(
+        "SELECT chunk_index, page_number, chunk_text FROM workspace_document_chunks WHERE document_id = %s "
+        "AND organization_id = %s ORDER BY chunk_index LIMIT %s",
+        [doc["id"], ctx["organization_id"], STUDY_MATERIAL_CHUNKS])
+    out["passages"] = [{"text": r["chunk_text"], "page_number": r.get("page_number")} for r in rows if r.get("chunk_text")]
+    if not out["passages"]:
+        out["reason"] = view["label"]
+    return out
+
+
+def study_materials(limit: int = 50, offset: int = 0) -> dict[str, Any]:
+    """The study files the caller may see: their own, newest first.
+
+    A study file is private to whoever attached it, so for almost everyone
+    this is a list of their own. Where the organization's policy makes study
+    files reviewable, it also holds the files of others that the caller's role
+    or grants let them view, each marked `mine: false` and naming who attached
+    it. Which is which is decided by `guard.scope`, as for every list here.
+    """
+    from Backend.retention.service import listed
+
+    where, params = guard.scope("document", "view", "d")
+    me = get_current_context()["user_id"]
+    base = (f"FROM workspace_documents d LEFT JOIN app_users u ON u.id = d.uploaded_by_user_id "
+            f"WHERE {where} AND d.matter_id IS NULL AND d.metadata->>'origin' = 'study' AND {listed('d')}")
+    total = fetch_one(f"SELECT count(*) AS n {base}", params) or {}
+    rows = fetch_all(
+        f"SELECT d.document_uid::text AS document_uid, d.title, d.mime_type, d.extraction_status, d.metadata, "
+        f"d.created_at, d.uploaded_by_user_id, u.full_name AS uploaded_by {base} "
+        f"ORDER BY d.created_at DESC, d.id DESC LIMIT %s OFFSET %s", [*params, limit, offset])
+    out = []
+    for row in rows:
+        view = processing_view(row)
+        mine = row.get("uploaded_by_user_id") == me
+        out.append({"document_uid": row["document_uid"], "title": row["title"], "state": view["state"],
+                    "label": view["label"], "pages": view["pages"], "created_at": to_jsonable(row["created_at"]),
+                    "mine": mine, "uploaded_by": None if mine else row.get("uploaded_by")})
+    n = int(total.get("n") or 0)
+    return {"results": out, "total": n, "has_more": offset + len(out) < n}
+
+
+def study_files_of(user_id: int, *, except_organization: int | None = None) -> list[dict[str, Any]]:
+    """Every study file one person attached, in every workspace but one: id, uid and organization.
+
+    For the account-deletion walk only, which runs as nobody (the account is
+    going), so there is no caller to authorize. It returns no name and no
+    content: enough to schedule each for removal and nothing more. The files
+    of a Personal workspace go with that workspace, which is why it is left out.
+    """
+    return fetch_all(
+        "SELECT id, document_uid::text AS uid, organization_id FROM workspace_documents "
+        "WHERE uploaded_by_user_id = %s AND matter_id IS NULL AND metadata->>'origin' = 'study' "
+        "AND organization_id IS DISTINCT FROM %s AND retention_state <> 'deleted' ORDER BY id",
+        [user_id, except_organization])
+
+
 def purge_derived(document_id: int) -> dict[str, Any]:
     """Remove what was computed from a document and kept beside it.
 
@@ -1028,7 +1132,11 @@ def purge_derived(document_id: int) -> dict[str, Any]:
     from the text, so they are the text. Called by the deletion walk
     (`retention/deletion.py`) after the payload itself has gone.
     """
-    execute("UPDATE workspace_documents SET metadata = '{}'::jsonb WHERE id = %s", [document_id])
+    # What it was attached as is not content, and is what keeps the emptied row
+    # of a study file private to its uploader: it stays.
+    execute("UPDATE workspace_documents SET metadata = CASE WHEN metadata->>'origin' = ANY(%s) "
+            "THEN jsonb_build_object('origin', metadata->>'origin') ELSE '{}'::jsonb END WHERE id = %s",
+            [list(ORIGINS), document_id])
     return {"document_intelligence": True}
 
 
