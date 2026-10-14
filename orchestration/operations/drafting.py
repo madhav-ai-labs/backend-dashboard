@@ -74,6 +74,23 @@ def _feature_error(exc: BaseException, legacy_code: str) -> BaseException:
     return OrchestrationError(err.code, err.detail, retry_after_s=err.retry_after_s, data={**err.data, "code": code})
 
 
+def _mark_matter_draft(artifact: dict[str, Any], task: str) -> None:
+    """A draft inside a matter is that matter's content.
+
+    Refining or reviewing one puts its text in a prompt. Marking the job here,
+    before any model is called, is what makes `llm/governance.route` weigh the
+    matter's own processing setting and the firm's policy, exactly as it does
+    for generation. Without it the draft would be routed by its own
+    classification alone, and a matter kept on this deployment could reach an
+    external model. A draft outside a matter is not marked and routes as it did.
+    """
+    if not artifact.get("matter_id"):
+        return
+    from Backend.llm import governance
+
+    governance.mark_matter_content(int(artifact["matter_id"]), task, classification=artifact.get("classification"))
+
+
 def _model_error(code: str, message: str) -> OrchestrationError:
     return OrchestrationError("dependency_unavailable", message, data={"code": code})
 
@@ -228,6 +245,8 @@ def _refine(ctx: JobContext) -> ExecutorResult:
     try:
         ctx.stage("connecting")
         prep = dr._prepare_refine(request)
+        _mark_matter_draft(prep.artifact, "draft_refine")
+        matter = None
         ctx.stage("reading", scope=prep.scope.as_dict())
         if prep.deterministic:
             # Nothing to stream: the edit is a substitution, already computed.
@@ -240,7 +259,9 @@ def _refine(ctx: JobContext) -> ExecutorResult:
                 raise OrchestrationError("dependency_unavailable", "Draft refinement is disabled on this deployment.",
                                          data={"code": "llm_disabled"})
             ctx.stage("locating")
-            prompt = dr.build_refine_prompt(prep.previous, request.instruction, prep.template_title, prep.scope)
+            matter = _refine_context(prep.artifact, request.instruction)
+            prompt = dr.build_refine_prompt(prep.previous, request.instruction, prep.template_title, prep.scope,
+                                            matter_block=matter.block if matter is not None else "")
             if _blocking(ctx):
                 try:
                     refined = dr.generate_llm_completion(prompt, style="drafting")
@@ -251,7 +272,7 @@ def _refine(ctx: JobContext) -> ExecutorResult:
                                              data={"code": "refine_failed", "http_status": 502}) from None
                 with locks.hold(locks.artifact_key(request.artifact_uid)):
                     result = dr._commit_refine(prep, request.instruction, refined or "")
-                return _refined(ctx, prep, result)
+                return _refined(ctx, prep, result, matter)
             buffer = ""
             streaming = False
             for token in dr.stream_llm_completion(prompt, style="drafting"):
@@ -268,13 +289,26 @@ def _refine(ctx: JobContext) -> ExecutorResult:
                 result = dr._commit_refine(prep, request.instruction, buffer)
     except BaseException as exc:  # noqa: BLE001
         raise _feature_error(exc, "refine_failed") from None
-    return _refined(ctx, prep, result)
+    return _refined(ctx, prep, result, matter)
 
 
-def _refined(ctx: JobContext, prep, result: dict[str, Any]) -> ExecutorResult:
+def _refine_context(artifact: dict[str, Any], instruction: str):
+    """The matter's context pack for an edit of one of its drafts, or None for a
+    draft outside a matter (`casespace/draft_context.for_refine`)."""
+    if not artifact.get("matter_id"):
+        return None
+    from Backend.casespace import draft_context
+
+    return draft_context.for_refine(artifact, instruction)
+
+
+def _refined(ctx: JobContext, prep, result: dict[str, Any], matter=None) -> ExecutorResult:
+    # `matter_context` says what an edit sent to a model was given about the
+    # draft's matter. Absent outside a matter, and for an edit no model made.
+    extra = {"matter_context": matter.summary()} if matter is not None else {}
     return ExecutorResult(
         status=JobStatus.SUCCEEDED,
-        result={**result, "job_id": ctx.job_uid},
+        result={**result, **extra, "job_id": ctx.job_uid},
         result_ref={"type": "artifact_version", "id": result.get("version_id")} if result.get("version_id") else None,
         provenance={"prompt_version": prep.template_key},
     )
@@ -302,6 +336,9 @@ def _validate_review(payload: dict[str, Any], tenant) -> dict[str, Any]:
     artifact = get_artifact(payload.get("artifact_uid") or "", ("review", "suggest"))
     if not artifact:
         raise HTTPException(status_code=404, detail=f"Artifact '{payload.get('artifact_uid')}' not found.")
+    from Backend.drafting.drafting_router import in_named_matter
+
+    in_named_matter(artifact, payload.get("draft_of_matter"))
     if not content_layer.to_plain_text(artifact.get("content") or "").strip():
         raise HTTPException(status_code=400, detail="Artifact has no content to review.")
     return payload
@@ -321,6 +358,9 @@ def _review(ctx: JobContext) -> ExecutorResult:
         artifact = get_artifact(uid, ("review", "suggest"))
         if not artifact:
             raise OrchestrationError("not_found", f"Artifact '{uid}' not found.")
+        if ctx.payload.get("draft_of_matter") and str(artifact.get("matter_uid") or "") != str(ctx.payload["draft_of_matter"]):
+            raise OrchestrationError("not_found", "That draft is not in this matter.")
+        _mark_matter_draft(artifact, "draft_review")
         draft = artifact.get("content") or ""
         content_json = artifact.get("content_json") or {}
         template_key = content_json.get("template_key") or artifact.get("artifact_type")

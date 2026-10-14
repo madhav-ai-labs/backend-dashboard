@@ -160,6 +160,20 @@ class DraftRequest(BaseModel):
 class RefineRequest(BaseModel):
     artifact_uid: str
     instruction: str
+    #: Set by the matter's own routes (`/casespace/{uid}/drafts/{a}/…`): the
+    #: draft must be this matter's, checked wherever it is loaded, including
+    #: inside the job. Absent, the draft is reached as it always was. Its own
+    #: key on purpose: `matter_uid` in a job's payload already means "record
+    #: this matter if it checks out" (`orchestration/control_plane`), and that
+    #: is unchanged.
+    draft_of_matter: Optional[str] = None
+
+
+def in_named_matter(artifact: dict[str, Any], matter_uid: str | None) -> None:
+    """Refuse a draft that is not in the matter a request names (404, as for
+    any draft one cannot reach). Nothing to check when no matter is named."""
+    if matter_uid and str(artifact.get("matter_uid") or "") != str(matter_uid):
+        raise HTTPException(status_code=404, detail={"code": "not_found", "message": "That draft is not in this matter."})
 
 
 class ExportPdfRequest(BaseModel):
@@ -523,9 +537,14 @@ def _scope_instruction(scope: refine.EditScope) -> str:
 
 
 def build_refine_prompt(previous_content: str, instruction: str, template_title: str | None,
-                        scope: refine.EditScope | None = None) -> str:
+                        scope: refine.EditScope | None = None, *, matter_block: str = "") -> str:
+    """The refinement prompt. `matter_block` is the draft's matter's context pack
+    (`casespace/draft_context.for_refine`), already fenced; empty for a draft
+    outside a matter, whose prompt is exactly what it was."""
     tmpl_hint = f"\nDocument type: {template_title}" if template_title else ""
     scope_block = _scope_instruction(scope) if scope else ""
+    if matter_block:
+        scope_block = f"{scope_block}\n{matter_block}\n" if scope_block else f"{matter_block}\n"
     return f"""You are Madhav -- an expert Indian legal document refiner.{tmpl_hint}
 
 REFINEMENT INSTRUCTION:
@@ -1073,6 +1092,7 @@ def _prepare_refine(payload: RefineRequest) -> _RefinePrep:
     artifact = get_artifact(payload.artifact_uid, "edit")
     if not artifact:
         raise HTTPException(status_code=404, detail=f"Artifact '{payload.artifact_uid}' not found.")
+    in_named_matter(artifact, payload.draft_of_matter)
 
     previous = artifact.get("content") or ""
     if not previous.strip():
@@ -1197,9 +1217,29 @@ def refine_draft(payload: RefineRequest, request: Request = None):
     return _legacy_refine(payload)
 
 
+def _matter_draft_needs_job(artifact: dict[str, Any]) -> None:
+    """Fail closed on the rollback path (ORCHESTRATION_ENFORCED=false).
+
+    A draft inside a matter is that matter's content, and a matter's content
+    reaches a model only inside a job, where the matter's processing setting is
+    applied and recorded (`orchestration/operations/drafting._mark_matter_draft`).
+    The rollback path has no job, so it does not edit or review such a draft at
+    all rather than route it as if it belonged to no matter. A draft outside a
+    matter is unaffected.
+    """
+    if artifact.get("matter_id"):
+        raise HTTPException(status_code=503, detail={
+            "code": "matter_requires_job",
+            "message": "A draft in a matter is edited and reviewed only as a tracked job, so the matter's "
+                       "processing rules apply, and that is switched off on this deployment. Nothing was sent.",
+        })
+
+
 def _legacy_refine(payload: RefineRequest):
     """ORCHESTRATION_ENFORCED=false only."""
     prep = _prepare_refine(payload)
+    if not prep.deterministic:
+        _matter_draft_needs_job(prep.artifact)
 
     # A recognisable directive is applied verbatim: instant, free, and incapable
     # of drifting, because the substitution is the only thing that can move.
@@ -1250,6 +1290,8 @@ def _legacy_refine_stream(payload: RefineRequest):
     The `done` event carries the same authoritative result as `POST /refine`.
     """
     prep = _prepare_refine(payload)
+    if not prep.deterministic:
+        _matter_draft_needs_job(prep.artifact)
     settings = get_settings()
 
     def sse(event: str, data: dict[str, Any]) -> str:
@@ -1479,6 +1521,8 @@ def record_statutory_decision(artifact_uid: str, payload: StatutoryDecisionReque
 
 class ReviewRequest(BaseModel):
     artifact_uid: str
+    #: As on `RefineRequest`: set by the matter's own route, checked in the job too.
+    draft_of_matter: Optional[str] = None
 
 
 @router.post("/review/stream")
@@ -1511,6 +1555,7 @@ def _legacy_review_stream(payload: ReviewRequest):
     artifact = get_artifact(payload.artifact_uid, ("review", "suggest"))
     if not artifact:
         raise HTTPException(status_code=404, detail=f"Artifact '{payload.artifact_uid}' not found.")
+    _matter_draft_needs_job(artifact)
 
     draft = artifact.get("content") or ""
     # Checked on the TEXT, not the markup: `<p></p>` is a non-empty string and a

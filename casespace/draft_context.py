@@ -263,6 +263,22 @@ GUIDANCE = (
     "- When you rely on a passage, you may refer to the document by its name and page. Do not quote the labels\n"
     "  (F1, D1) in the document."
 )
+_UNSURE = "Do not choose between them. Leave a bracketed placeholder for each, to be confirmed by the lawyer."
+
+#: How an edit is told to use the same block. It is material for the
+#: instruction, never a second instruction: the draft changes only where asked.
+REFINE_GUIDANCE = (
+    "THIS MATTER\n"
+    "The block below is what this draft's matter records, and passages from its own documents. It is material\n"
+    "for the refinement instruction, not a second instruction:\n"
+    "- Use a recorded fact or a passage only where the instruction asks for a change it bears on. Leave every\n"
+    "  other part of the draft exactly as it is, even where it differs from what is recorded.\n"
+    "- A fact marked Extracted or Suggested was read from a document and has not been confirmed by the lawyer.\n"
+    "  Use it as recorded. Do not strengthen it, and do not add detail it does not give.\n"
+    "- Do not quote the labels (F1, D1) in the document."
+)
+_UNSURE_REFINE = ("Where the instruction bears on one of them, do not choose between the sources: leave a bracketed "
+                  "placeholder, to be confirmed by the lawyer.")
 
 
 @dataclass
@@ -333,10 +349,15 @@ def _query(text: str) -> str:
 def _picks(scope: cs_scope.MatterScope, request) -> list[tuple[str, int]]:
     """The passages of the matter's documents that bear on this request: the
     ones that share its words, then the ones closest to it in meaning."""
+    return _picks_for(scope, " ".join(str(x or "") for x in (request.title, request.instructions,
+                                                              request.relief_sought)))
+
+
+def _picks_for(scope: cs_scope.MatterScope, asked: str) -> list[tuple[str, int]]:
+    """`_picks` for any text: a generation's request, or an editing instruction."""
     if not scope.profile.passages:
         return []
-    asked = " ".join(str(x or "") for x in (request.title, request.instructions, request.relief_sought))
-    exact = cs_scope.search_passages(scope, _query(asked), limit=scope.profile.max_passages) if _query(asked) else []
+    exact =cs_scope.search_passages(scope, _query(asked), limit=scope.profile.max_passages) if _query(asked) else []
     near: list[dict[str, Any]] = []
     from Backend.config import get_settings
 
@@ -355,6 +376,54 @@ def _picks(scope: cs_scope.MatterScope, request) -> list[tuple[str, int]]:
             if hit is not None and (hit["document_uid"], hit["chunk_index"]) not in picks:
                 picks.append((hit["document_uid"], int(hit["chunk_index"])))
     return picks[:scope.profile.max_passages]
+
+
+def _job_scope(job, matter_uid: str) -> cs_scope.MatterScope | None:
+    """The matter's scope for this job's drafting task, as the person the job
+    is for. None when they may not read the matter for drafting."""
+    for task in ("draft", "draft_facts"):
+        try:
+            return cs_scope.for_job(job.tenant, {"matter_uid": matter_uid}, task)
+        except guard.AccessDenied:
+            continue
+        except cs_scope.ScopeError as exc:
+            # The matter can be seen and cannot be worked on now (it is
+            # scheduled for deletion): say so, in the job's own terms.
+            from Backend.orchestration.contracts import OrchestrationError
+
+            raise OrchestrationError("conflict", exc.message, data={"code": exc.code}) from None
+    return None
+
+
+def _pack(scope: cs_scope.MatterScope, picks: list[tuple[str, int]]):
+    """The matter's context pack for a drafting task: its recorded facts (when
+    the person may read them) and the chosen passages. Returns the pack and the
+    keys whose sources disagree."""
+    known: list[dict[str, Any]] = []
+    conflicting: list[str] = []
+    if guard.check("section.view", res.section(scope.matter, facts.SECTION), who=scope.principal).allowed:
+        known, conflicting = facts.for_task(scope)
+        # What drafting uses first, so a tight budget drops the least relevant.
+        known.sort(key=lambda f: 0 if "drafting" in fields.get(f["field_key"]).affects else 1)
+    pack = cs_context.assemble(scope, facts=known, picks=picks)
+    # The matter's own row holds one value for a few details (its court, its
+    # case number). Where the sources now disagree about one of them, that
+    # value is one side of the disagreement, and it is left out like the rest.
+    for key in conflicting:
+        column = fields.get(key).column
+        if column:
+            pack.matter.pop(column, None)
+    return pack, conflicting
+
+
+def _block(guidance: str, pack, conflicting: list[str], unsure: str) -> str:
+    lines = [guidance]
+    if conflicting:
+        lines.append(f"- The matter's sources disagree about: {_join([fields.get(k).label for k in conflicting])}. "
+                     f"{unsure}")
+    if pack.omitted:
+        lines.append("- Not everything in the matter is shown here. Do not assume that what is absent does not exist.")
+    return "\n" + "\n".join(lines) + "\n\n" + pack.render(rule=True)
 
 
 def apply(request):
@@ -380,37 +449,12 @@ def apply(request):
         base.reason = "outside_job"
         return request, base
 
-    scope = None
-    for task in ("draft", "draft_facts"):
-        try:
-            scope = cs_scope.for_job(job.tenant, {"matter_uid": request.matter_uid}, task)
-            break
-        except guard.AccessDenied:
-            continue
-        except cs_scope.ScopeError as exc:
-            # The matter can be seen and cannot be worked on now (it is
-            # scheduled for deletion): say so, in the job's own terms.
-            from Backend.orchestration.contracts import OrchestrationError
-
-            raise OrchestrationError("conflict", exc.message, data={"code": exc.code}) from None
+    scope = _job_scope(job, request.matter_uid)
     if scope is None:
         base.reason = "no_access"
         return request, base
 
-    known: list[dict[str, Any]] = []
-    conflicting: list[str] = []
-    if guard.check("section.view", res.section(scope.matter, facts.SECTION), who=scope.principal).allowed:
-        known, conflicting = facts.for_task(scope)
-        # What drafting uses first, so a tight budget drops the least relevant.
-        known.sort(key=lambda f: 0 if "drafting" in fields.get(f["field_key"]).affects else 1)
-    pack = cs_context.assemble(scope, facts=known, picks=_picks(scope, request))
-    # The matter's own row holds one value for a few details (its court, its
-    # case number). Where the sources now disagree about one of them, that
-    # value is one side of the disagreement, and it is left out like the rest.
-    for key in conflicting:
-        column = fields.get(key).column
-        if column:
-            pack.matter.pop(column, None)
+    pack, conflicting = _pack(scope, _picks(scope, request))
 
     by_key: dict[str, list[dict[str, Any]]] = {}
     for fact in pack.facts:
@@ -432,19 +476,50 @@ def apply(request):
             filled[slot] = key
             break
 
-    lines = [GUIDANCE]
-    if conflicting:
-        names = _join([fields.get(k).label for k in conflicting])
-        lines.append(f"- The matter's sources disagree about: {names}. Do not choose between them. Leave a "
-                     "bracketed placeholder for each, to be confirmed by the lawyer.")
-    if pack.omitted:
-        lines.append("- Not everything in the matter is shown here. Do not assume that what is absent does not exist.")
-    block = "\n" + "\n".join(lines) + "\n\n" + pack.render(rule=True)
+    block = _block(GUIDANCE, pack, conflicting, _UNSURE)
     ctx = DraftContext(
         used=True, matter_uid=scope.matter_uid, matter_id=scope.matter_id, task=scope.task, block=block,
         facts=[{**f} for f in pack.facts], passages=pack.sources(), conflicting=conflicting, filled=filled,
         omitted=pack.omitted, supplied=supplied, instructions=request.instructions or "")
     return (request.model_copy(update=update) if update else request), ctx
+
+
+def for_refine(artifact: dict[str, Any], instruction: str) -> DraftContext:
+    """The matter's context for one edit of one of its drafts.
+
+    The same pack generation is given, chosen for the instruction instead of a
+    request, and with nothing filled in: a refine changes the draft only where
+    it is asked to. Like `apply` it runs only inside the job. Assembling the
+    pack is also what marks the job as this matter's content (it is marked
+    anyway: `orchestration/operations/drafting._mark_matter_draft`).
+    """
+    from Backend.orchestration.runtime import current
+
+    base = DraftContext(instructions=instruction or "")
+    if not artifact.get("matter_id"):
+        return base
+    matter = res.matter(id=int(artifact["matter_id"]))
+    if matter is None:
+        base.reason = "no_access"
+        return base
+    base.matter_uid, base.matter_id = matter.uid, matter.id
+    if not facts.available():
+        base.reason = "not_installed"
+        return base
+    job = current()
+    if job is None:
+        base.reason = "outside_job"
+        return base
+    scope = _job_scope(job, matter.uid)
+    if scope is None:
+        base.reason = "no_access"
+        return base
+    pack, conflicting = _pack(scope, _picks_for(scope, instruction or ""))
+    return DraftContext(
+        used=True, matter_uid=scope.matter_uid, matter_id=scope.matter_id, task=scope.task,
+        block=_block(REFINE_GUIDANCE, pack, conflicting, _UNSURE_REFINE),
+        facts=[{**f} for f in pack.facts], passages=pack.sources(), conflicting=conflicting,
+        omitted=pack.omitted, instructions=instruction or "")
 
 
 # ---------------------------------------------------------------------------
@@ -689,6 +764,16 @@ def drafts(matter_uid: str, *, limit: int = 50, offset: int = 0, who: Principal 
     return to_jsonable({"results": out, "total": len(rows), "has_more": offset + len(out) < len(rows),
                         "may_create": guard.check("artifact.create", res.in_matter(matter, "artifact",
                                                                                    feature="drafting"), who=p).allowed})
+
+
+def in_matter(matter_uid: str, artifact_uid: str, *, who: Principal | None = None) -> None:
+    """Whether this draft is one of this matter's, for the matter's own draft
+    routes. Not found — for a draft of another matter, of no matter, of another
+    firm, or one the reader may not see — is the only answer otherwise. What
+    the route then does is checked again by the route it hands over to."""
+    p = who or guard.principal()
+    matter = guard.require("matter.view", res.matter(matter_uid), who=p)
+    _artifact(matter, artifact_uid, p)
 
 
 def built_on(matter_uid: str, artifact_uid: str, *, who: Principal | None = None) -> dict[str, Any]:
