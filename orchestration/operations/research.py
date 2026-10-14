@@ -6,9 +6,6 @@
     rag.answer               POST /rag/answer — case-scoped (delegates to Research
                              Mode, never archived) or corpus-wide
     rag.answer_stream        POST /rag/answer/stream — sectioned, streamed
-    study.answer             POST /study/answer/stream — one question explained from
-                             the judgments, streamed; a committed answer is kept
-                             as a `study` session
 
 Each is evidence-grounded: its final job status comes from the validation
 contract (`validation.grounded`), so a guard-rejected answer is VALIDATION_FAILED
@@ -283,42 +280,6 @@ def _rag_stream(ctx: JobContext) -> ExecutorResult:
     )
 
 
-def _study(ctx: JobContext) -> ExecutorResult:
-    """One study question. The pipeline reports its own stages and streams its
-    own tokens through this job (`study/service.py`); what is decided here is
-    what the job's outcome is, and whether anything is kept."""
-    from Backend.study import service as study
-
-    p = ctx.payload
-    internal = study.answer_question(p["question"], p.get("template"), priority=ctx.gate_priority)
-    executed = _grounded_result(ctx, internal, case_uid=(internal.get("diagnostics") or {}).get("case_uid"))
-    presented = study.present(p["question"], internal, job_id=ctx.job_uid,
-                              **({"degradation": ctx.degradation} if ctx.degradation else {}))
-    if internal["status"] == "ok" and executed.status is not JobStatus.VALIDATION_FAILED:
-        # The commit point. A Stop pressed before this wins, and then no session
-        # exists; after it the answer is kept and the cancel is refused.
-        ctx.before_commit()
-        presented["session_uid"] = study.record(p["question"], presented, job_id=ctx.job_uid)
-        executed.result_ref = {"type": "study_answer", "id": presented["session_uid"]}
-    else:
-        executed.result_ref = {"type": "study_answer", "id": ctx.job_uid}
-    executed.result = presented
-    executed.provenance = {**(executed.provenance or {}),
-                           "prompt_version": (internal.get("diagnostics") or {}).get("template_version")}
-    return executed
-
-
-def _validate_study(payload: dict[str, Any], tenant) -> dict[str, Any]:
-    from Backend.study.templates import TEMPLATE_IDS
-
-    if not (payload.get("question") or "").strip():
-        raise OrchestrationError("invalid_input", "A question is required.")
-    template = payload.get("template")
-    if template and template not in TEMPLATE_IDS:
-        raise OrchestrationError("invalid_input", f"Unknown template '{template}'. Expected one of: {', '.join(TEMPLATE_IDS)}")
-    return payload
-
-
 def _validate_query(payload: dict[str, Any], tenant) -> dict[str, Any]:
     if not (payload.get("query") or "").strip():
         raise OrchestrationError("invalid_input", "A query is required.")
@@ -340,18 +301,5 @@ registry.register(Operation(
     resource_profile=_AI_PROFILE, timeout_s=600.0, max_attempts=1, soft_requires=("ollama",),
     ladder=(DegradationLevel.FULL, DegradationLevel.FALLBACK_MODEL, DegradationLevel.CONTROLLED_FAILURE),
     validate=_validate_query, authorize=_authorize_rag, executor=_rag_stream,
-    retrieval_method="corpus_hybrid",
-))
-# Study Mode spends what a corpus answer spends — a model slot on public
-# judgments — so it is admitted under the same plan allowance, not a new one.
-# CORE_NON_AI is on the ladder because a study question with no model still has
-# something true to return: the passages.
-registry.register(Operation(
-    name="study.answer", feature="study", queue_class=QueueClass.AI, mode=ExecutionMode.ATTACHED,
-    slo_class=SLOClass.ATTACHED_AI, priority_class=PriorityClass.NORMAL, grounding=GroundingKind.EVIDENCE_GROUNDED,
-    resource_profile=_AI_PROFILE, timeout_s=600.0, max_attempts=1, soft_requires=("ollama",),
-    ladder=(DegradationLevel.FULL, DegradationLevel.FALLBACK_MODEL, DegradationLevel.CORE_NON_AI,
-            DegradationLevel.CONTROLLED_FAILURE),
-    validate=_validate_study, authorize=_authorize_rag, executor=_study,
     retrieval_method="corpus_hybrid",
 ))

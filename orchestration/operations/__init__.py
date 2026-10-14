@@ -12,5 +12,6 @@ from Backend.orchestration.operations import (  # noqa: F401
     healing,
     research,
     search,
+    study,
     system,
 )
