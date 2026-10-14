@@ -1203,6 +1203,29 @@ def remove_matter(matter_uid: str) -> dict:
     return {"removed": len(items)}
 
 
+SESSION_MARK = "history-check "
+
+
+def remove_session(session_uid: str) -> dict:
+    """Remove a History entry a browser suite made to test with.
+
+    `/history` is rendered on the server, so its rows cannot be canned in the
+    browser: a suite that wants a row of a given mode there has to make a real
+    one. This takes it out again, with what hangs off it.
+
+    It refuses anything a suite did not just make: the session must be under
+    two hours old and titled with the suite's own mark.
+    """
+    row = fetch_one("SELECT id FROM workspace_sessions WHERE session_uid::text = %s AND title LIKE %s "
+                    "AND created_at > NOW() - INTERVAL '2 hours'", [session_uid, f"{SESSION_MARK}%"])
+    if row is None:
+        return {"removed": 0, "reason": "no test session that recent"}
+    with db_cursor(commit=True) as cur:
+        cur.execute("DELETE FROM workspace_messages WHERE session_id = %s", [row["id"]])
+        cur.execute("DELETE FROM workspace_sessions WHERE id = %s", [row["id"]])
+    return {"removed": 1}
+
+
 def latest_code(email: str) -> str | None:
     import re
 
@@ -1384,6 +1407,8 @@ if __name__ == "__main__":
         print(json.dumps(purge_run(sys.argv[2], [u for u in (sys.argv[3] if len(sys.argv) > 3 else "").split(",") if u])))
     elif command == "remove-matter":
         print(json.dumps(remove_matter(sys.argv[2])))
+    elif command == "remove-session":
+        print(json.dumps(remove_session(sys.argv[2])))
     elif command == "email-code":
         # The newest confirmation code mailed to a fixture address.
         if not sys.argv[2].lower().endswith(f"@{DOMAIN}"):

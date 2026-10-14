@@ -325,7 +325,7 @@
    "kind": "table",
    "owner": "schema-v4 project (read and written here, not migrated here)",
    "category": "workspace_content",
-   "purpose": "An uploaded document: names, detected type, extracted text, and the path and hash of the stored file.",
+   "purpose": "An uploaded document: names, detected type, extracted text, and the path and hash of the stored file. Also a file a person attached to a Study Mode question (metadata.origin = study): theirs, in no matter, not listed among the workspace's documents, and readable as study material only by the person who attached it.",
    "personal_data": true,
    "client_confidential": true,
    "retention": "Until deleted, or with its matter.",
@@ -369,11 +369,22 @@
    "kind": "table",
    "owner": "schema-v4 project (read and written here, not migrated here)",
    "category": "workspace_content",
-   "purpose": "The questions asked and answers given in a session.",
+   "purpose": "The questions asked and answers given in a session. For a Study Mode conversation: each question, the answer's text and typed blocks with where each part came from, and the passages it rested on, including passages of text the person pasted or of a file they attached to the question.",
    "personal_data": true,
    "client_confidential": true,
    "retention": "With the session.",
-   "deletion": "Removed when the session is purged."
+   "deletion": "Removed when the session is purged. A passage quoted from a file the person attached is emptied earlier, when that file is purged (sessions/service.py forget_document, called by the deletion walk)."
+  },
+  {
+   "store": "study_feedback",
+   "kind": "table",
+   "owner": "this service (Backend/schema)",
+   "category": "workspace_content",
+   "purpose": "What a person said about one Study Mode answer: which conversation and which answer in it, a category from a fixed list, the form the answer took, and an optional note of up to 1,000 characters. Never a copy of the question or the answer.",
+   "personal_data": true,
+   "client_confidential": false,
+   "retention": "With the study conversation it is about.",
+   "deletion": "Removed when that session is purged (retention/deletion.py), including when the person's account is deleted, which purges their private sessions. Included in the person's own export."
   },
   {
    "store": "workspace_events",
@@ -941,7 +952,7 @@
    "kind": "table",
    "owner": "this service (Backend/schema)",
    "category": "operational",
-   "purpose": "A job: what it was asked (payload), what it produced (result, partial output), status, model, token counts. Includes failed and dead-lettered jobs.",
+   "purpose": "A job: what it was asked (payload), what it produced (result, partial output), status, model, token counts. Includes failed and dead-lettered jobs. A Study Mode question's payload includes any text the person pasted to have explained.",
    "personal_data": true,
    "client_confidential": true,
    "retention": "Payload, result and partial output are emptied after retention.job_records_days (30). The row, with its counts, is kept.",
