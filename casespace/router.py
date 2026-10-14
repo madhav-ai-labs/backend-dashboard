@@ -2,11 +2,13 @@ from __future__ import annotations
 
 from typing import Any, Literal, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import Field
 
+from Backend.authz import guard, resources as res
 from Backend.casespace import (contradictions, draft_context, entities, facts, fields, hearings, history, links,
                                overview, policy, proposals, records, search, timeline)
+from Backend.drafting.drafting_router import DraftRequest
 from Backend.security.models import StrictModel
 
 router = APIRouter(prefix="/casespace", tags=["CaseSpace"])
@@ -634,6 +636,150 @@ def delete_draft(matter_uid: str, artifact_uid: str):
     return {"deleted": True, "artifact_uid": artifact_uid, "scheduled": True,
             "purge_after": scheduled["purge_after"], "held": scheduled["held"],
             "request_uid": scheduled["request_uid"], "note": scheduled["note"]}
+
+
+# -- One of this matter's drafts, through its matter ---------------------------
+#
+# Opening, saving, renaming, versions, export, refining, reviewing and checking
+# a draft of this matter, and generating one. Each route first confirms the
+# draft is this matter's (`draft_context.in_matter`: not found otherwise, for a
+# draft of another matter, of none, of another firm, or one the reader cannot
+# see), then hands over to the general artifact or drafting route. So there is
+# one copy of every check and of every response, and the general routes, which
+# the Drafting Studio uses, are unchanged. A refine or review also carries the
+# matter into its job, which checks it again when it runs.
+
+class MatterDraftPatch(StrictModel):
+    title: Optional[str] = Field(None, min_length=1, max_length=500)
+    content: Optional[str] = None
+    #: The `content_version` the editor last had: a save against an older one is a 409 `edit_conflict`.
+    base_version: Optional[str] = Field(None, max_length=80)
+
+
+class MatterDraftRevert(StrictModel):
+    version_id: str = Field(..., min_length=1, max_length=80)
+
+
+class MatterDraftRefine(StrictModel):
+    instruction: str = Field(..., min_length=1, max_length=20000)
+
+
+class MatterDraftAnalyze(StrictModel):
+    draft_type: Optional[str] = Field(None, max_length=120)
+
+
+@recorded.get("/{matter_uid}/drafts/{artifact_uid}")
+def matter_draft(matter_uid: str, artifact_uid: str):
+    """The draft, as `GET /artifacts/{uid}` gives it (with `content_version` and `matter_uid`)."""
+    from Backend.artifacts import router as artifacts
+
+    draft_context.in_matter(matter_uid, artifact_uid)
+    return artifacts.get(artifact_uid)
+
+
+@recorded.patch("/{matter_uid}/drafts/{artifact_uid}")
+def save_matter_draft(matter_uid: str, artifact_uid: str, payload: MatterDraftPatch):
+    """Save the text (with `base_version`, a save over someone else's newer
+    text is a 409 `edit_conflict`), rename it, or both."""
+    from Backend.artifacts import router as artifacts
+
+    draft_context.in_matter(matter_uid, artifact_uid)
+    return artifacts.patch(artifact_uid, artifacts.ArtifactPatch(
+        title=payload.title, content=payload.content, base_version=payload.base_version))
+
+
+@recorded.get("/{matter_uid}/drafts/{artifact_uid}/versions")
+def matter_draft_versions(matter_uid: str, artifact_uid: str):
+    """Its earlier versions, newest first, without their text."""
+    from Backend.artifacts import router as artifacts
+
+    draft_context.in_matter(matter_uid, artifact_uid)
+    return artifacts.versions(artifact_uid)
+
+
+@recorded.post("/{matter_uid}/drafts/{artifact_uid}/revert")
+def revert_matter_draft(matter_uid: str, artifact_uid: str, payload: MatterDraftRevert):
+    """Put an earlier version back. The text it replaces is kept as a version too."""
+    from Backend.artifacts import router as artifacts
+
+    draft_context.in_matter(matter_uid, artifact_uid)
+    return artifacts.revert(artifact_uid, artifacts.ArtifactRevert(version_id=payload.version_id))
+
+
+@recorded.get("/{matter_uid}/drafts/{artifact_uid}/export/{fmt}")
+def export_matter_draft(matter_uid: str, artifact_uid: str, fmt: str):
+    """The draft as `docx` or `md`. Export is its own permission, and audited."""
+    from Backend.artifacts import router as artifacts
+
+    draft_context.in_matter(matter_uid, artifact_uid)
+    return artifacts.export(artifact_uid, fmt)
+
+
+@recorded.post("/{matter_uid}/drafts/{artifact_uid}/export-pdf")
+def export_matter_draft_pdf(matter_uid: str, artifact_uid: str, request: Request):
+    """The draft as a PDF, or a JSON `fallback` when PDF rendering is not
+    available on this deployment (print from the browser instead)."""
+    from Backend.drafting import drafting_router as dr
+
+    draft_context.in_matter(matter_uid, artifact_uid)
+    return dr.export_pdf(dr.ExportPdfRequest(artifact_uid=artifact_uid), request)
+
+
+@recorded.post("/{matter_uid}/drafts/{artifact_uid}/refine/stream")
+def refine_matter_draft(matter_uid: str, artifact_uid: str, payload: MatterDraftRefine, request: Request):
+    """Ask Madhav to change the draft, streamed as a job, given what the matter
+    records (`matter_context` in the `done` frame). Tokens are provisional; Stop
+    is `POST /jobs/{id}/cancel` and leaves the draft as it was."""
+    from Backend.drafting import drafting_router as dr
+
+    draft_context.in_matter(matter_uid, artifact_uid)
+    return dr.refine_draft_stream(dr.RefineRequest(artifact_uid=artifact_uid, instruction=payload.instruction,
+                                                   draft_of_matter=matter_uid), request)
+
+
+@recorded.post("/{matter_uid}/drafts/{artifact_uid}/review/stream")
+def review_matter_draft(matter_uid: str, artifact_uid: str, request: Request):
+    """Madhav's review of the saved text, streamed as a job."""
+    from Backend.drafting import drafting_router as dr
+
+    draft_context.in_matter(matter_uid, artifact_uid)
+    return dr.review_draft_stream(dr.ReviewRequest(artifact_uid=artifact_uid, draft_of_matter=matter_uid), request)
+
+
+@recorded.post("/{matter_uid}/drafts/{artifact_uid}/analyze")
+def analyze_matter_draft(matter_uid: str, artifact_uid: str, payload: MatterDraftAnalyze | None = None):
+    """The rule checks on the saved text, and any review already on record. No model runs."""
+    from Backend.drafting import drafting_router as dr
+
+    draft_context.in_matter(matter_uid, artifact_uid)
+    return dr.analyze(dr.AnalyzeRequest(artifact_uid=artifact_uid,
+                                        draft_type=payload.draft_type if payload else None))
+
+
+def _for_this_matter(matter_uid: str, payload):
+    """A generation request for this matter. Naming another one is refused."""
+    if payload.matter_uid and payload.matter_uid != matter_uid:
+        raise HTTPException(status_code=422, detail={
+            "code": "invalid", "message": "This request names a different matter from the one it was sent to."})
+    matter = guard.require("matter.view", res.matter(matter_uid))
+    return payload.model_copy(update={"matter_uid": matter.uid})
+
+
+@recorded.post("/{matter_uid}/drafting/generate")
+def generate_matter_draft(matter_uid: str, payload: DraftRequest, request: Request):
+    """Generate a draft in this matter, in one call: `POST /drafting/generate`
+    with this matter. The response adds `matter_context` and `context_updates`."""
+    from Backend.drafting import drafting_router as dr
+
+    return dr.generate_draft(_for_this_matter(matter_uid, payload), request)
+
+
+@recorded.post("/{matter_uid}/drafting/generate/stream")
+def generate_matter_draft_stream(matter_uid: str, payload: DraftRequest, request: Request):
+    """The same, streamed as a job."""
+    from Backend.drafting import drafting_router as dr
+
+    return dr.generate_draft_stream(_for_this_matter(matter_uid, payload), request)
 
 
 # ---------------------------------------------------------------------------
