@@ -292,6 +292,33 @@ def get_messages(session_uid: str, limit: int = 100, offset: int = 0) -> list[di
     return rows_to_jsonable(rows)
 
 
+def forget_document(document_uid: str, organization_id: int) -> int:
+    """Remove what was quoted from a document out of the answers that kept it.
+
+    A study answer keeps the passages it rested on, so that it can be reopened
+    with them. When one of those passages came from a file the person attached,
+    and that file is purged, its words must not live on in the conversation.
+    The passage stays as a numbered source with nothing in it, marked removed,
+    so the answer's references still resolve and a reader is told why it is
+    empty. Called by the deletion walk (`retention/deletion.py`), which runs
+    with no signed-in person: the organization is the purged document's own.
+    """
+    import json
+
+    rows = fetch_all("SELECT id, evidence FROM workspace_messages WHERE organization_id = %s AND evidence @> %s::jsonb",
+                     [organization_id, json.dumps([{"document_uid": str(document_uid)}])])
+    removed = 0
+    for row in rows:
+        kept = []
+        for item in row.get("evidence") or []:
+            if isinstance(item, dict) and item.get("document_uid") == str(document_uid) and not item.get("removed"):
+                item = {**item, "text": "", "removed": True}
+                removed += 1
+            kept.append(item)
+        execute("UPDATE workspace_messages SET evidence = %s WHERE id = %s", [as_jsonb(kept), row["id"]])
+    return removed
+
+
 def branch_session(session_uid: str, title: str | None = None) -> dict[str, Any] | None:
     original = get_session(session_uid)
     if not original:

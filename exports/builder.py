@@ -113,6 +113,12 @@ def build(p: Principal, *, scope: str = "context", matter_uids: list[str] | None
     context = _recorded_context(p, matters)
     recorded = _recorded_work(p, matters)
     research = _recorded_research(p, matters)
+    # What this person said about study answers, in this workspace. Theirs alone.
+    feedback = fetch_all(
+        "SELECT f.feedback_uid::text, s.session_uid::text, f.turn, f.category, f.note, f.created_at "
+        "FROM study_feedback f JOIN workspace_sessions s ON s.id = f.session_id "
+        "WHERE f.organization_id = %s AND f.user_id = %s ORDER BY f.created_at", [org_id, user_id]
+    ) if table_exists("study_feedback") else []
 
     counts = {"matters": len(matters), "documents": len(documents), "drafts": len(artifacts),
               "events": len(events), "sessions": len(sessions), "practice_items": len(practice),
@@ -134,6 +140,7 @@ def build(p: Principal, *, scope: str = "context", matter_uids: list[str] | None
         "drafts": artifacts,
         "events": events,
         "sessions": sessions,
+        "study_feedback": feedback,
         "practice_items": practice,
         "notes": {
             "matter_context": "What is recorded about each matter: every current value of every field, how it "
@@ -145,6 +152,8 @@ def build(p: Principal, *, scope: str = "context", matter_uids: list[str] | None
             "matter_research": "Each matter's research questions with their positions, and what was saved or "
                                "set aside, with the passages a lawyer chose to keep (text of public judgments). "
                                "Search runs and the research trail are not included.",
+            "study_feedback": "What you said about Study Mode answers: which answer, the kind of feedback and "
+                              "your note. The answers themselves are in the study conversations.",
             "documents": "Metadata only. The files themselves download individually from the workspace.",
             "audit": "Audit records are not included unless this organization's policy enables it.",
         },

@@ -48,7 +48,7 @@ import logging
 from datetime import timedelta
 from typing import Any, Callable
 
-from Backend.authz import audit as authz_audit, clock, guard, resources as res
+from Backend.authz import audit as authz_audit, clock, engine, guard, resources as res
 from Backend.authz.guard import AccessDenied
 from Backend.authz.principal import Principal, bump_versions
 from Backend.db import db_cursor, fetch_all, fetch_one, to_jsonable
@@ -331,6 +331,12 @@ def _derived(req: dict[str, Any]) -> dict[str, Any]:
         from Backend.casespace.retention import purge_document
 
         out["casespace"] = purge_document(rid, req.get("resource_uid"))
+        # A file a person attached to a study question: the passages quoted
+        # from it in the answers that were kept go with it.
+        if req.get("resource_uid"):
+            from Backend.sessions.service import forget_document
+
+            out["study_passages"] = forget_document(str(req["resource_uid"]), org)
     elif rtype == "matter":
         # Everything recorded about the matter. Its row stays as a tombstone,
         # so nothing cascades; this is what removes it.
@@ -350,6 +356,12 @@ def _derived(req: dict[str, Any]) -> dict[str, Any]:
             out["versions_and_evidence"] = True
         elif rtype == "session":
             cur.execute("UPDATE workspace_sessions SET metadata = '{}'::jsonb WHERE id = %s", [rid])
+            # What the person said about a study answer in it. The session's row
+            # stays as a tombstone, so nothing cascades; this is what removes it.
+            cur.execute("SELECT to_regclass('public.study_feedback') IS NOT NULL AS present")
+            if cur.fetchone()["present"]:
+                cur.execute("DELETE FROM study_feedback WHERE session_id = %s RETURNING id", [rid])
+                out["study_feedback"] = len(cur.fetchall())
         elif rtype == "event":
             cur.execute("UPDATE workspace_events SET metadata = '{}'::jsonb WHERE id = %s", [rid])
         cur.execute("DELETE FROM resource_comments WHERE organization_id = %s AND resource_type = %s "
@@ -791,6 +803,11 @@ def listing(p: Principal, *, state: str = "marked_for_deletion", limit: int = 20
         table, uid_col = retention.TABLES[row["resource_type"]]
         ref = fetch_one(f"SELECT {uid_col}::text AS uid, title FROM {table} WHERE id = %s", [row["resource_id"]])
         if ref is None:
+            continue
+        if row["resource_type"] == "document" and engine.withheld(
+                p, res.document(id=int(row["resource_id"]), include_deleted=True)):
+            # Somebody else's study file. Governing retention does not make its
+            # name, or the fact that it was attached, this person's to see.
             continue
         carried = held = 0
         if row.get("request_id") is not None:
