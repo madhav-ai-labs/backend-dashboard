@@ -24,7 +24,6 @@ from pydantic import BaseModel, Field
 from Backend.authz import guard
 from Backend.retention import deletion, holds, service
 from Backend.retention.holds import HoldError
-from Backend.retention.service import RetentionError
 from Backend.security.models import StrictModel
 
 router = APIRouter(tags=["Retention"])
@@ -114,15 +113,3 @@ def place_hold(payload: HoldRequest):
 @router.delete("/org/legal-holds/{uid}")
 def release_hold(uid: str, payload: ReleaseRequest):
     return holds.release(guard.principal(), uid, reason=payload.reason)
-
-
-def retention_error_handler(_request, exc: RetentionError):
-    from fastapi.responses import JSONResponse
-
-    return JSONResponse(status_code=exc.status, content={"detail": {"code": exc.code, "message": exc.message}})
-
-
-def hold_error_handler(_request, exc: HoldError):
-    from fastapi.responses import JSONResponse
-
-    return JSONResponse(status_code=exc.status, content={"detail": {"code": exc.code, "message": exc.message}})

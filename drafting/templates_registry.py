@@ -957,10 +957,6 @@ def formatting_rules(court: str | None = None, document_title: str | None = None
 FORMATTING_RULES = formatting_rules()
 
 
-def get_template(key: str) -> dict[str, Any] | None:
-    return TEMPLATES.get(key)
-
-
 def taxonomy(key: str) -> dict[str, Any]:
     """The four-level classification for a template (master spec §33).
 

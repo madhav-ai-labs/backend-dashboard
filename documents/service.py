@@ -687,13 +687,6 @@ def count_documents_by_matter(matter_uids: list[str]) -> dict[str, int]:
     return {str(r["matter_uid"]): int(r["count"]) for r in rows}
 
 
-def list_documents(matter_uid: str | None = None, limit: int = 50, offset: int = 0,
-                   feature: str | None = None, *, document_type: str | None = None, q: str | None = None,
-                   archived: str = "include", sort: str = "uploaded", order: str = "desc") -> list[dict[str, Any]]:
-    return list_page(matter_uid, limit, offset, feature, document_type=document_type, q=q, archived=archived,
-                     sort=sort, order=order)["results"]
-
-
 def list_page(matter_uid: str | None = None, limit: int = 50, offset: int = 0, feature: str | None = None, *,
               document_type: str | None = None, q: str | None = None, archived: str = "include",
               sort: str = "uploaded", order: str = "desc") -> dict[str, Any]:
