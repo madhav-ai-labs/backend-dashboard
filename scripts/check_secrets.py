@@ -43,7 +43,7 @@ MAX_BYTES = 1_500_000
 
 SKIP_SUFFIXES = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".pdf", ".woff", ".woff2", ".ttf", ".zip",
                  ".lock", ".tsbuildinfo", ".svg", ".docx"}
-SKIP_NAMES = {"package-lock.json", "requirements.lock", "duplicates_report.json"}
+SKIP_NAMES = {"package-lock.json", "requirements.lock"}
 
 SHAPES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("private key block", re.compile(r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY")),
