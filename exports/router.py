@@ -18,7 +18,6 @@ from pydantic import BaseModel, Field
 
 from Backend.authz import guard
 from Backend.exports import service
-from Backend.exports.service import ExportError
 from Backend.security.models import StrictModel
 
 router = APIRouter(prefix="/exports", tags=["Exports"])
@@ -59,9 +58,3 @@ def download_export(uid: str):
                  "X-Download-Count": str(counted["downloads"]),
                  "X-Download-Limit": str(counted["max_downloads"])},
     )
-
-
-def export_error_handler(_request, exc: ExportError):
-    from fastapi.responses import JSONResponse
-
-    return JSONResponse(status_code=exc.status, content={"detail": {"code": exc.code, "message": exc.message}})

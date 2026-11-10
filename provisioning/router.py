@@ -25,7 +25,6 @@ from pydantic import BaseModel, Field
 from Backend.authz import guard, plans as plan_catalogue
 from Backend.db import as_jsonb, db_cursor, fetch_all, fetch_one, to_jsonable
 from Backend.provisioning import diagnostics, service
-from Backend.provisioning.service import ProvisioningError
 from Backend.security.models import StrictModel
 
 router = APIRouter(prefix="/platform", tags=["Platform provisioning"])
@@ -353,9 +352,3 @@ def organization_diagnostics(org_uid: str):
     if result is None:
         raise HTTPException(status_code=404, detail="Not found.")
     return result
-
-
-def provisioning_error_handler(_request, exc: ProvisioningError):
-    from fastapi.responses import JSONResponse
-
-    return JSONResponse(status_code=exc.status, content={"detail": {"code": exc.code, "message": exc.message}})

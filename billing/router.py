@@ -22,7 +22,6 @@ from pydantic import BaseModel, Field
 
 from Backend.authz import guard
 from Backend.billing import provider as provider_mod, reconcile, service, webhooks
-from Backend.billing.service import BillingError
 from Backend.security.models import StrictModel
 
 router = APIRouter(prefix="/billing", tags=["Billing"])
@@ -201,9 +200,3 @@ def platform_reconcile():
     """Ask the provider about every live subscription and apply any difference."""
     guard.require_capability("platform.commercial.manage")
     return reconcile.run()
-
-
-def billing_error_handler(_request: Request, exc: BillingError):
-    from fastapi.responses import JSONResponse
-
-    return JSONResponse(status_code=exc.status, content={"detail": {"code": exc.code, "message": exc.message}})

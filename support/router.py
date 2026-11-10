@@ -27,7 +27,6 @@ from pydantic import BaseModel, Field
 
 from Backend.authz import admin, guard
 from Backend.support import service
-from Backend.support.service import SupportError
 from Backend.security.models import StrictModel
 
 router = APIRouter(prefix="/platform/support", tags=["Platform support"])
@@ -154,9 +153,3 @@ def access_review(org_uid: str, user_uid: str):
     """Why one member can or cannot work: the composed picture, no matter names."""
     principal, _ = _under_grant(org_uid, event="SUPPORT_VIEWED_ACCESS", action="access.review")
     return admin.diagnose(principal, user_uid)
-
-
-def support_error_handler(_request, exc: SupportError):
-    from fastapi.responses import JSONResponse
-
-    return JSONResponse(status_code=exc.status, content={"detail": {"code": exc.code, "message": exc.message}})
