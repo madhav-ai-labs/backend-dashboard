@@ -1698,7 +1698,7 @@
    "state": "implemented",
    "note": "A result is a row of the corpus with its own id.",
    "control": [
-    "Backend/search/search_pipeline.py"
+    "Backend/search/research_search_service.py"
    ],
    "suite": [
     "Backend/scratchpad/search_stream_check.py"

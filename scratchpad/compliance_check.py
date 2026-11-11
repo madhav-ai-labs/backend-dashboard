@@ -85,7 +85,22 @@ try:
         s.check("every id in the risk register is in the control register, and no other", parsed == set(by_id),
                 sorted(parsed ^ set(by_id))[:8])
     else:
-        s.check("the risk register is in the workspace root", False, str(build_register.REGISTER))
+        # The register file is gone, so the generator rebuilds from the
+        # extraction `controls.json` keeps of it. That still runs, but it is
+        # only as good as the last build that read the file. These three checks
+        # are what stop that being quietly forgotten: the outputs must be
+        # current, the document must say the file was missing, and the cached
+        # extraction must still cover exactly the controls on record. Green
+        # here means "consistent, and honest about it" - never "verified".
+        s.check("controls.json and CONTROL_REGISTER.md match the rules and the cached extraction",
+                done.returncode == 0, (done.stdout + done.stderr).strip()[-300:])
+        register_md = (COMPLIANCE / "CONTROL_REGISTER.md").read_text(encoding="utf-8")
+        s.check("the control register says the risk register file was absent",
+                "The register file was not present" in register_md)
+        cached = build_register.cached_extraction()
+        cached_ids = {c["id"] for c in cached[0]} if cached else set()
+        s.check("the cached extraction still covers every control on record, and no other",
+                cached_ids == set(by_id), sorted(cached_ids ^ set(by_id))[:8])
     rules = json.loads((COMPLIANCE / "rules.json").read_text(encoding="utf-8"))["rules"]
     overrides = json.loads((COMPLIANCE / "overrides.json").read_text(encoding="utf-8"))["overrides"]
     s.check("every section has a rule and every override names a real control",

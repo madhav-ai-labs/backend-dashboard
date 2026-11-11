@@ -45,12 +45,18 @@
    "state": "implemented",
    "owner": "engineering",
    "control": [
-    "Backend/authz/engine.py"
+    "Backend/authz/engine.py",
+    "Backend/casespace/scope.py",
+    "Backend/documents/service.py",
+    "Backend/orchestration/operations/study.py"
    ],
    "suite": [
-    "Backend/scratchpad/authz_leakage_check.py"
+    "Backend/scratchpad/authz_leakage_check.py",
+    "Backend/scratchpad/casespace_policy_check.py",
+    "Backend/scratchpad/casespace_documents_check.py",
+    "Backend/scratchpad/study_material_check.py"
    ],
-   "note": "There is no private vector retrieval: uploaded documents are chunked, never embedded, and no corpus, search, RAG or drafting module can read a workspace table (a static scan fails the suite if one does)."
+   "note": "A matter's documents are read for an AI task, an index or a search only through a matter scope: one matter, one person, one named task, authorized by the engine when it is opened and again when a job runs, with every read filtered by the same rules as the document list (classification, ethical walls, denies). No corpus, search, research, RAG, study, drafting or model module can read a workspace table, or import the package that does (a static scan fails the suite if one does). A document's passages are embedded by a model on this machine; the vectors are kept on the passage rows, read only through a matter scope, and removed with the passages. A document is read into its matter by fixed patterns and by the local model only: that task is never sent to an external model. One other kind of private document can reach a model: a file a person attached to a Study Mode question. It is stored with no matter and marked as study material; its text leaves the documents service through one function (documents/service.py study_material), which returns nothing for a document that is in a matter, was not attached as study material, or is not the caller's own. Study Mode itself can read no tenant table and cannot import the CaseSpace package (the same static scan)."
   },
   {
    "id": "EX-003",
@@ -78,13 +84,20 @@
    "owner": "engineering",
    "control": [
     "Backend/llm/governance.py",
-    "Backend/llm/adapter.py"
+    "Backend/llm/adapter.py",
+    "Backend/casespace/context.py",
+    "Backend/casespace/policy.py",
+    "Backend/documents/service.py",
+    "Backend/orchestration/operations/study.py"
    ],
    "suite": [
     "Backend/scratchpad/orchestration_trust_check.py",
-    "Backend/scratchpad/authz_leakage_check.py"
+    "Backend/scratchpad/orchestration_resilience_check.py",
+    "Backend/scratchpad/authz_leakage_check.py",
+    "Backend/scratchpad/casespace_policy_check.py",
+    "Backend/scratchpad/study_material_check.py"
    ],
-   "note": "Uploaded document text is never put in a prompt. An external model is used only for a workspace that authorized it, after redaction, with an audit event before anything leaves."
+   "note": "A matter's content is put in a prompt only as a context pack built for one named task from that task's profile: fenced as material, contact details and identity numbers removed, and the assembly audited (matter, task, counts, never content). Where it may be sent is decided per job and recorded. It stays on this deployment unless all of these allow otherwise: the classification of the matter and of everything in the pack (privileged never leaves), the matter's own processing setting, the task (reading and indexing a document never leave), the user's permission to export the matter's documents, the firm's external-AI policy, and the firm's authorization for the matter_content data class, which an approval of case_data does not include. An external model is used only after redaction, with an audit event naming the matter before anything leaves. If the local model is unavailable and external use is not allowed, the job fails and says nothing was sent. Text a person pasted or a file they attached to a Study Mode question is put in a prompt inside its own fenced block, and only by an operation declared local-only (study.answer_material): no external model is offered it whatever the firm has authorised, and if the local model is unavailable the job fails saying nothing was sent."
   },
   {
    "id": "EX-005",
@@ -2749,7 +2762,7 @@
    "state": "implemented",
    "owner": "engineering",
    "control": [
-    "Backend/search/search_pipeline.py"
+    "Backend/search/research_search_service.py"
    ],
    "suite": [
     "Backend/scratchpad/search_stream_check.py"

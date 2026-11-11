@@ -148,7 +148,10 @@ try:
     s.check("page two reuses the list page one ranked", diag.get("ranked_list") == "reused", diag.get("ranked_list"))
     s.check("…running no strategy but the ranking", sorted(diag.get("phase_ms") or {}) == ["ranking"],
             sorted(diag.get("phase_ms") or {}))
-    s.check("…in a fraction of a second", (second.get("latency_ms") or 1e9) < 1000, second.get("latency_ms"))
+    # `or 1e9` would read a truthful 0.0 as "absent" and fail the fastest
+    # possible page, so a missing figure is told from a zero one explicitly.
+    latency = second.get("latency_ms")
+    s.check("…in a fraction of a second", latency is not None and latency < 1000, latency)
     svc.clear_ranked_cache()
     rebuilt = page(TOPIC, offset=100)
     s.check("a list rebuilt later (a restart, another process) comes out in the same order",
