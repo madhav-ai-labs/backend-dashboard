@@ -1384,12 +1384,17 @@ failing, and heavy work runs under a statement timeout.
   and are tested with a provider that lives only in the suite. No real adapter is written.
 - **Scheduled research monitoring.** `POST /casespace/{uid}/research/monitor` runs when asked.
   Nothing runs it on a timer and no notification is raised by itself.
-- **Judicial statistics, outcome analysis, a "leading authority" ranking, translation.** The corpus
-  records no outcome or bench to count, and there is no translation model.
+- **Judicial statistics, outcome analysis, a "leading authority" ranking.** The corpus records no
+  outcome or bench to count.
+- **A translation model.** Nothing translates existing text. Drafting is a separate matter: it
+  accepts seven output languages (`drafting/templates_registry.py` `LANGUAGE_PROMPTS`) and asks the
+  model to write the document in one, which is generation, not translation.
 - **Research objects outside a matter.** Questions, saved authorities, collections, treatment
   views and reports exist only under a matter. Research Mode has none of them, by decision.
-- **OCR.** The step exists behind an interface and no engine is installed: a scanned page is
-  recorded as having no text, never as read.
+- **OCR.** The adapter is written and wired (`documents/ocr.py`, called from
+  `documents/extract_worker.py`, which marks pages `[Page n · OCR]`), but **no engine is installed
+  here** and the path has never run on a machine that has one — treat it as unproven. A scanned page
+  is recorded as having no text, never as read.
 - **Live court recording or transcription.** A hearing's outcome is what a lawyer types.
 - **Study Mode beyond explaining.** No saved topics, spaced review, mastery or progress record; no
   grading of a typed practice answer; no chart or drawn concept map (relationships are a labelled
@@ -1404,11 +1409,18 @@ failing, and heavy work runs under a statement timeout.
   `research_presets`, `data_export`, `bulk_admin`) is enforced on the server. The `legacy` plan has
   every allowance and no limits, so a workspace without an entitlement row is unaffected.
 - Accounts created before email confirmation existed have never confirmed their address. They
-  are not locked out, and `GET /auth/session` reports `email_verified: false` for them.
+  are not locked out, and `GET /auth/session` reports `email_verified: false` for them. **One such
+  account exists today, and `scripts/verify_email.py --unconfirmed` cannot show it**: its query
+  INNER JOINs `email_verifications`, and an account that predates the feature has no row there. Use
+  the condition `auth/email_verification.py` itself uses (no verified row for the address), or give
+  the script a `NOT EXISTS` variant.
 - Accounts closed before closing meant deleting are still only marked deleted.
-  `scripts/erase_closed_accounts.py` lists them and, with `--apply`, removes them.
+  `scripts/erase_closed_accounts.py` lists them and, with `--apply`, removes them. Two such accounts
+  exist today; both are `@madhav-check.local` UI-check fixtures.
 - `EMBEDDING_MODEL` is read into settings, and `retrieval/embedder.py` loads `all-MiniLM-L6-v2` by
-  name regardless.
+  name regardless. Worth knowing before changing it: `documents/service.py` stamps
+  `settings.embedding_model` onto every chunk as provenance, so setting it to anything else makes
+  the stored label wrong without changing which model actually ran.
 
 `compliance/CONTROL_REGISTER.md` opens with the full list of gaps against the risk register.
 
@@ -1416,7 +1428,7 @@ failing, and heavy work runs under a statement timeout.
 
 - **Search cost follows how much matches, not the size of the corpus.** Measured on 9 October 2026,
   first page: "anticipatory bail" (338 judgments) 0.4 s, "Section 438" (745) 0.4 s, "State of
-  Punjab" (8,960) 1.2 s, "Supreme Court" (40,908, most of the corpus) 5 to 7 s. A further page of
+  Punjab" (8,960) 1.2 s, "Supreme Court" (40,908, most of the corpus then) 5 to 7 s. A further page of
   any of them is a few milliseconds. Before the search used the stored vector columns every one of
   these was 40 to 70 seconds, for every page.
 - **`POST /search/normal` searches paragraph text too.** The route sets `include_paragraphs =
