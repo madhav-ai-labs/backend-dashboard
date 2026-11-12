@@ -66,7 +66,7 @@ _MD = MarkdownIt("commonmark").enable("table")
 _KNOWN_TAGS = (
     "p", "h1", "h2", "h3", "h4", "h5", "h6", "ul", "ol", "li", "blockquote",
     "strong", "em", "br", "hr", "table", "thead", "tbody", "tr", "th", "td",
-    "a", "code", "pre", "s", "u",
+    "a", "code", "pre", "s", "u", "ins", "del",
 )
 _HTML_HINT = re.compile(
     r"<\s*(?:" + "|".join(_KNOWN_TAGS) + r")(?:\s[^>]*)?>", re.IGNORECASE
@@ -118,16 +118,186 @@ def markdown_to_html(markdown: str | None) -> str:
 _ALLOWED_TAGS = frozenset(_KNOWN_TAGS) | {
     "div", "span", "b", "i", "sub", "sup", "mark", "caption", "colgroup", "col",
 }
-#: The only attributes that survive, per tag. Everything else — `style`,
-#: `class`, `id`, `src`, every `on…` handler — is removed.
-_ALLOWED_ATTRS: dict[str, frozenset[str]] = {
+# ---------------------------------------------------------------------------
+# What a `style` attribute may say
+# ---------------------------------------------------------------------------
+#
+# `style` used to be removed wholesale, and the module docstring says why: the
+# PDF renderer will fetch any URL it is handed, so "the document is ours" had to
+# be made true rather than assumed. That was right for as long as nothing could
+# set one.
+#
+# It became wrong the moment the editor grew a font picker. A lawyer would
+# change the font, watch it change on the page, and lose it on the next autosave
+# — formatting discarded in silence, which is the worst shape a bug can take.
+#
+# So `style` is allowed and its *contents* are sanitised: a fixed list of
+# presentation properties, each with a grammar its value must match exactly. A
+# declaration that is not on the list, or does not match, is dropped on its own;
+# the rest of the attribute survives. No grammar here admits `(` except in a
+# colour function, so `url(…)` and `expression(…)` cannot appear in any value,
+# and `/` is in none of them, so a CSS comment cannot be smuggled through.
+_COLOUR = r"(?:#[0-9a-fA-F]{3,8}|rgba?\([\d\s.,%]+\)|hsla?\([\d\s.,%]+\)|[a-zA-Z]{3,20})"
+_LENGTH = r"-?\d+(?:\.\d+)?(?:pt|px|em|rem|%|in|cm|mm)"
+_STYLE_GRAMMAR: dict[str, str] = {
+    "text-align": r"left|right|center|justify|start|end",
+    # No parentheses, no slashes: a family list and nothing that can call out.
+    "font-family": r"[\w\s\-,'\"]+",
+    "font-size": _LENGTH,
+    "font-weight": r"normal|bold|lighter|bolder|[1-9]00",
+    "font-style": r"normal|italic|oblique",
+    "line-height": r"normal|\d+(?:\.\d+)?|" + _LENGTH,
+    "color": _COLOUR,
+    "background-color": _COLOUR,
+    "text-decoration": r"none|underline|line-through|overline",
+    "text-indent": _LENGTH,
+    "margin-left": _LENGTH,
+    "margin-right": _LENGTH,
+    "padding-left": _LENGTH,
+    "vertical-align": r"baseline|sub|super",
+    # Table column widths, which the editor sets on `<col>`.
+    "width": _LENGTH,
+    "min-width": _LENGTH,
+    # A page break the lawyer inserted. **Both** spellings, and that is not
+    # belt-and-braces: the old `page-break-after` is what Word's own HTML import
+    # understands, so it is what we write — but a browser's CSSOM normalises it
+    # to `break-after` the moment the editor round-trips the element, so that is
+    # what actually arrives on save. Allowing only one of them meant the
+    # declaration was stripped and the break survived purely by its marker
+    # attribute, which is luck rather than design.
+    "page-break-after": r"always|auto|avoid",
+    "page-break-before": r"always|auto|avoid",
+    "page-break-inside": r"auto|avoid",
+    "break-after": r"page|auto|avoid|avoid-page",
+    "break-before": r"page|auto|avoid|avoid-page",
+    "break-inside": r"auto|avoid|avoid-page",
+}
+
+
+def safe_style(value: str | None) -> str:
+    """The declarations a draft may carry, in order, with the rest dropped.
+
+    Idempotent: the output re-sanitises to itself, which is what lets the
+    `_is_clean` fast path compare rather than re-parse.
+    """
+    kept: list[str] = []
+    for declaration in (value or "").split(";"):
+        name, sep, raw = declaration.partition(":")
+        if not sep:
+            continue
+        name, raw = name.strip().lower(), raw.strip()
+        grammar = _STYLE_GRAMMAR.get(name)
+        if grammar and re.fullmatch(grammar, raw, re.IGNORECASE):
+            kept.append(f"{name}: {raw}")
+    return "; ".join(kept)
+
+
+#: Tags that may carry a sanitised `style`. The editor sets one on blocks (for
+#: alignment, spacing and indent) and on inline spans (for family, size and
+#: colour), which is how Word-level formatting survives a save.
+_STYLE_TAGS = frozenset({
+    "p", "h1", "h2", "h3", "h4", "h5", "h6", "li", "blockquote", "div", "span",
+    "ol", "ul", "table", "thead", "tbody", "tr", "td", "th", "col", "colgroup",
+    "strong", "em", "u", "s", "sub", "sup", "mark", "b", "i", "ins", "del",
+    # `hr` carries the page-break declaration. Left out at first, which stripped
+    # it and left the break standing on its marker attribute alone.
+    "hr",
+})
+
+#: The only attributes that survive, per tag. Everything else — `class`, `id`,
+#: `src`, every `on…` handler — is removed. `style` survives only as far as
+#: `safe_style` allows.
+#: Paragraph style names a block may carry, as `class`.
+#:
+#: `class` is otherwise stripped, and must stay stripped: an open `class`
+#: attribute would let a pasted document bring in whatever the host page's
+#: stylesheet happens to define. These are an enumerated vocabulary instead —
+#: the style table in `GENERIC_INDIA_v2026`, with an `mv-` prefix — so a block
+#: can say *what it is* ("this is a clause") rather than how it looks.
+#:
+#: That distinction is what makes numbering computable. A clause whose number is
+#: typed into its text is a string; a clause that says it is a clause can be
+#: numbered by the renderer, renumbered when one is deleted, and written into a
+#: `.docx` as real Word numbering.
+_STYLE_CLASSES = frozenset({
+    "mv-title", "mv-heading-1", "mv-heading-2", "mv-body", "mv-clause",
+    "mv-subclause", "mv-prayer-item", "mv-quote", "mv-verification",
+    "mv-signature", "mv-footnote", "mv-footnote-text",
+})
+_STYLE_CLASS_TAGS = frozenset({"p", "h1", "h2", "h3", "h4", "li", "blockquote", "div"})
+
+
+def safe_class(value: str | None) -> str:
+    """The style names in a `class`, with everything else dropped."""
+    kept = [one for one in (value or "").split() if one in _STYLE_CLASSES]
+    # One style per block: two would leave the renderer and the exporter each
+    # picking a different one, which is the drift this vocabulary exists to stop.
+    return kept[0] if kept else ""
+
+
+#: Marker attributes a draft may carry, per tag, each with the only value it may
+#: hold. Enumerated rather than a `data-*` wildcard: a marker says what a piece
+#: of the document *is* — a page break the lawyer inserted, a footnote's id, the
+#: level a clause sits at — and a wildcard would be a general-purpose smuggling
+#: channel for no extra benefit.
+_MARKER_ATTRS: dict[str, dict[str, str]] = {
+    # A page break the lawyer inserted, told apart from an ordinary rule.
+    "hr": {"data-page-break": r"true"},
+    # How deep a numbered clause sits, 0-4. The *number* is never stored: it is
+    # computed from the level and the profile's numbering scheme, here and in
+    # the editor, so deleting clause 3 renumbers the rest with no edit at all.
+    # A clause's depth, and — on the paragraph holding a footnote's text — the
+    # id of the reference it belongs to. Paired by id rather than by position,
+    # so moving a reference moves its note with it.
+    "p": {"data-level": r"[0-4]", "data-footnote": r"fn-[a-z0-9]{2,16}"},
+    "li": {"data-level": r"[0-4]"},
+    # A tracked change, and who made it. The date is a plain `YYYY-MM-DD`; the
+    # author is a display name the editor was given, never resolved here, and
+    # it is bounded so a paste cannot smuggle a paragraph into an attribute.
+    "ins": {"data-author": r"[^<>\"]{1,80}", "data-at": r"\d{4}-\d{2}-\d{2}"},
+    "del": {"data-author": r"[^<>\"]{1,80}", "data-at": r"\d{4}-\d{2}-\d{2}"},
+    # A footnote reference. It carries an id and nothing else: the note's text
+    # lives in its own block, joined by this id, so a footnote never ends up
+    # inside the sentence that `to_plain_text` hands to the statutory checker
+    # and the refine prompt. The *number* is drawn by a CSS counter and is
+    # deliberately not stored, so deleting one renumbers the rest with no edit.
+    "sup": {"data-footnote": r"fn-[a-z0-9]{2,16}"},
+}
+
+#: Attributes that belong to one tag and nothing else.
+_TAG_ATTRS: dict[str, frozenset[str]] = {
     "a": frozenset({"href", "target", "rel"}),
     "ol": frozenset({"start"}),
     "code": frozenset({"class"}),
-    "td": frozenset({"colspan", "rowspan"}),
-    "th": frozenset({"colspan", "rowspan"}),
+    "td": frozenset({"colspan", "rowspan", "colwidth"}),
+    "th": frozenset({"colspan", "rowspan", "colwidth"}),
     "col": frozenset({"span"}),
 }
+
+
+def _build_allowed() -> dict[str, frozenset[str]]:
+    """Assemble the per-tag allowlist from its three sources, once.
+
+    Built rather than written out so the three vocabularies — a tag's own
+    attributes, which tags may be styled, and which may carry a marker — each
+    have exactly one definition. Written by hand, adding a marker meant
+    remembering to add it in a second place, and forgetting cost a page break
+    its declaration.
+    """
+    tags = set(_TAG_ATTRS) | set(_STYLE_TAGS) | set(_MARKER_ATTRS) | set(_STYLE_CLASS_TAGS)
+    allowed: dict[str, frozenset[str]] = {}
+    for tag in tags:
+        attrs = set(_TAG_ATTRS.get(tag, frozenset()))
+        if tag in _STYLE_TAGS:
+            attrs.add("style")
+        if tag in _STYLE_CLASS_TAGS:
+            attrs.add("class")
+        attrs |= set(_MARKER_ATTRS.get(tag, {}))
+        allowed[tag] = frozenset(attrs)
+    return allowed
+
+
+_ALLOWED_ATTRS: dict[str, frozenset[str]] = _build_allowed()
 #: Removed with everything inside them: their content is code, or a document
 #: of its own, never prose.
 _DROP_WITH_CONTENT = frozenset({
@@ -151,6 +321,23 @@ def _attr_ok(name: str, value: str) -> bool:
         return set(value.lower().split()) <= _SAFE_REL
     if name == "target":
         return value.lower() in _SAFE_TARGET
+    if name == "style":
+        # Clean iff it is already exactly what the sanitiser would produce, so
+        # the editor's own output takes the fast path and anything else is sent
+        # to the real sanitiser to be cleaned rather than rejected.
+        return safe_style(value) == value.strip()
+    if name == "class":
+        return safe_class(value) == value.strip()
+    if name == "colwidth":
+        return bool(re.fullmatch(r"\d+(?:\s*,\s*\d+)*", value.strip()))
+    if name.startswith("data-"):
+        # A marker's value is checked against the one value it may hold, in
+        # whichever tag allows it; an unknown marker never reached here.
+        for markers in _MARKER_ATTRS.values():
+            grammar = markers.get(name)
+            if grammar:
+                return bool(re.fullmatch(grammar, value.strip(), re.IGNORECASE))
+        return False
     return True
 _TAG = re.compile(r"<\s*(/?)\s*([A-Za-z][A-Za-z0-9:-]*)((?:[^>\"']|\"[^\"]*\"|'[^']*')*)>")
 _ATTR = re.compile(r"([A-Za-z_:][-A-Za-z0-9_:.]*)\s*(?:=\s*(\"[^\"]*\"|'[^']*'|[^\s\"'>]+))?")
@@ -199,7 +386,24 @@ def sanitize_html(html: str | None) -> str:
         else:
             allowed = _ALLOWED_ATTRS.get(tag, frozenset())
             for name in list(element.attrib):
-                if name.lower() not in allowed or not _attr_ok(name.lower(), element.attrib[name] or ""):
+                lowered = name.lower()
+                if lowered not in allowed:
+                    del element.attrib[name]
+                    continue
+                if lowered in ("style", "class"):
+                    # Cleaned, not judged: a style holding one disallowed
+                    # declaration keeps its other, legitimate ones. Dropping the
+                    # whole attribute would lose a lawyer's alignment because
+                    # their paste also carried a colour we do not keep. `class`
+                    # is the same bargain over the style-name vocabulary.
+                    clean = safe_style if lowered == "style" else safe_class
+                    cleaned = clean(element.attrib[name])
+                    if cleaned:
+                        element.attrib[name] = cleaned
+                    else:
+                        del element.attrib[name]
+                    continue
+                if not _attr_ok(lowered, element.attrib[name] or ""):
                     del element.attrib[name]
     parts = [root.text or ""]
     parts += [lxml_html.tostring(child, encoding="unicode", method="html") for child in root]
@@ -243,6 +447,24 @@ def _parse(html: str) -> Any:
 # Projections
 # ---------------------------------------------------------------------------
 
+def _numbering_for(root: Any) -> Any:
+    """A fresh counter for this document, or None if nothing in it is numbered.
+
+    `None` when there are no style classes at all, which is every draft written
+    before clause styles existed — so those documents take exactly the path they
+    always did and their stored literal numbers are left alone.
+    """
+    if not any(node.get("class") for node in root.iter() if hasattr(node, "get")):
+        return None
+    try:
+        from Backend.drafting.docmodel.numbering import DocumentNumbering
+        from Backend.drafting.format_spec import GENERIC_INDIA
+
+        return DocumentNumbering(GENERIC_INDIA.formatting)
+    except Exception:  # pragma: no cover - a projection must never raise
+        return None
+
+
 def to_plain_text(html: str | None) -> str:
     """A faithful plain-text projection of the document.
 
@@ -259,11 +481,31 @@ def to_plain_text(html: str | None) -> str:
 
     root = _parse(html)
     out: list[str] = []
+    # Clause numbers live in the structure, not the words, so the projection
+    # puts them back. Without this a refine told to "tighten paragraph 7" is
+    # handed a document with no paragraph 7 in it, and the statutory checker
+    # loses the numbering it reports against.
+    numbering = _numbering_for(root)
 
     def walk(node: Any) -> None:
         tag = str(getattr(node, "tag", "")).lower()
+        # Text the lawyer has struck through with tracked changes is still in
+        # the document — so that rejecting a change can bring it back — but it
+        # is not part of what the document currently says. Every reader of this
+        # projection is a reader of the *current* text: the statutory checker,
+        # the refine prompt, the AI review. Handing them deleted sentences would
+        # have the model reason about words the author has removed.
+        # Return without touching `node.tail`: the caller's loop appends a
+        # child's tail itself, so emitting it here would duplicate the text
+        # that follows every deletion.
+        if tag == "del":
+            return
         if tag == "br":
             out.append("\n")
+        if numbering is not None and tag in ("p", "li"):
+            label = numbering.label_for(node.get("class"), node.get("data-level"))
+            if label:
+                out.append(f"{label} ")
         if node.text:
             out.append(node.text)
         for child in node:
@@ -466,7 +708,12 @@ def iter_blocks(html: str | None) -> Iterable[dict[str, Any]]:
                 text = _clean(child.text_content())
                 if text:
                     blocks.append({"kind": "paragraph", "level": 0,
-                                   "text": text, "runs": runs_of(child)})
+                                   "text": text, "runs": runs_of(child),
+                                   # Carried so the numbering pass can label it.
+                                   # A clause stores *that it is a clause*; the
+                                   # number is computed, here and in the editor.
+                                   "class": child.get("class"),
+                                   "level_attr": child.get("data-level")})
             elif tag in ("ul", "ol"):
                 counter = 0
                 for item in child:
@@ -489,4 +736,30 @@ def iter_blocks(html: str | None) -> Iterable[dict[str, Any]]:
                 walk(child, list_kind, index)
 
     walk(root)
+    # Clause numbers are computed, not stored — but every reader downstream of
+    # here expects to see them in the text, because `refine` scopes an edit by
+    # a pleading's own paragraph number and `statutory` extracts from the same
+    # words. The document keeps structure; the projection keeps numbers.
+    _number(blocks)
     return blocks
+
+
+def _number(blocks: list[dict[str, Any]]) -> None:
+    """Label the numbered blocks, using the house profile's numbering scheme.
+
+    Imported here rather than at module scope: `format_spec` is presentation and
+    `content` is the content layer, and a module-level import would make the
+    content layer depend on the format registry at import time.
+    """
+    if not any(block.get("class") for block in blocks):
+        return
+    try:
+        from Backend.drafting.docmodel.numbering import apply_numbering
+        from Backend.drafting.format_spec import GENERIC_INDIA
+
+        apply_numbering(blocks, GENERIC_INDIA.formatting)
+    except Exception:  # pragma: no cover - numbering must never break a read
+        # A projection that raises would take a draft's export, its statutory
+        # check and its refine with it. Unnumbered text is a smaller failure
+        # than no text.
+        return
