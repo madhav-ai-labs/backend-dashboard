@@ -174,19 +174,126 @@ GENERIC_INDIA = FormatSpec(
         "page": {"size": "A4", "orientation": "portrait"},
         "margins": {"top": "1in", "bottom": "1in", "left": "1.25in", "right": "1.25in"},
         "typography": {
-            "body_font": '"Cambria", "Times New Roman", Georgia, serif',
+            "body_font": '"Cambria", "Times New Roman", "Tinos", Georgia, serif',
             "body_size": "12pt",
             "heading_size": "13pt",
             "line_spacing": "1.6",
+            # Deliberately empty, and the emptiness is the honest part.
+            #
+            # Cambria is a Microsoft font: it cannot be served, and it has no
+            # metric-compatible libre twin. On a machine without it the stack
+            # falls through to Times New Roman, then Georgia, then whatever the
+            # system calls a serif — each with different metrics. So two lawyers
+            # on two machines can get different line breaks, and therefore
+            # different page breaks, for the same document.
+            #
+            # `Tinos` is in the stack above because it *is* metric-compatible
+            # with Times New Roman and is Apache-2.0, so serving it would make an
+            # unknown machine deterministic. Nothing serves it yet, and this list
+            # stays empty until something does: a profile that advertised a font
+            # file the app does not host would have every consumer emit an
+            # `@font-face` pointing at a 404. Vendoring the file, or replacing
+            # Cambria outright, is a decision about how every exported PDF looks.
+            "webfonts": [],
+            "footnote_size": "10pt",
         },
-        "paragraph": {"numbering": True, "alignment": "justified"},
-        "page_number": {"position": "bottom-center", "skip_first_page": True},
+        "paragraph": {
+            "numbering": True,
+            "alignment": "justified",
+            # Court filings are spaced between paragraphs rather than indented
+            # at the first line: rule 3 of the drafting prompt asks for numbered
+            # paragraphs of 4-6 lines, which read as blocks.
+            "space_before": "0pt",
+            "space_after": "10pt",
+            "first_line_indent": "0in",
+        },
+        "page_number": {"position": "bottom-center", "skip_first_page": True,
+                        "format": "Page N of M", "start_at": 1},
         # A court decides these. We do not know them.
         "annexure": {"separator_page": REQUIRES_VERIFICATION,
                      "label_convention": REQUIRES_VERIFICATION},
         "signature": {"placement": REQUIRES_VERIFICATION},
-        "header": {"enabled": False},
-        "footer": {"enabled": True},
+        "header": {"enabled": False, "height": "0.5in", "content": []},
+        "footer": {"enabled": True, "height": "0.5in", "content": ["page_number"]},
+        # The named style table. `html` is the selector the editor renders and
+        # the sanitiser allows; `docx_style` is the Word style name the exporter
+        # assigns. One row, read by both, is what stops them drifting.
+        "styles": [
+            {"name": "title", "label": "Title", "html": "h1.mv-title", "docx_style": "MV Title",
+             "numbering": None, "align": "center", "transform": "uppercase", "weight": "700",
+             "size": "14pt", "keep_with_next": True},
+            {"name": "heading1", "label": "Heading 1", "html": "h2.mv-heading-1",
+             "docx_style": "MV Heading 1", "numbering": {"scheme": "legal_decimal", "level": 0},
+             "align": "left", "transform": "uppercase", "weight": "700", "size": "13pt",
+             "keep_with_next": True},
+            {"name": "heading2", "label": "Heading 2", "html": "h3.mv-heading-2",
+             "docx_style": "MV Heading 2", "numbering": {"scheme": "legal_decimal", "level": 1},
+             "align": "left", "transform": "none", "weight": "700", "size": "12pt",
+             "keep_with_next": True},
+            {"name": "body", "label": "Body", "html": "p.mv-body", "docx_style": "MV Body",
+             "numbering": None, "align": "justified", "transform": "none", "weight": "400",
+             "size": "12pt", "break_inside_avoid": True},
+            {"name": "clause", "label": "Clause", "html": "p.mv-clause", "docx_style": "MV Clause",
+             "numbering": {"scheme": "legal_decimal", "level": 0}, "align": "justified",
+             "transform": "none", "weight": "400", "size": "12pt", "break_inside_avoid": True},
+            {"name": "subclause", "label": "Subclause", "html": "p.mv-subclause",
+             "docx_style": "MV Subclause", "numbering": {"scheme": "legal_decimal", "level": 1},
+             "align": "justified", "transform": "none", "weight": "400", "size": "12pt",
+             "indent": "0.5in", "break_inside_avoid": True},
+            {"name": "prayer_item", "label": "Prayer item", "html": "p.mv-prayer-item",
+             "docx_style": "MV Prayer Item", "numbering": {"scheme": "prayer_roman", "level": 0},
+             "align": "justified", "transform": "none", "weight": "400", "size": "12pt",
+             "indent": "0.5in", "break_inside_avoid": True},
+            {"name": "quote", "label": "Quote", "html": "blockquote.mv-quote",
+             "docx_style": "MV Quote", "numbering": None, "align": "justified",
+             "transform": "none", "weight": "400", "size": "11pt", "indent": "0.5in"},
+            {"name": "verification", "label": "Verification", "html": "p.mv-verification",
+             "docx_style": "MV Verification", "numbering": None, "align": "justified",
+             "transform": "none", "weight": "400", "size": "12pt", "keep_with_next": True},
+            {"name": "signature", "label": "Signature block", "html": "p.mv-signature",
+             "docx_style": "MV Signature", "numbering": None, "align": "right",
+             "transform": "none", "weight": "400", "size": "12pt", "keep_with_next": True},
+            {"name": "footnote", "label": "Footnote", "html": "p.mv-footnote",
+             "docx_style": "MV Footnote", "numbering": None, "align": "left",
+             "transform": "none", "weight": "400", "size": "10pt"},
+        ],
+        # Multi-level numbering, computed rather than typed. `text` uses OOXML's
+        # own `%n` placeholders so one definition drives CSS counters, the plain
+        # text projection and Word's `numbering.xml`.
+        "numbering": {
+            "schemes": {
+                "legal_decimal": {
+                    "label": "1, 1.1, 1.1.1, (a), (i)",
+                    "levels": [
+                        {"level": 0, "format": "decimal", "text": "%1.", "start": 1,
+                         "indent": "0in", "hanging": "0.35in"},
+                        {"level": 1, "format": "decimal", "text": "%1.%2", "start": 1,
+                         "indent": "0.35in", "hanging": "0.45in"},
+                        {"level": 2, "format": "decimal", "text": "%1.%2.%3", "start": 1,
+                         "indent": "0.8in", "hanging": "0.55in"},
+                        {"level": 3, "format": "lower-alpha", "text": "(%4)", "start": 1,
+                         "indent": "1.35in", "hanging": "0.35in"},
+                        {"level": 4, "format": "lower-roman", "text": "(%5)", "start": 1,
+                         "indent": "1.7in", "hanging": "0.35in"},
+                    ],
+                },
+                "prayer_roman": {
+                    "label": "(i), (ii), (iii)",
+                    "levels": [
+                        {"level": 0, "format": "lower-roman", "text": "(%1)", "start": 1,
+                         "indent": "0.5in", "hanging": "0.4in"},
+                    ],
+                },
+            },
+        },
+        # What the paginator and the print stylesheet both obey. `keep_with_next`
+        # names styles, not tags, so a renamed style keeps its rule.
+        "pagination": {
+            "widows": 2,
+            "orphans": 2,
+            "keep_with_next": ["title", "heading1", "heading2", "verification", "signature"],
+            "break_inside_avoid": ["body", "clause", "subclause", "prayer_item"],
+        },
     },
     filing={
         "e_filing": REQUIRES_VERIFICATION,
