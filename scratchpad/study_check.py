@@ -631,7 +631,12 @@ try:
     study.stream_llm_completion = scripted(MIXED)
     first = only(ask(Q10), "done") or {}
     s.check("an answer says what can be asked of it next",
-            {"simpler", "deeper", "shorter", "example", "authority", "challenge", "practice"} == set(first.get("actions") or [])
+            # The last two ask for the same answer in a made form rather than a
+            # written one: drawn (`diagram`), or built into something to use
+            # (`build`). Both are offered on an ordinary answer and withheld
+            # from an answer that is already one of them.
+            {"simpler", "deeper", "shorter", "example", "authority", "challenge", "practice",
+             "diagram", "build"} == set(first.get("actions") or [])
             and "comparison" in (first.get("formats") or []), first.get("actions"))
     prompts.clear()
     study.stream_llm_completion = scripted("## In short\n\nIt is bail you ask for before you are arrested. [E1]")

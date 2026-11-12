@@ -673,15 +673,49 @@ answer that depends on one of those says so in its `coverage`; it does not appro
 | Intent | `intent.py` | Rules, no model. From the question, the template, a requested `format` and a `follow_up` it decides a **presentation**, the depth, whether a judgment is named, year limits, and whether the question asks for a real-world decision. Versioned (`INTENT_VERSION`) |
 | Evidence | `retrieval.py`, `material.py` | The existing services, chosen by the plan: passages for a concept, one judgment's passages when the question identifies it beyond doubt, a search result set for "which cases…", both sides for a comparison. Supplied material becomes passages of its own |
 | Writing | `presentations.py`, `service.py` | The model writes Markdown under the presentation's fixed headings (style `study_tutor`). The four presentations in `intent.NO_MODEL` (`authorities`, `recent`, `status`, `clarify`) are assembled from results and records with no generation |
-| Structure | `blocks.py` | The Markdown is parsed into typed blocks (`blocks.TYPES`). Structure it cannot read becomes paragraphs and is counted. Nothing the model writes is treated as HTML |
+| Structure | `blocks.py` | The Markdown is parsed into typed blocks (`blocks.TYPES`). Structure it cannot read becomes paragraphs and is counted. Nothing the model writes is treated as HTML — **except** inside the one fence that says so; see "Made, not written" below |
+| Artifacts | `artifacts.py` | A fenced `madhav-figure` becomes a drawing laid out here; a fenced `madhav-canvas` becomes a page to be run in the client's sandbox. Taken out of the text before anything else reads it |
 | Provenance | `provenance.py` | **The server decides where each sentence came from, not the model.** See below |
 | Checking | `rag/hallucination_guard`, `rag/verification_report` | Unchanged, and run on the source-backed text only |
 
-There are 22 presentations (`presentations.IDS`): `concept`, `plain`, `concise`, `provision`,
+There are 24 presentations (`presentations.IDS`): `concept`, `plain`, `concise`, `provision`,
 `case_analysis`, `comparison`, `contrast`, `process`, `timeline`, `rule_exceptions`,
 `interpretations`, `hypothetical`, `what_if`, `document`, `relationships`, `learning_path`,
-`verify`, `practice`, `authorities`, `recent`, `status`, `clarify`. Nine may be asked for by name
-(`presentations.SELECTABLE`).
+`verify`, `practice`, `diagram`, `interactive`, `authorities`, `recent`, `status`, `clarify`.
+Eleven may be asked for by name (`presentations.SELECTABLE`).
+
+### Made, not written
+
+Two blocks are not prose, and they differ in who wrote them — which is the whole of how they are
+treated (`artifacts.py`, `GET /study/capabilities` → `artifacts`).
+
+- **`figure` is ours.** The model sends only *data* in a `madhav-figure` fence — a few dated
+  entries, labelled values, the limbs of a test — and **every coordinate is computed here, in
+  Python**. Six kinds: `timeline`, `bars`, `flow`, `tree`, `compare`, `cycle`. The model cannot put
+  one character of markup into it. What comes out is an `<svg>` carrying **no colour, no font and
+  no size**: each drawn part is marked with a class (`mv-*`) and the frontend's stylesheet dresses
+  it. That is deliberate — the design language lives in the frontend, and a backend that picked
+  hexes would quietly strip it. A figure is sent with its own words beside it, which is what
+  provenance reads, what `to_markdown` keeps, and what a reader without the picture gets.
+- **`canvas` is the model's.** Markup, styles and script it wrote for one question, in a
+  `madhav-canvas` fence. It is **not sanitised**, because it is not trusted and never runs anywhere
+  it could do harm: the client renders it in an iframe with `sandbox="allow-scripts"` and no
+  `allow-same-origin`, which puts it on an opaque origin with no reader for the page around it, no
+  cookie and no route to this API. What is done here is narrower, and it is a refusal rather than a
+  repair — a size cap, a handful of tags that would be pointless inside a sandbox, and a note of
+  two things the reader should know (whether it asks for a file it will never be allowed to load,
+  and whether it needs `eval`, which the client's production policy refuses). A fence that will not
+  pass is dropped whole and counted as a fallback: a half-edited piece of script is worse than
+  none, because it would run, and be wrong in a way nobody wrote.
+
+Neither is ever presented as better-sourced than its words. **A figure takes the provenance of its
+own text exactly as a paragraph would, and one that names a judgment it cannot show is removed** —
+drawing a claim does not make it better than writing one. A canvas is `general_knowledge` every
+time. Both are reachable only when the reader asks (`follow_up` `diagram`/`build`, or `format`
+`diagram`/`interactive`), so an ordinary answer's prompt is unchanged; separately,
+`artifacts.derive` draws an answer that is *already* a figure — a timeline block, a dated list, a
+comparison table, a short sequence — with no prompt at all, inventing nothing and inheriting the
+provenance already decided rather than being judged twice.
 
 ### Provenance: sourced and general text are kept apart
 
@@ -1397,9 +1431,11 @@ failing, and heavy work runs under a statement timeout.
   is recorded as having no text, never as read.
 - **Live court recording or transcription.** A hearing's outcome is what a lawyer types.
 - **Study Mode beyond explaining.** No saved topics, spaced review, mastery or progress record; no
-  grading of a typed practice answer; no chart or drawn concept map (relationships are a labelled
-  list); no translation; no audio or video. Statute text, other courts, official sources and the web
-  are not consulted, and every answer they would bear on says so.
+  grading of a typed practice answer; no translation; no audio or video. A drawn figure exists now
+  (`artifacts.py`, six kinds — see "Made, not written"), but it is drawn from what the answer
+  already says: there is no chart over the corpus, and a concept map is still a labelled list, not
+  a drawing. Statute text, other courts, official sources and the web are not consulted, and every
+  answer they would bear on says so.
 
 ## Recorded but not enforced
 
