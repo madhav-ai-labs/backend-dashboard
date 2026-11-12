@@ -58,6 +58,7 @@ from Backend.config import get_settings
 from Backend.db import close_pool, init_pool
 from Backend.documents.router import router as documents_router
 from Backend.drafting.drafting_router import router as drafting_router
+from Backend.format_profiles.router import router as format_profiles_router
 from Backend.events.router import router as events_router
 from Backend.healing.router import router as healing_router
 from Backend.orchestration.contracts import OrchestrationError
@@ -182,6 +183,9 @@ app.include_router(events_router)
 app.include_router(organizations_router)
 app.include_router(documents_router)
 app.include_router(drafting_router)
+# Its own prefix on purpose: a matter's drafting screens may not name a
+# `/drafting/…` route, and need the page geometry before a draft exists.
+app.include_router(format_profiles_router)
 app.include_router(admin_router)
 app.include_router(orchestration_router)
 app.include_router(healing_router)

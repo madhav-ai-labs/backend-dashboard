@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any, Literal, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile
 from pydantic import Field
 
 from Backend.authz import guard, resources as res
@@ -706,13 +706,67 @@ def revert_matter_draft(matter_uid: str, artifact_uid: str, payload: MatterDraft
     return artifacts.revert(artifact_uid, artifacts.ArtifactRevert(version_id=payload.version_id))
 
 
-@recorded.get("/{matter_uid}/drafts/{artifact_uid}/export/{fmt}")
-def export_matter_draft(matter_uid: str, artifact_uid: str, fmt: str):
-    """The draft as `docx` or `md`. Export is its own permission, and audited."""
+@recorded.post("/{matter_uid}/drafts/import-docx")
+async def import_matter_docx(
+    matter_uid: str,
+    file: UploadFile = File(...),
+    title: Optional[str] = Form(None),
+    accept_tracked: bool = Form(False),
+):
+    """Open a Word file as a draft of this matter.
+
+    The same importer the studio uses, given the matter — so a lawyer's
+    existing work comes into the CaseSpace it belongs to rather than into a
+    standalone draft they then have to move.
+    """
+    from Backend.artifacts import router as artifacts
+
+    # The matter's own permission to create a draft in it, checked the way
+    # every other creation here is.
+    guard.create_in("artifact", matter_uid, feature="drafting")
+    return await artifacts.import_docx_file(
+        file=file, title=title, matter_uid=matter_uid, accept_tracked=accept_tracked
+    )
+
+
+@recorded.get("/{matter_uid}/drafts/{artifact_uid}/format")
+def matter_draft_format(matter_uid: str, artifact_uid: str):
+    """How this matter's draft must be presented. One copy of every check."""
     from Backend.artifacts import router as artifacts
 
     draft_context.in_matter(matter_uid, artifact_uid)
-    return artifacts.export(artifact_uid, fmt)
+    return artifacts.document_format(artifact_uid)
+
+
+@recorded.put("/{matter_uid}/drafts/{artifact_uid}/format")
+def set_matter_draft_format(matter_uid: str, artifact_uid: str, payload: dict):
+    """Change this matter's draft page: margins, paper, orientation."""
+    from Backend.artifacts import router as artifacts
+
+    draft_context.in_matter(matter_uid, artifact_uid)
+    return artifacts.set_document_format(artifact_uid, artifacts.FormatOverrides(**payload))
+
+
+@recorded.get("/{matter_uid}/drafts/{artifact_uid}/authorities")
+def matter_draft_authorities(matter_uid: str, artifact_uid: str):
+    """What this matter's draft cites, and where."""
+    from Backend.artifacts import router as artifacts
+
+    draft_context.in_matter(matter_uid, artifact_uid)
+    return artifacts.authorities(artifact_uid)
+
+
+@recorded.get("/{matter_uid}/drafts/{artifact_uid}/export/{fmt}")
+def export_matter_draft(matter_uid: str, artifact_uid: str, fmt: str, fidelity: str = "auto"):
+    """The draft as `docx`, `md` or `txt`. Export is its own permission, and audited.
+
+    `fidelity=original` patches the Word file the draft was imported from, so a
+    matter's draft keeps its original formatting exactly as a studio draft does.
+    """
+    from Backend.artifacts import router as artifacts
+
+    draft_context.in_matter(matter_uid, artifact_uid)
+    return artifacts.export(artifact_uid, fmt, fidelity)
 
 
 @recorded.post("/{matter_uid}/drafts/{artifact_uid}/export-pdf")
