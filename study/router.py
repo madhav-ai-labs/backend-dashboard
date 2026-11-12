@@ -16,10 +16,11 @@ TemplateId = Literal["constitutional-validity", "compare-procedures", "summarize
                      "check-citations", "explain-judgment", "understand-doctrine"]
 #: The forms a person may ask an answer to be redone in (`presentations.SELECTABLE`).
 Format = Literal["concept", "plain", "concise", "comparison", "timeline", "process", "rule_exceptions",
-                 "hypothetical", "authorities"]
+                 "hypothetical", "diagram", "interactive", "authorities"]
 Depth = Literal["concise", "standard", "deep"]
 #: What a person can press on an answer (`intent.FOLLOW_UPS`).
-FollowUp = Literal["simpler", "deeper", "shorter", "example", "authority", "challenge", "practice"]
+FollowUp = Literal["simpler", "deeper", "shorter", "example", "authority", "challenge", "practice",
+                   "diagram", "build"]
 #: How much text a person may paste to have explained.
 MATERIAL_MAX_CHARS = 20000
 FeedbackCategory = Literal["helpful", "not_helpful", "unclear", "missing_source", "incorrect_or_outdated",
@@ -196,7 +197,7 @@ def capabilities():
     with its reason, and the vocabularies a client may send."""
     from Backend.config import get_settings
     from Backend.documents import ocr
-    from Backend.study import feedback, intent, presentations, provenance, retrieval, templates
+    from Backend.study import artifacts, feedback, intent, presentations, provenance, retrieval, templates
 
     settings = get_settings()
     bounds = retrieval.corpus()
@@ -221,6 +222,18 @@ def capabilities():
                                "scanned_pages_reason": None if ocr.available() else ocr.status()["reason"],
                                "visibility": _file_visibility()}},
         "feedback": {"available": feedback.available(), "categories": list(feedback.CATEGORIES)},
+        # What an answer can carry besides prose. Both need generation, because
+        # both are the model answering in a different shape.
+        "artifacts": {
+            "available": bool(settings.enable_llm),
+            "figures": list(artifacts.FIGURE_KINDS),
+            "figure_detail": "A figure is drawn here from data the model sent. It carries no markup of the "
+                             "model's, and it is labelled with where its words came from like any other part "
+                             "of an answer.",
+            "canvas_detail": "Something built for one question runs sealed off from this app: it cannot read "
+                             "the page around it, has no sign-in of yours, and can reach no server. It is the "
+                             "model's own writing and is never shown as checked against a source.",
+        },
         "formats": [{"id": p, "label": presentations.get(p).label} for p in presentations.SELECTABLE],
         "follow_ups": list(intent.FOLLOW_UPS), "depths": list(intent.DEPTHS),
         "provenance": {key: provenance.LABELS[key] for key in provenance.CLASSES},

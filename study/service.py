@@ -50,7 +50,7 @@ from Backend.rag.verification_report import build_verification_report
 from Backend.research import context as research_context
 from Backend.research.retrieval import retrieve_evidence
 from Backend.research.service import _is_control, load_case_context, resolve_case_candidates
-from Backend.study import blocks as study_blocks, intent, presentations, provenance, retrieval, templates
+from Backend.study import artifacts, blocks as study_blocks, intent, presentations, provenance, retrieval, templates
 from Backend.study.intent import Plan
 from Backend.study.templates import Template
 from Backend.utils.sanitize import mask_case_uid_in_text, mask_case_uids
@@ -280,7 +280,12 @@ def _actions(plan: Plan, *, generated: bool, has_evidence: bool) -> tuple[list[s
                                  ("shorter", plan.depth == "concise"),
                                  ("example", plan.presentation in ("hypothetical", "what_if", "practice")),
                                  ("authority", False), ("challenge", plan.presentation == "verify"),
-                                 ("practice", plan.presentation == "practice")) if not skip]
+                                 ("practice", plan.presentation == "practice"),
+                                 # Offered once the answer exists, because both redraw what was said
+                                 # rather than ask anything new -- and not on an answer that is
+                                 # already one of them.
+                                 ("diagram", plan.presentation == "diagram"),
+                                 ("build", plan.presentation == "interactive")) if not skip]
     return actions, [f for f in presentations.SELECTABLE if f != plan.presentation]
 
 
@@ -324,6 +329,15 @@ def _finish(plan: Plan, made: list[dict[str, Any]], evidence: list[dict[str, Any
     if not content:
         return _insufficient("Nothing that could be shown was left once the answer was checked.", evidence=evidence,
                              diagnostics={**diagnostics, "removed": len(marked["removed"])}, removed=marked["removed"])
+    # An answer that is already shaped like a figure gets drawn, even when the
+    # model did not think to ask for one. Nothing is invented: every label comes
+    # from a block that is already in the answer and has already been checked,
+    # and the drawing sits straight after the block it was drawn from.
+    if not any(block["type"] in ("figure", "canvas") for block in content):
+        drawn = artifacts.derive(content)
+        if drawn is not None:
+            at = next((n for n, b in enumerate(content) if b.get("id") == drawn.get("derived_from")), len(content) - 1)
+            content.insert(at + 1, drawn)
     notes = list(extra_notes or [])
     if generated and marked["grounding"] == "general" and not evidence:
         notes.insert(0, _note(_NO_SOURCES, "no_sources"))

@@ -35,6 +35,7 @@ import re
 from typing import Any
 
 from Backend.rag import citation_verifier
+from Backend.study import artifacts
 
 #: Where a part of an answer came from. The first four can appear on a block;
 #: the last two are sources this deployment does not consult, named so that an
@@ -264,6 +265,58 @@ def apply(blocks: list[dict[str, Any]], evidence: list[dict[str, Any]]) -> dict[
             continue
         if where:
             pending_heading = where
+        if kind == "canvas":
+            # Markup the model wrote. There is no sentence in it to check, and
+            # it rests on nothing, so it is general knowledge every time.
+            report.counts["general_knowledge"] = report.counts.get("general_knowledge", 0) + 1
+            emit(block)
+            continue
+        if kind == "figure":
+            # A drawing is read exactly as the same words would be read in
+            # prose, and **one entry at a time**. Reading the whole figure as a
+            # single unit would let one labelled entry carry the unlabelled
+            # ones: a model that writes four entries and cites a source for one
+            # of them would have the other three treated as sourced too. That
+            # is the laundering this rule exists to stop.
+            #
+            # An entry that is removed takes the figure with it. Everywhere
+            # else the offending sentence is dropped and the rest stands, but a
+            # figure is already drawn -- its text is baked into the geometry --
+            # so there is no version of it with that entry taken out. Losing
+            # the drawing is the honest outcome; the words it was drawn from
+            # are still in the answer above it.
+            lines = [line for line in (block.get("text") or "").split("\n") if line.strip()]
+            units = [report.unit(line, where=where) for line in lines] or [None]
+            dropped = {n for n, unit in enumerate(units) if unit is None}
+            if dropped:
+                # An entry that breaks a rule is taken out and the figure is
+                # drawn again from the rest, exactly as a paragraph keeps its
+                # other sentences. It has to be drawn again rather than edited
+                # because its text is baked into its geometry. If too little is
+                # left to draw, the figure goes.
+                redrawn = artifacts.without(block, dropped)
+                if redrawn is None:
+                    continue
+                block = {**block, **redrawn,
+                         **({"heading": block["heading"]} if block.get("heading") else {})}
+                lines = [line for line in (block.get("text") or "").split("\n") if line.strip()]
+                units = [report.unit(line, where=where) for line in lines]
+                if not units or any(unit is None for unit in units):
+                    continue
+            classes = {unit["provenance"] for unit in units}
+            # A list labels each item beside itself and a table labels each row.
+            # A figure can do neither -- it is one drawing in one frame -- so a
+            # figure whose entries do not agree takes the lower reading rather
+            # than `mixed`: the whole of it is shown as not verified, which is
+            # true of part of it, and the sources are dropped with it so that a
+            # label cannot appear to vouch for a drawing it only half covers.
+            # The prose above still carries the citations.
+            one = len(classes) == 1
+            emit({**{k: v for k, v in block.items() if k not in ("spec", "positions")},
+                  "text": "\n".join(unit["text"] for unit in units),
+                  "provenance": classes.pop() if one else "general_knowledge",
+                  "sources": list(dict.fromkeys(s for unit in units for s in unit["sources"])) if one else []})
+            continue
         base = {k: v for k, v in block.items() if k not in ("text", "items", "rows", "heading", "question", "answer")}
         if kind in ("paragraph", "example", "note", "quote"):
             for run in _merge(_paragraph_units(block.get("text") or "", report, where, illustration=kind == "example")):
