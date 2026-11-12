@@ -236,6 +236,62 @@ try:
     check("writing needs an explicit --apply", '"--apply", action="store_true"' in src)
     check("and the previous values are backed up before the first UPDATE",
           src.index("backup.open") < src.index("UPDATE workspace_artifacts"))
+
+    # ---------------------------------------------------------------------
+    # Presentation survives a save, and only presentation
+    # ---------------------------------------------------------------------
+    #
+    # `style` was stripped from everything, which was right while nothing could
+    # set one. The editor now has a font picker, a size picker, alignment,
+    # spacing and indent — so the old rule meant a lawyer could change the font,
+    # watch it change, and lose it on the next autosave. Formatting discarded in
+    # silence is the worst shape a bug can take, and these are the checks that
+    # say it is fixed and stays fixed.
+    print("\n[12] Word-level formatting survives a save")
+    for label, html, want in [
+        ("alignment", '<p style="text-align: justify">x</p>', "text-align: justify"),
+        ("font family", '<p><span style="font-family: Arial">x</span></p>', "font-family: Arial"),
+        ("font size", '<p><span style="font-size: 14pt">x</span></p>', "font-size: 14pt"),
+        ("colour", '<p><span style="color: #1a3d8f">x</span></p>', "color: #1a3d8f"),
+        ("highlight", '<p><mark style="background-color: #fff3a3">x</mark></p>', "background-color"),
+        ("line spacing", '<p style="line-height: 2">x</p>', "line-height: 2"),
+        ("indent", '<p style="margin-left: 0.5in">x</p>', "margin-left: 0.5in"),
+        # The browser rewrites `page-break-after: always` to this on the way
+        # out, so this is the spelling that actually arrives on save.
+        ("a page break", '<hr data-page-break="true" style="break-after: page">', "break-after: page"),
+    ]:
+        check(f"{label} survives", want in C.ensure_html(html), C.ensure_html(html))
+
+    print("\n[13] …and nothing that can reach outside the document does")
+    # The reason `style` was banned in the first place is in the module
+    # docstring: the PDF renderer will fetch whatever URL it is handed.
+    for label, html, forbidden in [
+        ("a background image", '<p style="background-image: url(http://evil/x.png)">x</p>', "url("),
+        ("a url inside a font", '<p><span style="font-family: url(http://e/f)">x</span></p>', "url("),
+        ("an IE expression", '<p style="width: expression(alert(1))">x</p>', "expression"),
+        ("a comment splice", '<p style="color: red/*x*/">x</p>', "/*"),
+        ("position: fixed", '<p style="position: fixed">x</p>', "position"),
+        ("behaviour binding", '<p style="behavior: url(#x)">x</p>', "behavior"),
+    ]:
+        check(f"{label} is refused", forbidden.lower() not in C.ensure_html(html).lower(),
+              C.ensure_html(html))
+    mixed = '<p style="text-align: center; background-image: url(http://e/x); font-size: 13pt">x</p>'
+    check("a style is cleaned declaration by declaration, not dropped whole",
+          "text-align: center" in C.ensure_html(mixed)
+          and "font-size: 13pt" in C.ensure_html(mixed)
+          and "url(" not in C.ensure_html(mixed), C.ensure_html(mixed))
+    check("an unknown marker attribute is still refused",
+          "data-anything" not in C.ensure_html('<hr data-anything="1">'))
+    check("saving formatted content twice changes nothing — autosave depends on it",
+          C.ensure_html(C.ensure_html(mixed)) == C.ensure_html(mixed))
+    # Formatting is not words: a font change must not invalidate an AI review,
+    # which is keyed on `content_version`, nor alter any model-facing projection.
+    styled = '<p style="text-align: justify"><span style="font-size: 14pt">It is submitted.</span></p>'
+    plain = "<p>It is submitted.</p>"
+    check("formatting does not change the plain-text projection",
+          C.to_plain_text(C.ensure_html(styled)) == C.to_plain_text(plain))
+    check("…nor the content version a review is keyed on",
+          C.content_version(C.ensure_html(styled)) == C.content_version(plain))
 finally:
     removed = cleanup()
     print(f"\n  cleaned up {removed} draft(s)")

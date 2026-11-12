@@ -530,7 +530,9 @@ only through CaseSpace (see "CaseSpace: a matter's content" below).
 | `GET /documents/capabilities` | The document types, the size limits, and whether scanned pages, meaning-based search and reading are available on this deployment |
 | `DELETE /documents/{uid}`, `GET .../dependents`, `POST .../archive`, `/restore`, `/replace`, `/reprocess`, `GET .../versions` | A document's lifecycle |
 | `POST`, `GET /artifacts`, `GET`, `PATCH /artifacts/{uid}` | Stored drafts (`?standalone=true`: only those in no matter; a draft carries `matter_uid`). `GET` returns `content_version`; send it back as `base_version` on `PATCH` and a save over someone else's newer save answers `409 edit_conflict` instead of overwriting it |
-| `GET /artifacts/{uid}/export/{fmt}`, `/versions`, `/collaborators`, `POST .../revert` | Export, history, revert |
+| `GET /artifacts/{uid}/export/{fmt}`, `/versions`, `/collaborators`, `POST .../revert` | Export, history, revert. `fmt` is `docx`, `md`/`markdown` or `txt`, and each writes its own format — `txt` used to be served a Markdown file, and a DOCX that failed to write used to be answered with one too (see "One document, one format") |
+| `GET /artifacts/{uid}/format` | How this draft must be presented, resolved from what it was *generated* under. See "One document, one format" |
+| `/format-profiles/...` | `GET /resolve` (a document that does not exist yet), `GET /vocabulary` (every value a profile may carry). Its own prefix because a matter's drafting screens may name neither a `/drafting/…` route nor a bare `GET /artifacts`, and need the page before there is a draft |
 | `/drafting/...` | Generation, refine, review, analysis, PDF export: see the drafting guide |
 | `GET /sessions`, `POST /sessions`, `GET /sessions/{uid}`, `/messages`, `/branch` | Sessions: history entries and the exchanges kept in them. `GET` filters with `?session_type=` and returns `total` and `has_more` beside `results` |
 | `POST /sessions/record` | Note one piece of work in the caller's own history, idempotently. See below |
@@ -1399,6 +1401,204 @@ failing, and heavy work runs under a statement timeout.
 | `compliance/tools/build_sbom.py` | Regenerate `requirements.lock`, the bills of materials and the licence inventory. `--check` fails if they are behind. |
 
 ---
+
+## One document, one format
+
+A format profile says how a document must be *presented* — page, margins, typography, spacing,
+numbering. `GENERIC_INDIA_v2026` (`drafting/format_spec.py`) has carried those rules since the
+format layer was built, and until 12 Nov 2026 **only the PDF renderer read it**. Measured on that
+date, there were four different answers to "what is this document":
+
+| | Page | Margins | Body font | Line spacing |
+|---|---|---|---|---|
+| The editor on screen | no page at all | an invented padding | the app's UI sans, ragged right | 1.625 |
+| Browser print | A4 | 2cm | same | same |
+| The DOCX export | **US Letter** | 1in / 1.25in | Word's own default | single |
+| `GENERIC_INDIA_v2026` | A4 | 1in / 1.25in | Cambria 12pt, justified | 1.6 |
+
+Every `.docx` this app had ever written was US Letter: `python-docx`'s default template is Letter,
+`export_docx` never set a page size, and the margins matched only because Word's default happens to
+be the 1in/1.25in the profile asks for. None of it was visible from the product, and no suite could
+see it because both export suites only checked that a file was produced.
+
+**One resolver now answers for all three.** `drafting/docmodel/`:
+
+| Module | What it owns |
+|---|---|
+| `geometry.py` | Lengths in **twips** (OOXML's own unit, so `Mm(210).twips` is the 11906 Word writes) and the paper table. A length must say its unit — a bare number is refused. Each is served as `{twips, css}`: the integer Word needs and the string a person wrote, neither derived from the other, because rounding 210mm to twips and back gives 210.0086mm |
+| `profile.py` | The five-rung ladder — system defaults → generic Indian profile → document-type profile → firm template → document overrides — **deep-merged**, so a firm template overrides only the leaves it names. Every leaf records the rung that set it in `sources`, so a screen can say "margins: from your firm's template" |
+
+`format_spec.resolve_format` is **not** touched: it answers a different question (which court's
+prescribed format applies), it picks one rung and stops, and two suites assert that **no parameter of
+it names a draft, content or text** — the structural guarantee that a format can never change legal
+content. `resolve_document_format` calls it for rung 3 and keeps the same guarantee.
+
+The house profile gained a named style table (11 styles, each with the HTML selector the editor
+renders and the Word style name the exporter assigns), two numbering schemes (`1 / 1.1 / 1.1.1 /
+(a) / (i)` and prayer-clause roman), and pagination rules. It still resolves **LOW** confidence with
+`NO_COURT_FORMAT_WARNING` verbatim, and every court-decided value is still `REQUIRES_VERIFICATION`.
+
+**Two export defects fixed with it**, both invisible from the product:
+
+- `export_docx` caught every exception and returned a **Markdown file** — so the `.docx` button could
+  hand back a `.md`, with HTTP 200, and any fidelity test would have been passing against a document
+  that was never a DOCX. A format this deployment cannot produce now raises `ExportUnavailable`
+  (`501`), and nothing is substituted in silence.
+- The route allowlist accepted `txt` but only branched on `docx`, so **`fmt=txt` returned Markdown**.
+  `export_plain_text` existed and was wired to nothing. There is one writer per format now.
+
+### Presentation survives a save, and only presentation
+
+The editor grew a Word-style ribbon — font, size, alignment, spacing, indent, colour, highlight,
+tables, page breaks — and every one of those controls formats by writing a `style` attribute.
+`content.py` stripped `style` from everything, deliberately: the module docstring explains that the
+PDF renderer will fetch any URL it is handed, so "the document is ours" had to be made true rather
+than assumed. That was right for as long as nothing could set one, and wrong the moment there was a
+font picker. A lawyer could change the font, watch it change, and lose it on the next autosave.
+
+`style` is now kept and its *contents* sanitised, by `safe_style`:
+
+- `_STYLE_GRAMMAR` lists the presentation properties a draft may carry, each with a regex its value
+  must match exactly. No grammar admits `(` except in a colour function, so `url(…)` and
+  `expression(…)` cannot appear in any value, and `/` is in none, so a CSS comment cannot be spliced.
+- A style is cleaned **declaration by declaration**. One disallowed declaration does not cost a
+  lawyer the alignment beside it.
+- `_MARKER_ATTRS` enumerates the handful of `data-*` markers a draft may carry: `hr[data-page-break]`
+  tells an inserted page break from an ordinary rule, and `sup[data-footnote]` carries a footnote's
+  id. Enumerated, not a `data-*` wildcard, which would be a general-purpose smuggling channel for no
+  benefit. A footnote's **number** is deliberately not stored — the editor draws it with a CSS
+  counter, so deleting one renumbers the rest with no edit — and the note's text lives in its own
+  block rather than inside the paragraph, so a footnote never ends up in the middle of the sentence
+  that `to_plain_text` hands to the statutory checker and the refine prompt.
+
+Two traps worth knowing, both hit while building this: `hr` has to be in `_STYLE_TAGS` or the page
+break's declaration is stripped and the break survives on its marker alone; and a browser's CSSOM
+rewrites `page-break-after: always` to `break-after: page`, so **both** spellings are allowed —
+we write the first because Word's HTML import understands it, and receive the second.
+
+Formatting is not words: `to_plain_text`, `html_to_markdown` and therefore `content_version` are
+unchanged by any of it, so a font change cannot invalidate an AI review. `content_check.py` [12] and
+[13] pin both halves — what survives, and what is refused.
+
+### Changing a document's page
+
+`PUT /artifacts/{uid}/format` (mirrored under the matter) stores **overrides**, never a resolved
+profile, so a document keeps following its house format for everything it has not departed from and
+a later change to that format still reaches it. Each change is resolved before it is stored, so an
+override that cannot be laid out is a `422` rather than something the editor discovers next time it
+opens. It carries its own `format_version`: `content_json` is written by a path that deliberately
+makes no version snapshot, so without that guard two people changing margins would be
+last-write-wins in silence.
+
+### Clause numbering, computed
+
+A pleading's paragraphs are numbered, and the drafting prompt still asks the model to type those
+numbers as literal characters. That works until somebody edits: delete clause 3 of forty and the
+rest are wrong, and nothing knows.
+
+A block now carries a **style name** (`class="mv-clause"`, from the profile's own style table) and
+a **level** (`data-level`), and never a number. `docmodel/numbering.py` computes the label from the
+profile's numbering scheme — one definition, in OOXML's own `%1`/`%2` convention, so it drives the
+editor's CSS counters, the text projections and Word's `numbering.xml` without being written three
+times.
+
+**The projections materialise the number**, and that is the part that is easy to get wrong.
+`refine.py` scopes an edit by a pleading's own paragraph number and `statutory.py` extracts from
+plain text; numbering that lived only in the renderer would hand a refine told to "tighten
+paragraph 7" a document with no paragraph 7 in it. So `to_plain_text` and `iter_blocks` emit
+"3. The applicant…" exactly as the stored literal numbers used to. A draft written before clause
+styles carries no `class`, takes none of this path, and is byte-identical to before.
+
+### Tracked changes
+
+While recording, typing marks text `<ins>` and deleting marks it `<del>` **instead of removing
+it** — a deletion that really deleted could not be rejected. Both are kept in the stored HTML with
+the author and date, and `_MARKER_ATTRS` bounds both so a paste cannot smuggle a paragraph into an
+attribute.
+
+**`to_plain_text` drops `<del>`.** A sentence the lawyer has struck through is still in the
+document, so that rejecting can bring it back, but it is not part of what the document currently
+says — and every reader of that projection (the statutory checker, the refine prompt, the AI
+review) is a reader of the current text.
+
+### Opening a Word document
+
+`POST /artifacts/import-docx`. The body becomes canonical HTML through `ensure_html` like every
+other write, the `sectPr` becomes that document's format overrides, and the response carries a
+**census** of the whole package.
+
+Literal zero-loss is not achievable — Word has content classes this editor has no representation
+for. **Never silently** is, and that is the contract: every element is counted and anything that
+could not come across is named by kind and number, for the screen to show. A document with
+**tracked changes is refused** rather than flattened, because mapping Word's revisions onto ours
+would either lose them or silently accept them; the lawyer is told to resolve them in Word, and
+can override explicitly.
+
+One trap worth recording: `Paragraph.runs` returns only *direct* `w:r` children, so a run inside a
+`w:ins` is invisible to it — importing with that list dropped the text without a word.
+`_runs_of` walks descendants instead and skips anything under `w:del`.
+
+### Exporting: patch the original, or build from the profile
+
+`GET /artifacts/{uid}/export/docx?fidelity=auto|house|original`, mirrored under the matter. The
+route taken comes back in `X-Madhav-Fidelity`, because two exports of one draft that differ with no
+explanation is worse than either.
+
+**`original` patches the package the draft was imported from.** Only the body is replaced:
+`styles.xml`, `numbering.xml`, the `sectPr`, headers, footers, the theme and the fonts are never
+rebuilt. A firm's letterhead, a numbering definition this editor cannot express and a font it has
+never heard of all survive — not because the exporter understands them, but because nothing touched
+them. That is the whole reason to patch rather than regenerate: a regenerated document is only as
+complete as the writer, and a patched one is as complete as the original.
+
+The trailing `sectPr` is carried across deliberately. It is a child of the body, so replacing the
+body would take the page size and margins with it.
+
+**`house` builds from the resolved profile**, including the firm's own template if one is set.
+
+**Footnotes export as real Word footnotes.** `footnotes.xml`, its relationship and its content-type
+override are authored through lxml, because python-docx has no API for it — about eighty lines for
+a feature whose alternative was numbered paragraphs under a FOOTNOTES heading, and in a filed
+pleading a footnote that has become body text is a different document. Word's two separator
+footnotes (`-1` and `0`) are written too; without them Word opens the file with a repair prompt.
+
+### Firm formatting templates
+
+`POST /format-profiles/from-docx` reads a firm's own Word document as rung 4 of the ladder: its page
+setup, typography and alignment become a profile, and **the body is thrown away** — a template is
+how the firm's documents look, not what one of them says. A firm profile overrides only the leaves
+it names, so a firm that cares about margins and nothing else says only that and keeps the house
+format for the rest. It is recorded as `professional_precedent`, never a court's prescribed format,
+so every resolution built on it still reports LOW confidence.
+
+Both this and the original-package store need **`schema/document_format.sql`**, which is applied by
+hand like every other schema file. Until it is, `format_profiles.available()` is false, the routes
+answer `501` with a reason, importing still works, and an import simply reports
+`keeps_original: false`.
+
+### The table of authorities
+
+`GET /artifacts/{uid}/authorities`, mirrored under the matter. Cases, statutes and constitutional
+articles, each with the paragraph numbers it is relied on at — the pleading's own computed clause
+numbers, so they match what a judge reads on the page.
+
+Found in the document's own words, never looked up and never verified: a table of authorities is a
+list of what the document cites, which the document can answer by itself. Whether those authorities
+say what the draft claims belongs to the research side, which can actually read them. The case and
+citation patterns are imported from `casespace/research/planning.py` rather than rewritten — two
+citation regexes in one codebase is how the research side and the drafting side come to disagree
+about what a citation is.
+
+Three things it gets right that are easy to get wrong, each found by testing against real Indian
+citations: a year pattern of `19|20` silently drops the year from the **Indian Penal Code, 1860**,
+the Evidence Act **1872** and the CPC **1908**, so it accepts `18xx`; `Order VII Rule 11` is not a
+"Section N of" at all and needs its own pattern, or the most-cited provision in civil practice is
+invisible; and a trailing full stop made "…Union of India" and "…Union of India." two authorities,
+while `Ltd.`, `Ors.` and `Anr.` must keep theirs.
+
+**Not yet built:** per-document-type profiles (rung 3 of the ladder is still empty), and a
+`fidelity=original` export that re-inserts body-level content controls and text boxes — today those
+are reported by the import census and not carried.
 
 ## Not built
 
