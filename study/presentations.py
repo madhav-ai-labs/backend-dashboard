@@ -181,6 +181,44 @@ PRESENTATIONS: tuple[Presentation, ...] = (
                      Section("Question", "question", "One question."),
                      Section("Answer", "answer", "The answer, briefly."),
                      Section("Why", "why", "Why that is the answer."))),
+    # The two that produce something made rather than written. The fenced block
+    # each one asks for is read by `study/artifacts.py`, which decides what
+    # becomes of it; neither the shape of the drawing nor the sandbox the
+    # interactive piece runs in is anything the model is trusted to get right.
+    Presentation("diagram", "As a diagram",
+                 "Answer in a sentence or two, then draw the answer as one figure.\n"
+                 "The figure is data, never markup. Write it in a fenced block exactly like this, and put nothing "
+                 "in it that is not already in your answer:\n"
+                 "```madhav-figure\n"
+                 '{"kind": "timeline", "title": "A short title", "items": [{"label": "1973", "text": "What happened"}]}\n'
+                 "```\n"
+                 "`kind` is one of:\n"
+                 "  timeline — items are {label: when, text: what}. At least two.\n"
+                 "  flow     — items are {label, text}, the steps in order. At least two.\n"
+                 "  bars     — items are {label, value: a number, note}. At least two.\n"
+                 "  tree     — items are {label, text, children: [...]}, nested at most twice.\n"
+                 "  compare  — columns: [\"A\", \"B\"] and items: [{label, cells: [\"...\", \"...\"]}].\n"
+                 "  cycle    — items are {label}, stages that come back to the start. At least three.\n"
+                 "Choose the one kind that fits what you said. Write one figure, not several.", (
+                     Section("In short", "short", "What the figure shows, in one or two sentences."),
+                     Section("The figure", "prose", "The fenced block, and nothing else under this heading."),
+                     _LIMITS)),
+    Presentation("interactive", "Something to try",
+                 "Answer briefly, then build one small thing the reader can use to practise or check "
+                 "the point: a checklist, a set of cards to turn over, a short self-test, a calculator for a "
+                 "threshold or a period.\n"
+                 "Write it in a fenced block exactly like this, with the title on the fence line:\n"
+                 "```madhav-canvas A title for it\n"
+                 "<div>…</div>\n<style>…</style>\n<script>…</script>\n"
+                 "```\n"
+                 "It runs sealed off from everything: it cannot load a file, a font or a script from any other site, "
+                 "it cannot reach any server, and `eval` and `new Function` are refused. `alert`, `confirm` and "
+                 "`prompt` do nothing, so write what you want to say into the page instead of raising one. "
+                 "Everything it needs goes inside the block. Keep it under 120 lines, make every control reachable "
+                 "by keyboard, and put no legal claim in it that is not in your answer above.", (
+                     Section("In short", "short", "What it is and what to do with it, in one or two sentences."),
+                     Section("Try it", "prose", "The fenced block, and nothing else under this heading."),
+                     _LIMITS)),
     Presentation("authorities", "Judgments", "", generated=False),
     Presentation("recent", "Recent judgments", "", generated=False),
     Presentation("status", "Later treatment", "", generated=False),
@@ -192,7 +230,7 @@ IDS: tuple[str, ...] = tuple(_BY_ID)
 NOT_GENERATED: frozenset[str] = frozenset(p.id for p in PRESENTATIONS if not p.generated)
 #: The presentations a person may ask an answer to be redone as.
 SELECTABLE: tuple[str, ...] = ("concept", "plain", "concise", "comparison", "timeline", "process", "rule_exceptions",
-                               "hypothetical", "authorities")
+                               "hypothetical", "diagram", "interactive", "authorities")
 SECTION_KINDS: tuple[str, ...] = ("short", "prose", "bullets", "steps", "table", "timeline", "definitions",
                                   "relations", "example", "note", "question", "answer", "why")
 

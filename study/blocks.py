@@ -22,10 +22,14 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from Backend.study import artifacts
 from Backend.study.presentations import Presentation, Section
 
 TYPES: tuple[str, ...] = ("paragraph", "bullets", "steps", "table", "timeline", "definitions", "relations",
-                          "example", "note", "quote", "practice", "result_list", "detail")
+                          "example", "note", "quote", "practice", "result_list", "detail",
+                          # Made rather than written: a figure drawn from the model's data, and an
+                          # interactive piece the model wrote for one question. `study/artifacts.py`.
+                          "figure", "canvas")
 
 _HEADING = re.compile(r"^\s{0,3}(?:#{1,6}\s+(.+?)\s*#*|\*\*([^*]{2,80})\*\*:?)\s*$")
 _ORDERED = re.compile(r"^\s{0,6}(\d{1,2})[.)]\s+(.*\S)\s*$")
@@ -229,11 +233,54 @@ def _practice(parts: dict[str, str]) -> list[dict[str, Any]]:
              "text": parts.get("why") or ""}]
 
 
+def _place(blocks: list[dict[str, Any]], raw: list[dict[str, Any]], counter: dict[str, int]) -> list[dict[str, Any]]:
+    """Put the artifacts back where their fences were.
+
+    `artifacts.extract` left a marker on a line of its own for each one. A
+    marker that survived puts its artifact in the reader's order; one the model
+    chewed up on the way through does not lose the artifact, it only loses its
+    place, so what is left over is added at the end rather than dropped.
+    """
+    if not raw:
+        return blocks
+    out: list[dict[str, Any]] = []
+    placed: set[int] = set()
+
+    def made(index: int, heading: str | None) -> None:
+        if index in placed or index >= len(raw):
+            return
+        built = artifacts.build(raw[index])
+        if built is None:
+            counter["fallbacks"] += 1
+            placed.add(index)
+            return
+        placed.add(index)
+        out.append({**built, **({"heading": heading} if heading else {})})
+
+    for block in blocks:
+        index = artifacts.placeholder_index(block.get("text") or "")
+        if index is None:
+            out.append(block)
+            continue
+        rest = artifacts.strip_placeholders(block.get("text") or "")
+        heading = block.get("heading")
+        if rest:
+            out.append({**block, "text": rest})
+            heading = None
+        made(index, heading)
+    for index in range(len(raw)):
+        made(index, None)
+    return out
+
+
 def parse(text: str, presentation: Presentation) -> dict[str, Any]:
     """Blocks from the model's Markdown. Never raises on what a model wrote."""
     counter = {"fallbacks": 0, "unknown_headings": 0}
     blocks: list[dict[str, Any]] = []
     practice: dict[str, str] = {}
+    # Artifacts come out first: the ordinary reader below strips anything shaped
+    # like a tag, which would quietly destroy a canvas before it was ever seen.
+    text, raw_artifacts = artifacts.extract(text)
     sections = _split_sections(text, presentation)
     matched = sum(1 for _h, section, _l in sections if section is not None)
     for heading, section, lines in sections:
@@ -261,9 +308,11 @@ def parse(text: str, presentation: Presentation) -> dict[str, Any]:
     blocks += _practice(practice)
     if presentation.sections and not matched and blocks:
         counter["fallbacks"] += 1          # the headings were not used at all
+    blocks = _place(blocks, raw_artifacts, counter)
     for n, block in enumerate(blocks[:_MAX_BLOCKS]):
         block["id"] = f"b{n + 1}"
-    return {"blocks": blocks[:_MAX_BLOCKS], **counter, "sections_matched": matched}
+    return {"blocks": blocks[:_MAX_BLOCKS], **counter, "sections_matched": matched,
+            "artifacts": sum(1 for b in blocks[:_MAX_BLOCKS] if b["type"] in ("figure", "canvas"))}
 
 
 def to_markdown(blocks: list[dict[str, Any]]) -> str:
@@ -296,6 +345,14 @@ def to_markdown(blocks: list[dict[str, Any]]) -> str:
             out.append("\n".join(lines))
         elif kind == "practice":
             out.append(f"Question: {block.get('question')}\n\nAnswer: {block.get('answer')}\n\n{block.get('text') or ''}".strip())
+        elif kind == "figure":
+            # The drawing cannot go in plain text; what it says can, and that is
+            # what a reader without it, or a client that knows no blocks, gets.
+            out.append("\n".join(part for part in (block.get("title"), block.get("text"),
+                                                   block.get("caption")) if part))
+        elif kind == "canvas":
+            out.append(f"[{block.get('title') or 'An interactive piece'} — built for this question. "
+                       f"It needs a screen to use.]")
         elif kind == "result_list":
             out.append("\n".join(f"{n}. {i.get('title')}" + (f" ({i['year']})" if i.get("year") else "")
                                  + (f" [{i['label']}]" if i.get("label") else "")

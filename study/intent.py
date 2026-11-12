@@ -30,7 +30,9 @@ INTENT_VERSION = "study-intent-1"
 
 DEPTHS: tuple[str, ...] = ("concise", "standard", "deep")
 #: What a person can press on an answer.
-FOLLOW_UPS: tuple[str, ...] = ("simpler", "deeper", "shorter", "example", "authority", "challenge", "practice")
+FOLLOW_UPS: tuple[str, ...] = ("simpler", "deeper", "shorter", "example", "authority", "challenge", "practice",
+                               # Ask for the answer again as something made: drawn, or built to be used.
+                               "diagram", "build")
 
 # What a named judgment's question needs before anything may be written about it.
 CASE_BOUND: frozenset[str] = frozenset({"case_analysis", "status"})
@@ -39,7 +41,7 @@ CASE_BOUND: frozenset[str] = frozenset({"case_analysis", "status"})
 NO_MODEL: frozenset[str] = frozenset({"authorities", "recent", "status", "clarify"})
 
 _FOLLOW_UP_FORM = {"simpler": "plain", "shorter": "concise", "example": "hypothetical", "authority": "authorities",
-                   "challenge": "verify", "practice": "practice"}
+                   "challenge": "verify", "practice": "practice", "diagram": "diagram", "build": "interactive"}
 _OVERRIDES_TEMPLATE = frozenset({"practice", "verify", "concise", "plain", "hypothetical", "what_if"})
 _TEMPLATE_FORM = {"explain-judgment": "case_analysis", "compare-procedures": "comparison",
                   "check-citations": "status", "understand-doctrine": "concept",
@@ -47,6 +49,14 @@ _TEMPLATE_FORM = {"explain-judgment": "case_analysis", "compare-procedures": "co
 
 # Ordered: the first that matches decides. More specific shapes come first.
 _CUES: tuple[tuple[str, re.Pattern[str]], ...] = tuple((name, re.compile(pattern, re.IGNORECASE)) for name, pattern in (
+    # Asked for in so many words. These come first because they name the shape
+    # of the answer, which is more specific than what the answer is about.
+    ("diagram", r"\b(draw (?:me |this|it|out)|as a (?:diagram|chart|figure|flow ?chart|timeline chart)|"
+                r"diagram (?:of|this|it)|flow ?chart|infographic|visuali[sz]e (?:this|it)|chart (?:this|it)|"
+                r"show (?:me )?(?:this|it) (?:as|in) a (?:diagram|chart|figure))\b"),
+    ("interactive", r"\b(build (?:me )?(?:a|an|something)|make (?:me )?(?:a|an) (?:quiz|tool|calculator|checklist|"
+                    r"flash ?cards?|widget|game)|interactive|something (?:i can|to) (?:try|use|play with)|"
+                    r"let me (?:try|practise|practice) (?:it|this)|flash ?cards?)\b"),
     ("practice", r"\b(test (?:me|my understanding)|quiz me|practice question|ask me (?:a|some) questions?)\b"),
     ("verify", r"\b(is (?:this|that|it) (?:definitely|really|actually|certainly)|are you sure|is (?:this|that) correct|"
                r"definitely the law|how (?:sure|certain) (?:are you|is this))\b"),
