@@ -1,7 +1,7 @@
 # Compliance records
 
 What the product does about each item in the risk register
-(`Madhav_AI_India_Software_Legal_Regulatory_Penalty_Risk_Register.md`, in the workspace root), and the
+(`Madhav_AI_India_Software_Legal_Regulatory_Penalty_Risk_Register.md`, which belongs in the workspace root but **is not currently on disk** — the register below is therefore rebuilt from the cached extraction in `controls.json` and says so in its own header), and the
 records that register asks to exist.
 
 None of this is legal advice, and none of it decides what the law requires. It records what the code

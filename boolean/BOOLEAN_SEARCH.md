@@ -109,7 +109,8 @@ Much of the corpus has no `case_title`. Fall back to petitioner v. respondent, t
 2. **`searching`** — one statement. A `case_hits` CTE matches the expression against title, parties,
    summary and citations; a `para_hits` CTE matches it against paragraph text; the union is ordered
    by score, then year, and paged. Filters apply to both. The `tsquery` is passed as a parameter to
-   `to_tsquery('english', %s)`.
+   `to_tsquery('english', immutable_unaccent(%s))` — the query side is unaccented to match the
+   stored vectors, which changes what matches.
 3. **`snippets`** — each row's snippet is shortened.
 
 Paragraph hits score `ts_rank_cd` plus a small weight from the paragraph's importance score. Case
@@ -118,6 +119,10 @@ hits score `ts_rank_cd` alone.
 The search runs as the `search.boolean` operation through the request manager: one heavy database
 slot, a statement timeout (`HEAVY_STATEMENT_TIMEOUT_SECONDS`), and admission control that refuses
 with a `Retry-After` when no slot will be free soon. It requires an active principal.
+
+That is true **while orchestration is enforced**. With `ORCHESTRATION_ENFORCED=false` the route
+calls `perform_boolean_search` directly (`boolean/router.py`), so there is no job, no heavy slot and
+no admission control — the rollback path trades those away deliberately.
 
 ### Streaming and Stop
 

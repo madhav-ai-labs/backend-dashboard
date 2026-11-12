@@ -186,7 +186,7 @@ Apply is the lawyer's approval, and `POST /drafting/statutory/{artifact_uid}/dec
 `format_spec.py` resolves how a document should be presented: page size, margins, typography. It
 never changes what the document says.
 
-There is exactly one profile, `GENERIC_INDIA`, carrying the app's house typography. No
+There is exactly one profile, `GENERIC_INDIA_v2026`, carrying the app's house typography. No
 court-specific profile exists, because none has been verified against a court's published rules.
 Every resolution therefore reports low confidence, and the response carries this warning:
 
