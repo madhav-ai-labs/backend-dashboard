@@ -86,21 +86,32 @@ def step_up(actor: Principal, *, password: str | None, totp: str | None) -> None
     A support request and an approval both go through this: a session someone
     walked away from, or one lifted from a laptop, is not enough to reach a
     customer's workspace.
-    """
-    from Backend.auth.credentials import verify_password, verify_totp
 
-    row = fetch_one("SELECT password_hash, totp_secret, totp_enabled FROM user_credentials WHERE user_id = %s",
-                    [actor.user_id])
-    if row is None:
-        raise SupportError("step_up_required", "Set a password before using support access.", status=403)
-    if row.get("totp_enabled") and totp:
-        if not verify_totp(row.get("totp_secret"), totp):
-            raise SupportError("step_up_failed", "That code is not right.", status=403)
-        return
-    if password and verify_password(password, row.get("password_hash")):
-        return
-    raise SupportError("step_up_required",
-                       "Confirm your password (or your authenticator code) to use support access.", status=403)
+    The checking itself lives in `security/stepup.py` now, because the Command
+    Center's sensitive actions need the same thing and two copies of "re-prove
+    who you are" is one copy too many. What stays here is the wording and the
+    error codes, which are support's own: the frontend tells
+    `step_up_required` apart from `step_up_failed` to decide whether to ask
+    again or to say the code was wrong.
+
+    Deliberately *not* using `stepup.require`: that records a single-use proof
+    bound to a capability, and support access already has its own record — the
+    grant, with its reason, scope and expiry. Recording a second artefact for
+    the same act would make the access log read as two events.
+    """
+    from Backend.security import stepup
+
+    try:
+        stepup.verify_credentials(actor, password=password, totp=totp)
+    except stepup.StepUpRequired as exc:
+        if exc.code == "step_up_failed":
+            raise SupportError("step_up_failed", "That code is not right.", status=403) from exc
+        if "Set a password" in exc.message:
+            raise SupportError("step_up_required",
+                               "Set a password before using support access.", status=403) from exc
+        raise SupportError("step_up_required",
+                           "Confirm your password (or your authenticator code) to use support access.",
+                           status=403) from exc
 
 
 # ---------------------------------------------------------------------------
