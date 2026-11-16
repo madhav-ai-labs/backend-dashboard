@@ -1596,9 +1596,41 @@ the Evidence Act **1872** and the CPC **1908**, so it accepts `18xx`; `Order VII
 invisible; and a trailing full stop made "…Union of India" and "…Union of India." two authorities,
 while `Ltd.`, `Ors.` and `Anr.` must keep theirs.
 
-**Not yet built:** per-document-type profiles (rung 3 of the ladder is still empty), and a
-`fidelity=original` export that re-inserts body-level content controls and text boxes — today those
-are reported by the import census and not carried.
+### Rung 3, and what an anchor is
+
+The ladder is full now. Rung 3 — a profile for **one kind of pleading** — is a stored
+`format_profiles` row with `kind = 'document_type'`, matched most-specific-first: a profile for
+`bail_regular` beats one for the whole criminal family, which beats one for `*`. It lets a firm say
+"our bail applications are laid out like this" without restating everything else about every other
+document. It is applied *after* whatever `resolve_format` found, because that answers "which court's
+format" and this answers "how this firm lays out this document"; a firm's choice about its own
+document types wins.
+
+**Body content that cannot be modelled is anchored, not dropped.** On import, a text box, chart,
+picture or content control is lifted out of the body, stashed as its own XML in
+`document_sources.preserved`, and replaced in the draft by an ordinary paragraph carrying
+`data-preserved` and a label naming what it is. On an `original` export the anchor is swapped back
+for the element, at wherever the paragraph now is.
+
+Three consequences, all deliberate:
+
+* **Moving the anchor moves the element**, because its position is read from the draft.
+* **Deleting the anchor removes the element** — a deletion the lawyer performed, which is the
+  opposite of a silent discard.
+* **A `house` export keeps the label** rather than dropping it, so the fact that something was
+  there survives even into a document that cannot carry it.
+
+Two traps worth recording, both found by testing against a real package: a `w:pict` *contains* its
+text box's `w:txbxContent`, so the inner element must not be stashed first or one thing becomes two
+— a text box holding the words and a picture holding none; and `itertext()` over a Word subtree
+returned each string several times, so an anchor's label read "Case number field Case number field
+Case number field". The label is read from the `w:t` runs instead, which is where a document's text
+actually is.
+
+**Not yet built:** re-inserting a preserved element into a *different* package than the one it came
+from (an anchor only restores against its own original), and relationship-bearing parts — an image
+whose bytes live in `word/media/` restores its reference, which resolves because the part was never
+removed, but would not survive being pasted into another document.
 
 ## Not built
 

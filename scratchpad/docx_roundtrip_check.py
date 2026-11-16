@@ -261,6 +261,107 @@ else:
         check("creating one is refused with a clear reason",
               "document_format.sql" in str(exc), str(exc)[:60])
 
+# ---------------------------------------------------------------------------
+print("\n[6] Body content we cannot model is anchored, not dropped")
+# ---------------------------------------------------------------------------
+# A text box and a content control, written into the package the way Word
+# writes them. Neither has any representation in this editor.
+WITH_EXTRAS = io.BytesIO()
+with zipfile.ZipFile(io.BytesIO(ORIGINAL)) as src, zipfile.ZipFile(WITH_EXTRAS, "w") as dst:
+    for item in src.infolist():
+        body = src.read(item.filename)
+        if item.filename == "word/document.xml":
+            body = body.replace(
+                b"<w:body>",
+                b"<w:body>"
+                b"<w:sdt><w:sdtPr/><w:sdtContent><w:p><w:r><w:t>Case number field</w:t>"
+                b"</w:r></w:p></w:sdtContent></w:sdt>"
+                b"<w:p><w:r><w:pict><v:shape><v:textbox><w:txbxContent><w:p><w:r>"
+                b"<w:t>Office use only</w:t></w:r></w:p></w:txbxContent></v:textbox>"
+                b"</v:shape></w:pict></w:r></w:p>",
+                1,
+            )
+        dst.writestr(item, body)
+extras = WITH_EXTRAS.getvalue()
+
+from Backend.drafting.docmodel.docx_import import import_docx  # noqa: E402
+
+brought = import_docx(extras)
+held = brought["preserved"]
+check("each unmodelled element is stashed", len(held) >= 2, str([one["kind"] for one in held]))
+check("…with its own XML kept", all(one["xml"] for one in held))
+check("…and an anchor left in the draft",
+      brought["content"].count("data-preserved=") == len(held),
+      brought["content"][:140])
+check("…whose label says what it is, so a drafter can tell one from another",
+      any("Office use only" in one["preview"] for one in held),
+      str([one["preview"][:30] for one in held]))
+# The words inside a text box must not also appear as body prose: that would
+# put the same sentence in the document twice, once in the wrong place.
+from Backend.drafting.content import to_plain_text  # noqa: E402
+check("…and its words are not also loose in the body",
+      to_plain_text(brought["content"]).count("Office use only") <= 1,
+      repr(to_plain_text(brought["content"])[:120]))
+
+restored_path = write_patched(
+    "Restored", brought["content"], extras, TMP / "restored.docx", held)
+restored = parts_of(restored_path.read_bytes())["word/document.xml"]
+check("exporting the original puts the content control back",
+      b"Case number field" in restored, "missing")
+# The text box comes back inside its picture, which is where Word put it —
+# stashing the container, not its parts, is what keeps the shape intact.
+check("…and the text box inside its picture",
+      b"Office use only" in restored and b"txbxContent" in restored, "missing")
+check("…and the anchor's placeholder text is gone",
+      b"data-preserved" not in restored and b"content control:" not in restored)
+
+# Deleting the anchor is a deletion the lawyer made, and must be honoured.
+without = brought["content"]
+for one in held:
+    import re as _re
+    without = _re.sub(
+        rf'<p data-preserved="{one["id"]}">[^<]*</p>', "", without)
+dropped = parts_of(
+    write_patched("Dropped", without, extras, TMP / "dropped.docx", held).read_bytes()
+)["word/document.xml"]
+check("deleting an anchor leaves the element out", b"Office use only" not in dropped)
+
+# A house export cannot restore anything, and says so in the document rather
+# than silently losing the fact that something was there.
+house_out = parts_of(
+    write_house("House", brought["content"], GENERIC_INDIA.formatting,
+                TMP / "house-extras.docx").read_bytes()
+)["word/document.xml"]
+check("a house export keeps the anchor's label instead of dropping it",
+      b"Office use only" in house_out or b"text box" in house_out, "label lost")
+
+# ---------------------------------------------------------------------------
+print("\n[7] Rung 3: a profile for one kind of pleading")
+# ---------------------------------------------------------------------------
+TYPE_SPEC = {"margins": {"left": "2in"}, "paragraph": {"alignment": "left"}}
+laddered = resolve_document_format(
+    document_family="criminal", document_type="bail_regular",
+    type_profile={"format_profile_uid": "type-1", "formatting": TYPE_SPEC},
+    firm_profile={"format_profile_uid": "firm-1", "formatting": {"margins": {"right": "0.5in"}}},
+)
+check("the document-type profile applies",
+      laddered["formatting"]["margins"]["left"]["css"] == "2in",
+      laddered["formatting"]["margins"]["left"]["css"])
+check("…and is recorded as rung 3",
+      laddered["sources"]["margins.left"] == "document_type",
+      laddered["sources"]["margins.left"])
+# A firm's default is more specific than a rule for one document type, so it
+# wins where the two overlap — that ordering is the whole point of a ladder.
+check("the firm template still wins where they overlap",
+      laddered["formatting"]["margins"]["right"]["css"] == "0.5in"
+      and laddered["sources"]["margins.right"] == "firm_template")
+check("…and the house format supplies the rest",
+      laddered["sources"]["margins.top"] == "generic_india")
+check("the chain names every rung that applied",
+      [c["rung"] for c in laddered["profile_chain"]]
+      == ["system_defaults", "generic_india", "document_type", "firm_template"],
+      str([c["rung"] for c in laddered["profile_chain"]]))
+
 for leftover in TMP.glob("*.docx"):
     leftover.unlink()
 TMP.rmdir()
