@@ -52,6 +52,7 @@ SPEC_NAMES: dict[str, str] = {
     "platform.orgs.update": "organization.edit",
     "platform.orgs.manage_members": "organization.member.manage",
     "platform.orgs.manage_seats": "organization.seat.allocate",
+    "platform.orgs.lifecycle": "organization.lifecycle.manage",
     "platform.orgs.transfer_ownership": "organization.ownership.transfer",
     "platform.staff.read": "admin.directory.view",
     "platform.staff.manage": "admin.role.assign",
@@ -66,6 +67,7 @@ SPEC_NAMES: dict[str, str] = {
     "platform.billing.read": "billing.view",
     "platform.refund.request": "billing.refund.initiate",
     "platform.refund.approve": "billing.refund.approve",
+    "platform.grants.manage": "billing.complimentary.grant",
     "platform.commercial.manage": "plan.catalogue.manage",
     "platform.incidents.read": "incident.view",
     "platform.incidents.manage": "incident.manage",
@@ -109,7 +111,12 @@ def descriptions() -> dict[str, str]:
     """
     text = (BACKEND / "authz" / "registry.py").read_text(encoding="utf-8")
     found: dict[str, str] = {}
-    for match in re.finditer(r'^\s*"(platform\.[a-z_.]+)",(?:\s*#\s*(.+?))?\s*$', text, re.MULTILINE):
+    # `[^\S\n]` and not `\s`: `\s` matches a newline, so the optional comment
+    # group happily reached across to a `#` on the *next* line and gave half
+    # these keys the section heading underneath them as their description.
+    pattern = re.compile(r'^[^\S\n]*"(platform\.[a-z_.]+)",[^\S\n]*(?:#[^\S\n]*(.+))?$',
+                         re.MULTILINE)
+    for match in pattern.finditer(text):
         key, note = match.group(1), (match.group(2) or "").strip()
         if note and key not in found:
             found[key] = note
@@ -117,15 +124,31 @@ def descriptions() -> dict[str, str]:
 
 
 def sites(key: str) -> list[str]:
-    """Every place the engine is asked about this capability."""
-    needle = f'require_capability("{key}"'
+    """Every place the engine is asked about this capability.
+
+    Two shapes, because there are two ways to ask and both are real
+    enforcement:
+
+    * `guard.require_capability("key")` — a route gating itself;
+    * `sensitive.perform(actor, "key", …)` — the one door in
+      `governance/sensitive.py`, which asks the engine and then applies
+      whatever step-up or approval the registry says that capability needs.
+
+    Searching only for the first understated enforcement once the Command
+    Center's actions moved behind the second, which is the opposite of the
+    mistake this file exists to prevent but a mistake all the same.
+    """
+    needles = (f'require_capability("{key}"', f'perform(actor, "{key}"')
     out: list[str] = []
     for path in sorted(BACKEND.rglob("*.py")):
         rel = path.relative_to(BACKEND).as_posix()
-        if rel.startswith((".venv/", "scratchpad/", "scripts/")):
+        # `governance/sensitive.py` is the door itself, not a caller. Its
+        # docstring shows the call with a real capability in it, which is worth
+        # keeping and is not an enforcement site.
+        if rel.startswith((".venv/", "scratchpad/", "scripts/")) or rel == "governance/sensitive.py":
             continue
         for number, line in enumerate(path.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
-            if needle in line:
+            if any(needle in line for needle in needles):
                 out.append(f"{rel}:{number}")
     return out
 
@@ -154,7 +177,12 @@ def rows() -> list[dict[str, str]]:
             "grant": "grant required" if granted else "role alone",
             "scope": "platform, or one organization" if granted else "platform",
             "stepup": "yes" if key in R.PLATFORM_STEP_UP else "—",
-            "approval": "second person" if key in R.PLATFORM_NEEDS_APPROVAL else "—",
+            # A capability with its own pair needs two people just as much; it
+            # simply does not go through the generic engine to get them. Saying
+            # "—" for a refund request would understate it badly.
+            "approval": ("second person" if key in R.PLATFORM_NEEDS_APPROVAL
+                         else "second person (own record)" if key in R.PLATFORM_OWN_PAIR
+                         else "—"),
             "where": ", ".join(f"`{site}`" for site in found) or "**no route yet**",
             "tests": ", ".join(covered) or "—",
         })
@@ -189,8 +217,13 @@ itself, so this file is a report rather than a second place to maintain the trut
 * **Step-up** — the caller must have proved who they are again, moments ago
   (`security/stepup.py`): single use, bound to the capability, under fifteen
   minutes.
-* **Approval** — a second, different person must agree before the action runs
-  (`governance/approvals.py`), bound to the exact payload.
+* **Approval** — a second, different person must agree before the action runs.
+  `second person` means through `governance/approvals.py`, bound to the exact
+  payload. `second person (own record)` means through a mechanism of its own
+  that carries the domain facts a generic payload could not —
+  `support_grants` for diagnostic access, `billing_refunds` for a refund — each
+  enforcing the same no-self-decision rule in Python, in the UPDATE's WHERE
+  clause and in a table CHECK.
 * **Enforced at** — every place the source asks the engine about this key.
   `no route yet` is honest rather than embarrassing: the vocabulary is built
   ahead of the surfaces, and a key with no enforcement site grants nothing to

@@ -1883,11 +1883,305 @@ staff router is covered the day it is written.
 PostgreSQL schema that is dropped at the end, and checks afterwards that the real tables were not
 touched.
 
+## People and organizations: the staff directory
+
+`directory/` is the staff-facing front door to accounts, memberships, seats, classification and
+organization lifecycle. Almost none of it is new code — seats are `authz/seats.py`, invitations are
+`authz/admin.py::create_invitation`, lifecycle is `authz/lifecycle.py`, sessions are
+`auth/sessions.py`, the customer is told by `notifications/security.py` — and that is the point. A
+second seat count or a second invitation path would be a second set of rules to keep in step.
+
+### Every action changes something the engine already reads
+
+This is what makes the Command Center real rather than a record of intentions. No new enforcement
+point was added, because each action writes a value `authz/engine.py::_principal_block` already
+checks on every request:
+
+| The action | What it writes | What the engine then answers |
+|---|---|---|
+| Suspend an account | `app_users.status` | `IDENTITY_INACTIVE`, everywhere, including their Personal workspace |
+| Restrict one membership | `organization_members.status`, optionally `ends_at` | `MEMBERSHIP_INACTIVE` in that firm alone |
+| Revoke sessions | `auth_sessions.revoked_at` | the session is gone |
+
+`directory_check` measures the before and after against a real firm, so the claim is tested rather
+than asserted. A time-bound restriction needs nothing to run: `ends_at` is read by
+`_membership_valid` on every request, so it lifts itself.
+
+### One door, so no handler can forget a gate
+
+A sensitive staff action has to clear three gates enforced in three modules — the engine, step-up,
+and a second person's approval — and the one that gets forgotten is never the first.
+`governance/sensitive.py::perform` reads the registry and applies whatever that capability needs.
+Neither `directory/people.py` nor `directory/orgs.py` opens a transaction of its own, which
+`directory_check` checks by reading the source: there is no write path that could go round it.
+
+The order matters. Capability first (cheapest refusal, leaks least). **Approval before the
+credential**, so no step-up proof is spent on an action that cannot run yet. Then step-up and the
+approval are both consumed *inside the work's own transaction*, so neither can be spent for work
+that rolled back.
+
+With `platform_governance.sql` unapplied, an action needing two people answers **501** — refused,
+never quietly single-handed. Measured: suspending an account and suspending a workspace are both
+impossible on this deployment, and the account and the workspace are left untouched.
+
+### Decisions worth knowing
+
+- **Restricting is cheaper than suspending, deliberately.** `platform.users.restrict` needs step-up
+  and no approval; `platform.users.suspend` needs both. If both needed two people, the quickest way
+  to deal with a problem in one firm would be to suspend the person's whole account — the wrong
+  tool, reached for the wrong reason.
+- **A restriction keeps the seat.** Freeing it would let the firm fill it and then be unable to
+  bring the person back. Releasing a seat is the firm's decision.
+- **Suspending a sole owner is allowed, and its consequence is named.** Refusing would make a
+  compromised sole-owner account the one account nobody can stop. The response and the audit record
+  list every organization left with no active owner — Personal workspaces excluded, since everybody
+  is the only owner of their own and naming them would fire the warning every time.
+- **Staff cannot change a sign-in address.** `CORRECTABLE` is `full_name` and `phone`. An address is
+  the identity somebody signs in with, and changing one goes through the verified flow in
+  `account/service.py` that proves the new address belongs to them.
+- **A closed account cannot be suspended or reactivated from here.** `app_users.status` is shared
+  with account closure, so every write is a compare-and-set on the status it expects. This must not
+  become a quieter way to undo a deletion.
+- **A Personal workspace has no lifecycle and no ownership transfer.** It is not a workspace with an
+  administrator; it is somebody's own. Suspend the account instead.
+- **Creating an organization is not here.** A provisioning run already does it — idempotent,
+  resumable, step by step, inviting the owner. `platform.orgs.create` therefore has no route, and
+  `authz/PERMISSIONS.md` reports that honestly rather than a second creation path existing with
+  weaker guarantees.
+- **`platform.orgs.lifecycle` is its own capability**, apart from `platform.orgs.update`: one of
+  them fixes a typo and the other stops a firm working.
+
+### What the directory cannot read
+
+A customer's work — and **not even a count of it**. No matter, document, draft or submission
+appears, which is stricter than `provisioning/diagnostics.py`, whose states-and-counts sit behind an
+approved support grant that is logged and tells the customer. The directory has no grant, so it has
+no business with either. `authz_leakage_check` enforces it by reading the source, over every
+`/platform` router — now four, found from the source rather than a list.
+
+Four customer notification kinds were added (`account_suspended`, `account_reactivated`,
+`sessions_revoked`, `ownership_transferred`), all on the existing `security` type, so no frontend
+change and no new coupling. A notice names **Madhav.ai support**, never the individual staff member:
+a notification reaches a phone, and who it actually was belongs in the audit stream.
+
+`scratchpad/directory_check.py` (101 checks) holds the evidence. It writes real accounts and a real
+firm in the fixture's own domain and purges them.
+
+## Commercial: refunds, and free access that ends
+
+The plan catalogue, subscriptions, payments, the provider event log, the enterprise contracts, the
+entitlement with its immutable version history and reconciliation were all already here and all
+work. `/platform/plans` and `/platform/contracts` (`provisioning/router.py`) and
+`POST /billing/platform/reconcile` predate `commercial/` and are not duplicated by it.
+
+What was missing was the pair of actions that take value out or give it away. Neither existed in any
+form — no table, no column, no provider call, only the capability names declared ahead of the
+implementation.
+
+### A refund is the hardest-bound thing in the system
+
+It is the only action that moves money outward and the only one that cannot be undone by reversing
+it, so four rules hold it and every one is in the database rather than only in Python:
+
+- **Two people, never the same one twice.** Refused in Python with a sentence, in the UPDATE's own
+  `WHERE requested_by <> %s` so two people racing cannot both decide, and by
+  `CONSTRAINT refund_no_self_decision` underneath both. The same triple `support_grants` proved.
+- **Never more than is left.** The remaining amount is counted under `pg_advisory_xact_lock` in the
+  same transaction as the insert — the discipline `authz/seats.py` uses — so two concurrent requests
+  for the whole payment cannot both be accepted. A `requested` refund already reserves its amount.
+- **Frozen after the request.** `fn_billing_refunds_frozen` refuses any change to which payment, how
+  much, or who asked. Without it, a refund approved for ₹500 could be edited to ₹50,000 and the
+  approval would still look like an approval.
+- **One refund per record**, by a unique idempotency key carried into the provider call, so a retry
+  of a call whose answer was lost asks for the same refund rather than a second one.
+
+**`processing` is a real state.** When the provider does not answer, the refund stays `processing`
+and says so. It is not retried automatically and not marked failed: the money may have moved, and
+the only thing worse than an unresolved refund is two. A second attempt is refused with "check it
+with the provider first".
+
+`platform.refund.request` is deliberately **not** in `PLATFORM_NEEDS_APPROVAL`. It is one half of a
+pair that already has a second person, exactly like `platform.support.request` — which was never in
+that set, so this makes the two consistent. `PLATFORM_OWN_PAIR` records why, and the permission map
+prints `second person (own record)` rather than `—`, so nothing understates it. **Nothing was
+weakened: a refund still cannot execute without a second, different person.**
+
+### Complimentary access is bounded, and puts the plan back
+
+`entitlements.apply` stays the single writer, so free access is one version in the same immutable
+history as any other plan change. What `complimentary_grants` records is the decision — and what to
+put back.
+
+**The case this was built around:** a customer who buys a paid plan during a free month must not be
+silently downgraded when it ends. So the restore is a compare-and-set on the entitlement version the
+grant itself produced; if anything has changed it since, that is more current than a decision taken
+weeks ago, and the grant records `superseded` and changes nothing. Measured in `commercial_check`.
+
+One live grant per workspace (a partial unique index): two overlapping grants would each think they
+knew what to restore, and whichever ended second would put back the other's free plan — quietly
+making free access permanent. A grant is never amended either; it is revoked and granted again, so
+there are two decisions on the record.
+
+### The one expiry that is not in a WHERE clause
+
+Every other expiring thing in the Command Center is read with `expires_at > NOW()`, so a sweeper
+that never runs cannot extend anything. Complimentary access cannot work that way: an entitlement is
+**materialised**, and the engine reads `org_entitlements` on every request. Putting a commercial
+table on the authorization path would fail in the direction that locks firms out of their own work.
+
+So the `complimentary` maintenance step genuinely has to run, and this one fails **open
+commercially**: a lapsed grant that has not been swept leaves a customer with access they are no
+longer entitled to, which costs money and nothing else. `grants.overdue()` reports exactly that
+state and the Command Center shows it, so it is visible rather than silent.
+
+### Money is paise, in and out
+
+`amount_paise` is an integer in the request body, the database, the provider call and every total
+reported. There is no rupee field, no decimal and no float anywhere in `commercial/`, which
+`commercial_check` asserts by reading the source. A screen formats; a service that formats has
+already lost a rupee somewhere.
+
+Every payment and refund carries its own `mode`, copied from the payment rather than from the
+current settings — so a refund of a test-mode payment stays visibly test-mode for ever, and
+`GET /platform/commercial` names the provider that is actually live.
+
+### A bug this found in Stage 2's work
+
+An append-only child table makes its own parent undeletable. `ON DELETE CASCADE` is implemented as a
+delete against the child, so a trigger refusing every DELETE meets the cascade — and an organization
+with a refund against it could never be erased, blocking the deletion graph. `feature_flag_events`
+had the same latent fault from Stage 2, dormant only because nothing deletes a flag yet. Both now
+refuse an UPDATE always and a DELETE only while the parent still exists, which during a cascade it
+does not. Measured rather than assumed, since it rests on the order PostgreSQL runs a cascade in.
+The tamper-evident record either way is `audit_events`, which is hash-chained and keeps its own rows.
+
+### Schema and verification
+
+**`schema/platform_commercial.sql`**, yours to apply, re-runnable: `billing_refunds`,
+`billing_refund_events`, `complimentary_grants`. It creates three new tables and attaches triggers
+to nothing else. Until it is applied, both actions answer **501** and say so — a refund sent with
+nowhere to record it is money gone with nothing saying why.
+
+`scratchpad/commercial_check.py` (95 checks) exercises the money paths end to end against the
+configured provider, including the full approval pair, the amount cap, the frozen fields, the
+idempotency key, the unanswered provider and the paying-customer case. **If the schema is not
+applied it applies the file, runs, and drops the three tables and their functions again**; if it is
+already applied it uses the real tables and leaves them alone.
+
+## Operations: what is failing, what went wrong, and who asked
+
+Jobs, workflows, dead letters, queue depth, breakers, dependency probes, operation definitions and
+the audit chain were all already here and all route-exposed. `/jobs`, `/orchestration/dlq`,
+`/orchestration/metrics` and the rest are in `orchestration/router.py`; `/admin/health/full`,
+`/db/stats`, `/embeddings/status`, `/healing/stats` and `/search/status` are in `admin/router.py` on
+`platform.admin.view`. None of them is duplicated.
+
+What was missing was a view **across** tenants, and the two things with no home at all.
+
+### Why a platform-wide job view had to be written
+
+Every existing orchestration route reads `tenant.organization_id`. That is exactly right for a
+customer looking at their own work and useless for "what is failing", which is a question about
+every tenant at once. So `operations/jobs.py` adds a query, not a table.
+
+### An operational view shows shapes, not work
+
+This is the file's whole discipline, and the reason the content rule exists: a staff engineer
+debugging a failure *wants* the payload, and the payload is somebody's case. `operations/jobs.py`
+has one column list and it was written by going through `orch_jobs` column by column asking "could
+this hold something somebody wrote?" Excluded, each deliberately:
+
+| Left out | Why |
+|---|---|
+| `payload`, `result` | the work itself |
+| `error_detail` | an exception's own words, which routinely quote the input |
+| `case_uid`, `matter_id` | which matter it was about |
+| `tenant`, `version_snapshot`, `dedupe_key` | all derived from the input |
+| `orch_job_events.data` | jsonb holding whatever the event carried |
+| **`user_id`** | not content, but across tenants a record of who in a firm was working on what and when — a profile of a customer's staff. Nothing operational needs it. |
+
+What is left is the shape: operation, tenant, status, attempts, error *class*, model, timings, cost.
+`operations_check` plants the customer's own strings in **every** excluded column of a real failed
+job and then looks for them in everything the staff surfaces return. The detail stays in the table
+for the customer's own route to show them — it is hidden from the platform, not deleted.
+
+If an engineer genuinely needs one failure's detail, that is a support grant: scoped, expiring,
+approved by a second person, logged, and the customer told. The job list is not a quieter way there.
+
+### Retrying goes through the one implementation
+
+`orchestration/recovery.py::replay_dead_letter` holds the row, refuses anything not actually
+dead-lettered, refuses a job interrupted mid-commit unless forced — because that one may already
+have written — resets the attempts and inserts the outbox row. None of it is reimplemented. What is
+added is the tenant: staff act **on** a tenant's work, never as a member of it, so the context
+carries the job's own organization and no user, because nobody in that firm asked for this.
+
+### Incidents are cheap to raise and expensive to resolve
+
+No approval, no step-up, no required reason beyond a title. During an outage the cost of a needless
+incident record is nothing and the cost of not raising one is the whole review. Resolving needs a
+summary of at least twenty characters, because that sentence is what the review reads and whoever
+reads it was not there. `resolved` cannot be set by an update for the same reason — it is its own
+action.
+
+The reference (`INC-2026-0007`) is derived from the id and the year, not stored: a second source of
+truth for a label, and PostgreSQL would refuse it in a generated column anyway because `to_char` is
+stable rather than immutable — the wall `approval_requests` met over its payload hash. Four
+severities, with what each one means written in one place, because a scale nobody defines becomes a
+scale nobody agrees on. Two timestamps, `started_at` and `detected_at`, because the gap between them
+is the thing worth improving — and `minutes_open` says which one it measured from.
+
+### A support case is not a way into a workspace
+
+The design decision, not a hope. If helping needs looking at a customer's own records that is a
+**support grant**; `support_grant_uid` links the case to it and the link is recorded as its own line
+in the case, so that somebody went into the workspace is a fact a later reader cannot miss.
+
+`subject` and the notes are staff-authored operational text. Nothing in this repository copies a
+matter title, document name or client into them, and `operations/` cannot read a tenant table at
+all. A person can still type whatever they like into a free-text field, and that is worth saying
+plainly rather than implying the column is safe: the guarantee is that **the system** never puts
+customer content there, not that a human cannot.
+
+`incident_id` links a case to the incident it turned out to be about, so "fourteen people reported
+this" is a query. It is `ON DELETE SET NULL`: the case is the customer's report and the incident is
+our explanation of it, so deleting one does not erase the other.
+
+### No composite health score
+
+A single green light over nine probes, two queues and an incident list is a number that hides what
+it summarises. `GET /platform/operations` returns a list of what is **not** right, and nothing when
+that list is empty — plus `dependencies_measured`, because "nothing is wrong that this can see" and
+"everything is fine" are different claims. A dependency nobody has measured reads as unmeasured, not
+healthy: `health.state()` answers `available` for a probe it has never heard of, which is right for
+a request that must not be blocked by a missing probe and wrong on a status page.
+
+### Deliberately not built, and said so in the registry
+
+- **Integrations, API credentials and webhooks.** The `integrations` and `api_access` allowances
+  exist as names with nothing behind them. A credential that can act on a customer's workspace is an
+  authentication surface of its own — scoping, revocation, rate limiting, a verification path — and
+  half of one would be worse than none. Registered as `not_implemented` with that reason;
+  `platform.integrations.*` stays unrouted and `authz/PERMISSIONS.md` says so.
+- **Runbooks and internal tasks.** A document store and a to-do list, neither of which is operations
+  tooling. Building them here would be a wiki and a task board with a Command Center page in front.
+
+### Schema and verification
+
+**`schema/platform_operations.sql`**, yours to apply, re-runnable: `incidents`, `incident_events`,
+`support_cases`, `support_case_notes`. Until it is applied, incidents and cases answer 501 and name
+the file — and **the job and dependency views work anyway**, because they read tables the
+orchestration layer already maintains.
+
+`scratchpad/operations_check.py` (68 checks). Like `commercial_check`, it applies the file if it is
+not applied, runs, and drops the four tables and their functions again. The append-only children
+were written with the cascade rule from the start this time, and it is measured rather than assumed.
+
 **Not yet built — the rest of the Command Center.** No usage metering, no AI model registry, no
-incidents or support cases, no privacy-request workflow, no backup inventory, no communications
-templates, no automation engine, no integrations or API credentials, and no Command Center UI. The
-registry lists each of those as `not_implemented` or `scaffold_only` with a reason, which is the
-point of it.
+privacy-request workflow, no backup inventory, no communications templates, no automation engine, no
+integrations or API credentials, and no Command Center UI. `organization_departments` has a table and
+still no writer. The registry lists each of those as `not_implemented` or `scaffold_only` with a
+reason, which is the point of it.
 
 ## Not built
 
