@@ -96,3 +96,16 @@ CREATE INDEX IF NOT EXISTS document_sources_artifact_idx
     ON document_sources (artifact_id);
 CREATE INDEX IF NOT EXISTS document_sources_org_idx
     ON document_sources (organization_id);
+
+-- `preserved` was added to document_sources after this file was first written,
+-- and `CREATE TABLE IF NOT EXISTS` above does nothing at all when the table is
+-- already there — including adding a column to it. A deployment that applied
+-- the earlier file would therefore re-run this one, see no error, and still be
+-- missing the column, which `format_profiles.service.available()` reports as
+-- "not set up" with no way to fix it by re-running.
+--
+-- So the column is stated twice: once in the table for a fresh install, and
+-- once here for one that already exists. That is what "re-runnable" has to
+-- mean for a file that grows.
+ALTER TABLE document_sources
+    ADD COLUMN IF NOT EXISTS preserved JSONB NOT NULL DEFAULT '[]'::jsonb;
