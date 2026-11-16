@@ -199,6 +199,12 @@ _PLATFORM_COMMAND_CENTRE: tuple[str, ...] = (
     "platform.registry.manage",       # products, domains, personas, capability lifecycle
     "platform.flags.read",
     "platform.flags.change",
+    # Reading what a platform setting used to be, and who changed it. Separate
+    # from `platform.settings.manage`, which is one of the original nine and
+    # carries on role alone: a configuration history names retention windows,
+    # grace periods and who shortened them, so reading it is worth a grant
+    # even though changing a setting predates grants entirely.
+    "platform.settings.read",
 
     # -- Commercial. `platform.commercial.manage` already covers the
     #    catalogue; a refund is separated because it needs two people.
