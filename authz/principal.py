@@ -214,6 +214,10 @@ class Principal:
     support_grant: dict | None = None
     snapshot: Snapshot | None = None
     correlation_id: str | None = None
+    #: Command Center capabilities this person has been granted, loaded on
+    #: first use by `holds_platform`. None means "not looked up yet", which is
+    #: different from an empty set meaning "looked up, holds none".
+    _grants: frozenset[tuple[str, int | None]] | None = None
 
     @property
     def is_user(self) -> bool:
@@ -222,6 +226,23 @@ class Principal:
     @property
     def platform_staff(self) -> bool:
         return self.platform_role is not None
+
+    def holds_platform(self, capability: str, organization_id: int | None = None) -> bool:
+        """Has this member of staff been *given* this Command Center capability?
+
+        A platform-wide grant answers for any organization; a grant bound to one
+        customer answers only for that customer. Read lazily and once per
+        principal, so a customer request never pays for it — only staff have
+        grants to load at all.
+        """
+        if self.platform_role is None:
+            return False
+        if self._grants is None:
+            object.__setattr__(self, "_grants", platform_grants(self.user_id or 0))
+        held = self._grants or frozenset()
+        if (capability, None) in held:
+            return True
+        return organization_id is not None and (capability, organization_id) in held
 
     @property
     def personal_owner(self) -> bool:
@@ -539,6 +560,38 @@ def clear_cache() -> None:
 def _platform_role(user_id: int) -> str | None:
     row = fetch_one("SELECT role FROM platform_staff WHERE user_id = %s", [user_id])
     return row["role"] if row else None
+
+
+def platform_grants(user_id: int) -> frozenset[tuple[str, int | None]]:
+    """Which Command Center capabilities this member of staff has been given.
+
+    `(capability, organization_id)`, where a None organization means the grant
+    is platform-wide. The expiry is in the WHERE clause rather than left to a
+    sweeper, for the reason `support/service.py::live_grant` gives: a sweeper
+    that never runs must not be able to extend someone's access.
+
+    Returns nothing when `platform_governance.sql` has not been applied, which
+    refuses every capability that requires a grant. That is the safe direction:
+    a deployment without the table has no Command Center to authorize for.
+    """
+    from Backend.db import table_exists
+
+    if not table_exists("platform_capability_grants"):
+        return frozenset()
+    rows = fetch_all(
+        """
+        SELECT capability, organization_id
+        FROM platform_capability_grants
+        WHERE user_id = %s
+          AND revoked_at IS NULL
+          AND (expires_at IS NULL OR expires_at > NOW())
+        """,
+        [user_id],
+    )
+    return frozenset(
+        (r["capability"], r["organization_id"] if r["organization_id"] is None else int(r["organization_id"]))
+        for r in rows
+    )
 
 
 def _mfa_enabled(user_id: int) -> bool:

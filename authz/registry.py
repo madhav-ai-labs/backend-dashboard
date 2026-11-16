@@ -146,7 +146,11 @@ OWNER_CAPABILITIES: frozenset[str] = frozenset(CAPABILITIES)
 # ---------------------------------------------------------------------------
 # Platform (Madhav.ai team) capabilities
 # ---------------------------------------------------------------------------
-PLATFORM_CAPABILITIES: tuple[str, ...] = (
+#: The original nine. **Never rename one of these.** They are held by live
+#: staff accounts and named in `PLATFORM_ADMIN_CAPABILITIES`, in the Command
+#: Center's permission map and in the compliance register; renaming one
+#: silently removes someone's access.
+_PLATFORM_ORIGINAL: tuple[str, ...] = (
     "platform.corpus.review",     # approve/revert global corpus corrections
     "platform.settings.manage",   # external share durations and limits
     "platform.share.extend",      # extend an external share beyond its original expiry
@@ -158,12 +162,175 @@ PLATFORM_CAPABILITIES: tuple[str, ...] = (
     "platform.retention.manage",   # retention schedules and platform-side purges
 )
 
+#: The Command Center's own capabilities, one per action a member of staff can
+#: take. Granular on purpose: "suspend an account" and "read an account" are
+#: different powers held by different people, and a single
+#: `platform.admin.manage` would hand a support engineer the refund button.
+#:
+#: Shape is `platform.<domain>.<action>`, matching the nine above. Read actions
+#: end `.read`; `platform.admin.view` keeps its older spelling because renaming
+#: it would revoke live access.
+_PLATFORM_COMMAND_CENTRE: tuple[str, ...] = (
+    # -- People ------------------------------------------------------------
+    "platform.users.read",            # the account directory, operational metadata only
+    "platform.users.invite",
+    "platform.users.update",          # the profile metadata staff may correct
+    "platform.users.restrict",        # a limited, reasoned, time-bound restriction
+    "platform.users.suspend",         # a full access restriction
+    "platform.users.reactivate",
+    "platform.users.revoke_sessions",
+
+    # -- Organizations -----------------------------------------------------
+    "platform.orgs.read",
+    "platform.orgs.create",
+    "platform.orgs.update",
+    "platform.orgs.manage_members",
+    "platform.orgs.manage_seats",
+    "platform.orgs.transfer_ownership",
+
+    # -- Who the staff are, and what they may borrow -----------------------
+    "platform.staff.read",            # the internal administrator directory
+    "platform.staff.manage",          # assign and remove platform roles
+    "platform.approvals.decide",      # approve or reject someone else's request
+    "platform.elevation.request",     # ask for a short-lived privilege
+
+    # -- Product and capability registry -----------------------------------
+    "platform.registry.read",
+    "platform.registry.manage",       # products, domains, personas, capability lifecycle
+    "platform.flags.read",
+    "platform.flags.change",
+
+    # -- Commercial. `platform.commercial.manage` already covers the
+    #    catalogue; a refund is separated because it needs two people.
+    "platform.billing.read",
+    "platform.refund.request",
+    "platform.refund.approve",        # never your own, like support.approve
+
+    # -- Operations --------------------------------------------------------
+    "platform.incidents.read",
+    "platform.incidents.manage",
+    "platform.jobs.read",
+    "platform.jobs.retry",
+    "platform.cases.read",            # support cases and internal tasks
+    "platform.cases.manage",
+
+    # -- AI operations -----------------------------------------------------
+    "platform.ai.read",
+    "platform.ai.change",             # models, routing policy, fallbacks
+
+    # -- Metering ----------------------------------------------------------
+    "platform.usage.read",
+
+    # -- Trust and governance ----------------------------------------------
+    "platform.privacy.read",
+    "platform.privacy.manage",
+    "platform.security.read",
+    "platform.security.restrict",
+    "platform.audit.read",
+    "platform.audit.export",          # taking audit out is itself audited
+
+    # -- Communications ----------------------------------------------------
+    "platform.comms.read",
+    "platform.comms.send",
+
+    # -- Automation --------------------------------------------------------
+    "platform.automation.read",
+    "platform.automation.manage",
+    "platform.automation.run",
+
+    # -- Integrations ------------------------------------------------------
+    "platform.integrations.read",
+    "platform.integrations.manage",
+
+    # -- Continuity --------------------------------------------------------
+    "platform.backups.read",
+    "platform.backups.verify",
+)
+
+PLATFORM_CAPABILITIES: tuple[str, ...] = _PLATFORM_ORIGINAL + _PLATFORM_COMMAND_CENTRE
+
+#: Capabilities that need an explicit grant row, not just a platform role.
+#:
+#: This exists because of a measured mistake. `engine.authorize_capability`
+#: grants a platform capability on *role alone*: `staff` gets every read,
+#: `admin` gets everything. With nine capabilities that was a defensible
+#: shorthand. The moment the vocabulary grew to fifty-seven it stopped being
+#: one — adding the keys alone handed 48 new powers to every existing admin
+#: and 19 to every existing staff account, including suspending accounts and
+#: approving refunds. Nobody granted those. That is the opposite of
+#: least privilege.
+#:
+#: So the nine originals keep working exactly as they do today — role is
+#: enough, and no live account loses anything — while every Command Center
+#: capability additionally requires a row in `platform_capability_grants`
+#: saying who gave it and why.
+#:
+#: With the table absent the grant set is empty, so these capabilities are
+#: refused. That is deliberate: unavailable authorization state fails closed
+#: for privileged actions, and a deployment that has not applied
+#: `platform_governance.sql` has no Command Center to authorize for.
+PLATFORM_GRANTED_CAPABILITIES: frozenset[str] = frozenset(_PLATFORM_COMMAND_CENTRE)
+
+#: Capability → its domain, the middle segment of the key. Useful for
+#: filtering and for grouping a permission *editor*, where one row per
+#: capability is the point.
+#:
+#: Not a navigation structure: there are 29 domains across 57 keys, and the
+#: Command Center's menu has about eleven sections. The menu is declared on the
+#: frontend in `lib/command-center-data.ts`, where each section names the
+#: capabilities it needs — so a page cannot exist without a declared
+#: permission, and the server stays the only thing that enforces one.
+PLATFORM_CAPABILITY_DOMAINS: dict[str, str] = {
+    c: c.split(".")[1] for c in PLATFORM_CAPABILITIES
+}
+
 #: Platform capabilities that change something, so they need the `admin`
 #: platform role rather than `staff`. Reading diagnostics is for staff;
 #: editing prices, provisioning customers and approving support access is not.
-PLATFORM_ADMIN_CAPABILITIES: frozenset[str] = frozenset({
-    "platform.settings.manage", "platform.commercial.manage", "platform.provisioning.run",
-    "platform.support.approve", "platform.retention.manage",
+#:
+#: Every capability that is not a read belongs here, computed rather than
+#: listed: a new mutating capability that someone forgot to add to a hand-kept
+#: set would be available to every member of staff, which is the wrong way for
+#: that mistake to fail. The original five are named explicitly because their
+#: spellings predate the `.read` convention.
+_PLATFORM_READS: frozenset[str] = frozenset(
+    {"platform.admin.view", "platform.support.request", "platform.elevation.request"}
+    | {c for c in _PLATFORM_COMMAND_CENTRE if c.endswith(".read")}
+)
+
+#: The two original capabilities a member of staff holds that are *not* reads.
+#: They are named here rather than computed because the computation would
+#: promote them to admin, and promoting a capability revokes it from everyone
+#: holding the `staff` role — a silent removal of live access. Reviewing a
+#: corpus correction and extending a share are both staff work today and stay
+#: staff work.
+_PLATFORM_STAFF_LEGACY: frozenset[str] = frozenset({
+    "platform.corpus.review", "platform.share.extend",
+})
+
+PLATFORM_ADMIN_CAPABILITIES: frozenset[str] = frozenset(
+    c for c in PLATFORM_CAPABILITIES
+    if c not in _PLATFORM_READS and c not in _PLATFORM_STAFF_LEGACY
+)
+
+#: Actions where the platform role is not enough on its own: the caller must
+#: have proved who they are again, moments ago. Mirrors the step-up already
+#: required to request support access.
+PLATFORM_STEP_UP: frozenset[str] = frozenset({
+    "platform.users.suspend", "platform.users.restrict", "platform.users.revoke_sessions",
+    "platform.orgs.transfer_ownership", "platform.staff.manage", "platform.refund.approve",
+    "platform.ai.change", "platform.security.restrict", "platform.privacy.manage",
+    "platform.audit.export", "platform.backups.verify", "platform.integrations.manage",
+    "platform.automation.run",
+})
+
+#: Actions a second, different person must approve before they take effect.
+#: `platform.support.approve` and `platform.refund.approve` are the deciding
+#: half of such a pair, so they are not themselves in it.
+PLATFORM_NEEDS_APPROVAL: frozenset[str] = frozenset({
+    "platform.users.suspend", "platform.orgs.transfer_ownership", "platform.staff.manage",
+    "platform.refund.request", "platform.privacy.manage", "platform.ai.change",
+    "platform.backups.verify", "platform.automation.run",
 })
 
 # ---------------------------------------------------------------------------

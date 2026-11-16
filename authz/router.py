@@ -180,6 +180,19 @@ def capabilities(matter_uid: str | None = Query(default=None),
         "platform_staff": p.platform_staff,
         "platform_mfa_required": p.platform_staff and engine.staff_mfa_missing(p),
         "capabilities": [c for c in registry.CAPABILITIES if engine.authorize_capability(p, c).allowed],
+        # The same question asked of the staff vocabulary. Without this the
+        # Command Center knows only *that* someone is staff, not what they may
+        # do, so it cannot hide a control it would be refused — and a nav item
+        # that 403s on click is worse than one that was never drawn. This is
+        # presentation only: every route still authorizes on the server.
+        "platform_capabilities": (
+            [c for c in registry.PLATFORM_CAPABILITIES if engine.authorize_capability(p, c).allowed]
+            if p.platform_staff else []
+        ),
+        # Capability → its domain, so a permission editor can group its rows
+        # from the server's own vocabulary rather than a second copy that
+        # drifts. The menu's own sections are declared on the frontend.
+        "platform_domains": registry.PLATFORM_CAPABILITY_DOMAINS if p.platform_staff else {},
         "work_scope": "personal" if p.personal_owner else ((snap.rules.get("matter_scope") if snap else None) or "none"),
         "features": feature_verbs(p, None),
     }

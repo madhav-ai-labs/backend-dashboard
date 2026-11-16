@@ -539,6 +539,18 @@ def authorize_capability(principal: Principal, capability: str) -> Decision:
             return _deny(capability, "PLATFORM_STAFF_REQUIRED", None, trace)
         if staff_mfa_missing(principal):
             return _deny(capability, "MFA_REQUIRED", None, trace)
+        # A Command Center capability needs more than a role: somebody has to
+        # have given it, by name, with a reason. The nine older capabilities
+        # are not in this set and so keep answering to the role alone, which is
+        # what keeps every live staff account working exactly as before.
+        #
+        # Without this, widening the vocabulary widens everyone's power: adding
+        # the keys alone handed 48 of them to every existing admin, including
+        # suspending an account and approving a refund.
+        if capability in registry.PLATFORM_GRANTED_CAPABILITIES:
+            org_id = principal.context.id if principal.context else None
+            if not principal.holds_platform(capability, org_id):
+                return _deny(capability, "PLATFORM_GRANT_REQUIRED", None, trace)
         return _allow(capability, f"platform:{principal.platform_role}", None, trace)
     if capability not in registry.CAPABILITIES:
         return _deny(capability, "ACTION_NOT_PERMITTED", None, trace)
