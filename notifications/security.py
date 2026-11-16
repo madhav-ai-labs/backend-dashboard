@@ -58,6 +58,23 @@ KINDS: dict[str, tuple[str, str, str]] = {
                           "Material in this workspace is now preserved and cannot be deleted."),
     "legal_hold_released": ("security", "A legal hold was released",
                             "The preservation requirement on that material has been lifted."),
+    # Three things the Madhav.ai staff can do to an account that its owner did
+    # not ask for. Each one is told to the person it happened to, because an
+    # account that stops working without explanation is indistinguishable from
+    # an outage — and because an action taken on somebody's account that they
+    # are never told about is not an action anybody should be able to take.
+    "account_suspended": ("security", "Your account has been suspended",
+                          "You cannot sign in while it is suspended. Nothing has been deleted and your "
+                          "work is unchanged. Contact support if you believe this is a mistake."),
+    "account_reactivated": ("security", "Your account has been reactivated",
+                            "You can sign in again. Nothing in your work changed while it was "
+                            "suspended."),
+    "sessions_revoked": ("security", "You were signed out everywhere",
+                         "Every signed-in device was signed out. You can sign in again now. If this "
+                         "was not expected, change your password."),
+    "ownership_transferred": ("security", "This workspace has a new owner",
+                              "Who administers this workspace has changed. Its matters, documents and "
+                              "audit history are unchanged."),
     "password_changed": ("security", "Your password was changed",
                          "Other sessions were signed out. If this was not you, reset it and contact support."),
     "two_factor_enabled": ("security", "Two-factor sign-in was turned on",
@@ -67,6 +84,9 @@ KINDS: dict[str, tuple[str, str, str]] = {
                             "change your password and turn it back on."),
     "api_key_created": ("security", "A service credential was created",
                         "A credential that can act on this workspace was issued."),
+    "refund_issued": ("billing", "A refund has been issued",
+                      "The money is on its way back by the route it was paid. How long it takes to "
+                      "appear is up to the bank."),
     "plan_changed": ("billing", "Your plan changed",
                      "What this workspace includes has changed."),
     "payment_failed": ("billing", "A payment failed",

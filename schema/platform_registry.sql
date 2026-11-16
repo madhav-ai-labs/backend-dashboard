@@ -334,9 +334,23 @@ CREATE TABLE IF NOT EXISTS feature_flag_events (
 );
 CREATE INDEX IF NOT EXISTS feature_flag_events_flag_idx ON feature_flag_events (flag_id, id DESC);
 
+-- Append-only, except when the flag itself goes away.
+--
+-- A trigger that refused every DELETE would make its own parent undeletable:
+-- `ON DELETE CASCADE` is implemented as a delete against the child, so the
+-- cascade would meet the trigger and a flag with any history could never be
+-- removed. During a cascade the parent row is already gone when the child
+-- delete runs, so the EXISTS below is false; a hand-written DELETE of one event
+-- finds the flag and is refused.
 CREATE OR REPLACE FUNCTION fn_feature_flag_events_immutable() RETURNS TRIGGER AS $fn$
 BEGIN
-    RAISE EXCEPTION 'feature_flag_events is append-only';
+    IF TG_OP = 'UPDATE' THEN
+        RAISE EXCEPTION 'feature_flag_events is append-only';
+    END IF;
+    IF EXISTS (SELECT 1 FROM feature_flags WHERE id = OLD.flag_id) THEN
+        RAISE EXCEPTION 'a flag''s history cannot be removed while the flag exists';
+    END IF;
+    RETURN OLD;
 END;
 $fn$ LANGUAGE plpgsql;
 

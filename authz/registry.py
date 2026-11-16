@@ -186,6 +186,10 @@ _PLATFORM_COMMAND_CENTRE: tuple[str, ...] = (
     "platform.orgs.update",
     "platform.orgs.manage_members",
     "platform.orgs.manage_seats",
+    # Suspending, archiving or terminating a customer's workspace. Separate
+    # from `platform.orgs.update`, which corrects a name: one of them is a
+    # typo and the other stops a firm working.
+    "platform.orgs.lifecycle",
     "platform.orgs.transfer_ownership",
 
     # -- Who the staff are, and what they may borrow -----------------------
@@ -211,13 +215,17 @@ _PLATFORM_COMMAND_CENTRE: tuple[str, ...] = (
     "platform.billing.read",
     "platform.refund.request",
     "platform.refund.approve",        # never your own, like support.approve
+    # Giving a workspace free access for a while. Separate from
+    # `platform.commercial.manage`, which is the price list: one of them
+    # publishes what things cost and the other decides somebody will not pay it.
+    "platform.grants.manage",
 
     # -- Operations --------------------------------------------------------
     "platform.incidents.read",
     "platform.incidents.manage",
     "platform.jobs.read",
     "platform.jobs.retry",
-    "platform.cases.read",            # support cases and internal tasks
+    "platform.cases.read",            # support cases
     "platform.cases.manage",
 
     # -- AI operations -----------------------------------------------------
@@ -324,20 +332,52 @@ PLATFORM_ADMIN_CAPABILITIES: frozenset[str] = frozenset(
 #: required to request support access.
 PLATFORM_STEP_UP: frozenset[str] = frozenset({
     "platform.users.suspend", "platform.users.restrict", "platform.users.revoke_sessions",
-    "platform.orgs.transfer_ownership", "platform.staff.manage", "platform.refund.approve",
+    "platform.orgs.transfer_ownership", "platform.orgs.lifecycle",
+    "platform.staff.manage", "platform.refund.approve", "platform.grants.manage",
     "platform.ai.change", "platform.security.restrict", "platform.privacy.manage",
     "platform.audit.export", "platform.backups.verify", "platform.integrations.manage",
     "platform.automation.run",
 })
 
-#: Actions a second, different person must approve before they take effect.
-#: `platform.support.approve` and `platform.refund.approve` are the deciding
-#: half of such a pair, so they are not themselves in it.
+#: Actions a second, different person must approve through
+#: `governance/approvals.py` before they take effect.
+#:
+#: **Three capabilities here need a second person and are deliberately absent,
+#: because they are one half of a pair that already has one.**
+#: `platform.support.request` is answered by `platform.support.approve` and
+#: recorded in `support_grants`; `platform.refund.request` is answered by
+#: `platform.refund.approve` and recorded in `billing_refunds`. Each of those
+#: tables enforces the same no-self-decision rule three ways — in Python, in the
+#: UPDATE's WHERE clause and in a table CHECK — and carries the domain facts a
+#: generic approval payload could not: which payment, how much, how much is
+#: left on it. Routing them through the generic engine as well would mean an
+#: approval request to create an approval request.
+#:
+#: `platform.refund.request` was listed here when the vocabulary was written
+#: ahead of its implementation, and `platform.support.request` was not. Removing
+#: it makes the two consistent and takes nothing away: a refund still cannot
+#: execute without a second, different person.
 PLATFORM_NEEDS_APPROVAL: frozenset[str] = frozenset({
-    "platform.users.suspend", "platform.orgs.transfer_ownership", "platform.staff.manage",
-    "platform.refund.request", "platform.privacy.manage", "platform.ai.change",
+    # `platform.users.restrict` is deliberately **not** here. It suspends one
+    # membership; suspending the whole account is what needs two people. Making
+    # the narrower action the cheaper one is the point: if both needed an
+    # approval, the quickest way to deal with a problem in one firm would be to
+    # suspend the person's entire account, which is the wrong tool.
+    "platform.users.suspend",
+    "platform.orgs.transfer_ownership", "platform.orgs.lifecycle", "platform.staff.manage",
+    "platform.privacy.manage", "platform.ai.change",
     "platform.backups.verify", "platform.automation.run",
 })
+
+#: Capabilities that need a second, different person through a mechanism of
+#: their own rather than through `governance/approvals.py`. Named so the
+#: permission map and the Command Center can say "two people" about them
+#: truthfully, and so a reader of `PLATFORM_NEEDS_APPROVAL` does not conclude
+#: that these need only one.
+PLATFORM_OWN_PAIR: dict[str, str] = {
+    "platform.support.request": "support_grants, decided by platform.support.approve",
+    "platform.refund.request": "billing_refunds, decided by platform.refund.approve",
+}
 
 # ---------------------------------------------------------------------------
 # Allowances — the entitlement axis

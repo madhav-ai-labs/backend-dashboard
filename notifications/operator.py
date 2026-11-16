@@ -66,6 +66,9 @@ KINDS: dict[str, tuple[str, str]] = {
                      "A number of jobs have failed in a short window."),
     "payment_exception": ("A payment needs reconciling",
                           "A provider event and our own record disagree."),
+    "refund_requested": ("A refund is waiting for a second person",
+                         "Somebody has asked for money to be returned. It cannot be approved by "
+                         "whoever asked."),
     "seat_capacity": ("An organization is at its seat limit",
                       "Further activations in that workspace will be refused."),
     "backup_overdue": ("A backup is overdue",
