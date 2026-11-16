@@ -1637,8 +1637,12 @@ removed, but would not survive being pasted into another document.
 - **Integrations and service credentials.** The `integrations` and `api_access` allowances exist as
   names. There is no connection or credential table and no provider.
 - **Enterprise data import.** Provisioning records that an import was requested and imports nothing.
-- **Court-specific format profiles and a filing specification** for drafts. There is one generic
-  format profile, and it reports low confidence.
+- **Court-specific format profiles and a filing specification** for drafts. A court's own prescribed
+  format is still unverified, so every resolution reports low confidence and carries
+  `NO_COURT_FORMAT_WARNING`. What *does* exist now is the rest of the ladder: the generic Indian
+  profile, a profile per document type, and a firm's own template read out of an uploaded `.docx`
+  (see "One document, one format"). None of those is a court speaking, and each says so — a firm's
+  template is `professional_precedent`, not a prescribed format.
 - **Interrupting SQL in flight.** A Stop lands at the next phase boundary; the statement timeout
   bounds a runaway query.
 - **Treating a dropped connection as a cancel.** A view may disconnect while its job commits.

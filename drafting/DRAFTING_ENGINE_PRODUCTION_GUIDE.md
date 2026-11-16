@@ -19,6 +19,12 @@ Around them: `drafting_router.py` (routes and generation), `template_matcher.py`
 `draft_type`), `content.py` (the canonical-HTML rule), `analyzer.py` (rules-based review),
 `review.py` (model review), `refine.py` (measured edits), `pdf_export.py`.
 
+And `docmodel/`, the document engine the Word interface runs on: `geometry.py` (twips, page sizes),
+`profile.py` (the five-rung format ladder and its per-leaf provenance), `numbering.py` (clause
+numbers, computed rather than typed), `docx_import.py`, `docx_export.py` and `authorities.py`.
+`Backend/README.md` section "One document, one format" is the account of it; this guide covers
+generation, and that one covers presentation.
+
 Two rules run through all of it:
 
 - **Nothing edits a draft after generation.** Problems are reported in the response and shown in
@@ -206,7 +212,14 @@ specification.
 | `POST /drafting/review/stream` | Model review, streamed finding by finding. A finding without a usable replacement or a quoted passage that exists in the draft is discarded. |
 | `POST /drafting/refine`, `POST /drafting/refine/stream` | Apply an instruction to a draft. |
 | `POST /drafting/export-pdf` | Render a PDF. Answers with a soft failure when WeasyPrint is not installed. |
-| `GET /artifacts/{uid}/export/{fmt}` | Markdown, text or DOCX, projected from the stored HTML |
+| `GET /artifacts/{uid}/export/{fmt}` | Markdown, text or DOCX, projected from the stored HTML. For `docx`, `?fidelity=auto\|house\|original` chooses whether to patch the package the draft was imported from or build a fresh one from the format profile; the route taken comes back in `X-Madhav-Fidelity`. |
+| `POST /artifacts/import-docx` | Open a Word file into a draft: its body becomes canonical HTML, its page setup becomes a profile, and everything that could not be modelled is reported rather than dropped. |
+| `GET`, `PUT /artifacts/{uid}/format` | The document's resolved formatting, and its own overrides. |
+| `GET /artifacts/{uid}/authorities` | The table of authorities, read out of the draft's own text. |
+| `/format-profiles/…` | The format ladder: the vocabulary, a resolution, and a firm's templates uploaded as `.docx`. |
+
+Each of those has a matter mirror under `/casespace/{uid}/drafts/…`, because the Word engine runs in
+both drafting modes and neither is a special case of the other.
 | `PATCH /artifacts/{uid}` | Save an edit. Send the `content_version` the editor loaded as `base_version`; if someone else has saved since, the answer is `409 edit_conflict` and nothing is overwritten. |
 | `GET /artifacts/{uid}/versions`, `POST /artifacts/{uid}/revert` | Restore points. A revert snapshots the current state first, so it can itself be undone. |
 | `GET /drafting/templates`, `GET /drafting/templates/{key}` | The registry |
