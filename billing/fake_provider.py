@@ -25,6 +25,7 @@ from Backend.billing.provider import (
     FAKE_WEBHOOK_SECRET,
     ProviderError,
     ProviderPayment,
+    ProviderRefund,
     ProviderSubscription,
 )
 from Backend.config import get_settings
@@ -121,6 +122,48 @@ class FakeProvider:
             raise ProviderError(f"Unknown payment {provider_payment_id}", retryable=False, status=404)
         return ProviderPayment(row["id"], row["status"], int(row["amount_paise"]), row.get("currency", "INR"),
                                row.get("invoice_id"), dict(row))
+
+    def refund_payment(self, provider_payment_id: str, *, amount_paise: int,
+                       idempotency_key: str, notes: dict[str, Any]) -> ProviderRefund:
+        return _refund_impl(provider_payment_id, amount_paise=amount_paise,
+                            idempotency_key=idempotency_key, notes=notes)
+
+
+def _refund_impl(provider_payment_id: str, *, amount_paise: int, idempotency_key: str,
+                 notes: dict[str, Any]) -> ProviderRefund:
+    """Return money, the way the real one does — including refusing to.
+
+    Not a stub that always succeeds. It holds the captured amount and what has
+    already been returned, so asking for more than is left is refused here as it
+    would be by Razorpay, and the same idempotency key twice returns the *same*
+    refund rather than a second one.
+    """
+    _maybe_fail()
+    with _lock:
+        payment = _payments.get(provider_payment_id)
+        if payment is None:
+            raise ProviderError(f"Unknown payment {provider_payment_id}", retryable=False, status=404)
+        if payment.get("status") not in ("captured", "refunded"):
+            raise ProviderError("Only a captured payment can be refunded.", retryable=False, status=400)
+        existing = payment.setdefault("refunds", {})
+        if idempotency_key in existing:
+            # The same request again. One refund, not two — which is the whole
+            # purpose of carrying the key.
+            held = existing[idempotency_key]
+            return ProviderRefund(held["id"], held["status"], int(held["amount_paise"]),
+                                  payment.get("currency", "INR"), dict(held))
+        returned = sum(int(r["amount_paise"]) for r in existing.values())
+        if amount_paise > int(payment["amount_paise"]) - returned:
+            raise ProviderError("That is more than is left on the payment.", retryable=False,
+                                status=400)
+        refund_id = f"rfnd_test_{_digest(provider_payment_id, idempotency_key)}"
+        row = {"id": refund_id, "status": "processed", "amount_paise": int(amount_paise),
+               "payment_id": provider_payment_id, "notes": dict(notes)}
+        existing[idempotency_key] = row
+        if returned + amount_paise >= int(payment["amount_paise"]):
+            payment["status"] = "refunded"
+    return ProviderRefund(refund_id, "processed", int(amount_paise),
+                          payment.get("currency", "INR"), dict(row))
 
 
 def _as_subscription(row: dict[str, Any]) -> ProviderSubscription:

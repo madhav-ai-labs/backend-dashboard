@@ -56,6 +56,21 @@ class ProviderPayment:
     raw: dict[str, Any] = field(default_factory=dict)
 
 
+@dataclass
+class ProviderRefund:
+    """What a provider tells us about a refund it was asked to make.
+
+    `status` is the provider's own word, mapped by `commercial/refunds.py`:
+    anything it does not recognise leaves the refund in `processing` for a
+    person to resolve rather than being guessed into success or failure.
+    """
+    id: str
+    status: str
+    amount_paise: int
+    currency: str = "INR"
+    raw: dict[str, Any] = field(default_factory=dict)
+
+
 class PaymentProvider(Protocol):
     name: str
     mode: str
@@ -74,6 +89,17 @@ class PaymentProvider(Protocol):
         ...
 
     def fetch_payment(self, provider_payment_id: str) -> ProviderPayment:
+        ...
+
+    def refund_payment(self, provider_payment_id: str, *, amount_paise: int,
+                       idempotency_key: str, notes: dict[str, Any]) -> ProviderRefund:
+        """Return money for a captured payment.
+
+        The only outward money movement in this system. `idempotency_key` is
+        the refund record's own, stamped when it was requested, so a retry of a
+        call whose answer was lost asks for the same refund rather than a second
+        one.
+        """
         ...
 
 

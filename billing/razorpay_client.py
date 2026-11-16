@@ -21,7 +21,8 @@ from typing import Any
 
 import httpx
 
-from Backend.billing.provider import ProviderError, ProviderPayment, ProviderSubscription
+from Backend.billing.provider import (ProviderError, ProviderPayment, ProviderRefund,
+                                      ProviderSubscription)
 from Backend.config import get_settings
 
 log = logging.getLogger("madhav.billing.razorpay")
@@ -55,11 +56,12 @@ class RazorpayProvider:
 
     # -- plumbing -----------------------------------------------------------
 
-    def _request(self, method: str, path: str, *, json_body: dict[str, Any] | None = None) -> dict[str, Any]:
+    def _request(self, method: str, path: str, *, json_body: dict[str, Any] | None = None,
+                 headers: dict[str, str] | None = None) -> dict[str, Any]:
         url = f"{self._base}{path}"
         try:
             with httpx.Client(timeout=self._timeout) as client:
-                response = client.request(method, url, json=json_body,
+                response = client.request(method, url, json=json_body, headers=headers or None,
                                           auth=(self._key_id or "", self._key_secret or ""))
         except httpx.TimeoutException as exc:
             raise ProviderError("The payment provider did not respond in time.", retryable=True) from exc
@@ -95,6 +97,26 @@ class RazorpayProvider:
         row = self._request("GET", f"/payments/{provider_payment_id}")
         return ProviderPayment(str(row.get("id")), str(row.get("status")), int(row.get("amount") or 0),
                                str(row.get("currency") or "INR"), row.get("invoice_id"), row)
+
+    def refund_payment(self, provider_payment_id: str, *, amount_paise: int,
+                       idempotency_key: str, notes: dict[str, Any]) -> ProviderRefund:
+        """Return money for a captured payment.
+
+        `speed: normal` deliberately, not `optimum`: an instant refund costs
+        more and the difference is invisible to the customer, who is told the
+        money is on its way either way.
+
+        The idempotency key is sent as a note as well as a header. Razorpay
+        honours the header; the note means that if the header is ever dropped by
+        something in between, the key is still visible on the refund in their
+        dashboard and a duplicate can be recognised by a person.
+        """
+        body = {"amount": int(amount_paise), "speed": "normal",
+                "notes": {**notes, "idempotency_key": idempotency_key}}
+        row = self._request("POST", f"/payments/{provider_payment_id}/refund", json_body=body,
+                            headers={"X-Payment-Idempotency-Key": idempotency_key})
+        return ProviderRefund(str(row.get("id")), str(row.get("status")),
+                              int(row.get("amount") or 0), str(row.get("currency") or "INR"), row)
 
     @staticmethod
     def _subscription(row: dict[str, Any]) -> ProviderSubscription:
