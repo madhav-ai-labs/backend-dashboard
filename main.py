@@ -48,7 +48,14 @@ from Backend.support.router import router as support_router
 from Backend.support.service import SupportError
 from Backend.authz.entitlements import LimitReached
 from Backend.authz.guard import AccessDenied
+from Backend.commercial.grants import GrantError
+from Backend.commercial.refunds import RefundError
+from Backend.commercial.router import router as commercial_router
+from Backend.directory import DirectoryError
+from Backend.directory.router import router as directory_router
 from Backend.governance.approvals import ApprovalError, ApprovalRequired
+from Backend.operations import OperationsError
+from Backend.operations.router import router as operations_router
 from Backend.product.flags import FlagError
 from Backend.product.router import router as product_router, public_router as registry_router
 from Backend.product.service import RegistryError
@@ -216,6 +223,16 @@ app.include_router(provisioning_router)
 # /platform prefix, so that prefix stays wholly internal.
 app.include_router(product_router)
 app.include_router(registry_router)
+# People and organizations, as the staff see them: accounts, memberships,
+# seats, lifecycle and classification. Reads no customer work, which
+# `authz_leakage_check` enforces by reading the source.
+app.include_router(directory_router)
+# The commercial record, and the two decisions that move value: a refund, which
+# needs two people, and complimentary access, which is always bounded.
+app.include_router(commercial_router)
+# Operations: what is failing across every tenant, incidents and support
+# cases. Shapes only — never a payload, a result or an error's own words.
+app.include_router(operations_router)
 # Support access: staff-only, two-person, and refused every resource action.
 app.include_router(support_router)
 # Retention, deletion and legal hold: a data lifecycle of its own, never
@@ -387,6 +404,26 @@ async def registry_error(_: Request, err: RegistryError):
 
 @app.exception_handler(FlagError)
 async def flag_error(_: Request, err: FlagError):
+    return _error(err.status, err.code, err.message)
+
+
+@app.exception_handler(DirectoryError)
+async def directory_error(_: Request, err: DirectoryError):
+    return _error(err.status, err.code, err.message)
+
+
+@app.exception_handler(RefundError)
+async def refund_error(_: Request, err: RefundError):
+    return _error(err.status, err.code, err.message)
+
+
+@app.exception_handler(GrantError)
+async def grant_error(_: Request, err: GrantError):
+    return _error(err.status, err.code, err.message)
+
+
+@app.exception_handler(OperationsError)
+async def operations_error(_: Request, err: OperationsError):
     return _error(err.status, err.code, err.message)
 
 

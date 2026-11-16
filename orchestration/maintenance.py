@@ -225,6 +225,34 @@ def _registry_converge() -> dict[str, Any]:
     return out
 
 
+def _complimentary_lapse() -> dict[str, Any]:
+    """End complimentary grants whose date has passed, and put the plans back.
+
+    **The one step in the Command Center that has to run for a rule to take
+    effect**, and it is worth knowing why. An entitlement is materialised — the
+    engine reads `org_entitlements` on every request — so when free access ends
+    something must write the previous plan back. The alternative, looking a
+    grant up on the authorization path, would put a commercial table between
+    every request and its answer.
+
+    So this one fails open commercially: a grant that has lapsed but has not
+    been swept leaves a customer with access they are no longer entitled to,
+    which costs money and nothing else. `commercial/grants.py::overdue` reports
+    exactly that state, so it is visible rather than silent. Running it twice is
+    harmless and running it late is the only cost: each grant is claimed by a
+    compare-and-set, and the restore is a compare-and-set on the entitlement
+    version — so a customer who bought a plan during their free month is not
+    downgraded.
+    """
+    from Backend.commercial import grants
+    from Backend.db import db_cursor
+
+    if not grants.available():
+        return {"skipped": "not_installed"}
+    with db_cursor(commit=True) as cur:
+        return grants.lapse_due(cur)
+
+
 STEPS: tuple[tuple[str, Callable[[], dict[str, Any]]], ...] = (
     ("deletions", _due_deletions),
     # After the items: an account's own content is removed by the walk above
@@ -236,6 +264,7 @@ STEPS: tuple[tuple[str, Callable[[], dict[str, Any]]], ...] = (
     ("exports", _expired_exports),
     ("governance", _governance_expiry),
     ("registry", _registry_converge),
+    ("complimentary", _complimentary_lapse),
     ("job_records", prune_job_records),
     ("search_events", prune_search_events),
     ("outbound_messages", prune_outbound_messages),

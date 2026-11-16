@@ -1562,6 +1562,83 @@
    "client_confidential": false,
    "retention": "Kept.",
    "deletion": "Append-only by trigger. A rollback is a new version, never an erasure."
+  },
+  {
+   "store": "billing_refunds",
+   "kind": "table",
+   "owner": "this service (Backend/schema)",
+   "category": "commercial",
+   "purpose": "A request to return money and what became of it: which payment, how much in paise, the stated reason, who asked, who agreed, and the provider's own refund reference. No card, bank or payment-instrument detail — the provider holds those and this never asks for them.",
+   "personal_data": true,
+   "client_confidential": false,
+   "retention": "Kept. A record of money returned is a financial record, and the people who read it later were not in the room.",
+   "deletion": "Cascades when the organization is removed. The fields that decide the money are frozen against edits by trigger, so a refund cannot be rewritten while it exists."
+  },
+  {
+   "store": "billing_refund_events",
+   "kind": "table",
+   "owner": "this service (Backend/schema)",
+   "category": "commercial",
+   "purpose": "Each step of one refund: asked, approved or rejected, sent, and what the provider said.",
+   "personal_data": true,
+   "client_confidential": false,
+   "retention": "Kept with its refund.",
+   "deletion": "Append-only by trigger while the refund exists, and removed with it when the organization is erased. The tamper-evident record of the same steps is audit_events, which keeps its own rows either way."
+  },
+  {
+   "store": "complimentary_grants",
+   "kind": "table",
+   "owner": "this service (Backend/schema)",
+   "category": "commercial",
+   "purpose": "Free access granted deliberately: which workspace, which plan, why, by whom, until when, and which plan to put back when it ends.",
+   "personal_data": true,
+   "client_confidential": false,
+   "retention": "Kept after it ends — what a workspace was given, and when, is the record.",
+   "deletion": "Cascades when the organization is removed. What the grant covers is frozen against edits by trigger: a grant is revoked and granted again rather than amended, so there are two decisions on the record."
+  },
+  {
+   "store": "incidents",
+   "kind": "table",
+   "owner": "this service (Backend/schema)",
+   "category": "operational",
+   "purpose": "A service problem: title, severity, status, which dependencies or operations were affected, whether customers could tell, and the closing summary. Names dependencies, operations and organizations — never a matter, a document or anything written in one.",
+   "personal_data": true,
+   "client_confidential": false,
+   "retention": "Kept. An incident record is what the review is written from, and reviews are read years later.",
+   "deletion": "Removed only deliberately. Nothing cascades into it from a customer's records, because it holds none."
+  },
+  {
+   "store": "incident_events",
+   "kind": "table",
+   "owner": "this service (Backend/schema)",
+   "category": "operational",
+   "purpose": "The timeline of one incident: what changed, when, and who did it.",
+   "personal_data": true,
+   "client_confidential": false,
+   "retention": "Kept with its incident.",
+   "deletion": "Append-only by trigger while the incident exists, and removed with it. The same steps are also in audit_events, which is hash-chained."
+  },
+  {
+   "store": "support_cases",
+   "kind": "table",
+   "owner": "this service (Backend/schema)",
+   "category": "support",
+   "purpose": "Somebody asked for help: which organization, who reported it, the subject, status, priority, the incident it turned out to be about, and the support grant that was needed to look into it. Staff-authored operational text; nothing in this service copies a matter, document or client into it.",
+   "personal_data": true,
+   "client_confidential": false,
+   "retention": "Kept after it is resolved — what was asked and what was done is the record.",
+   "deletion": "The organization link is set to NULL when an organization is removed, so the case survives as an operational record without naming a workspace that no longer exists."
+  },
+  {
+   "store": "support_case_notes",
+   "kind": "table",
+   "owner": "this service (Backend/schema)",
+   "category": "support",
+   "purpose": "The notes on one case, and the state changes. Staff-authored; the line recording that a support grant was used is one of these.",
+   "personal_data": true,
+   "client_confidential": false,
+   "retention": "Kept with its case.",
+   "deletion": "Append-only by trigger while the case exists, and removed with it."
   }
  ]
 }

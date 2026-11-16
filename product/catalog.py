@@ -582,6 +582,29 @@ CAPABILITIES: tuple[Capability, ...] = (
              "changes only when a signed webhook arrives.",
     ),
     Capability(
+        "commercial.refunds", "Refunds", "commercial",
+        "Returning money, asked for by one person and approved by another.",
+        evidence=(module("Backend.commercial.refunds"), table("billing_refunds")),
+        depends_on=("commercial.payments",), domains=("legal", "education"),
+        note="Needs schema/platform_commercial.sql. The money itself moves through whichever "
+             "provider is configured, so on a deployment running the development provider a "
+             "refund is recorded in test mode and says so on every row.",
+    ),
+    Capability(
+        "commercial.complimentary_grants", "Complimentary access", "commercial",
+        "Free access to a plan for a bounded period, with the previous plan restored when it ends.",
+        evidence=(module("Backend.commercial.grants"), table("complimentary_grants")),
+        depends_on=("commercial.plans",), domains=("legal", "education"),
+        note="Needs schema/platform_commercial.sql.",
+    ),
+    Capability(
+        "commercial.reconciliation", "Provider reconciliation", "commercial",
+        "Re-reading every live subscription from the provider and applying the difference through "
+        "the same path the webhook uses.",
+        evidence=(module("Backend.billing.reconcile"), table("billing_events")),
+        depends_on=("commercial.subscriptions",), domains=("legal", "education"),
+    ),
+    Capability(
         "commercial.seats", "Seats", "commercial",
         "Transactional seat counting, with pending invitations holding a seat.",
         evidence=(module("Backend.authz.seats"),), domains=("legal", "education"),
@@ -603,6 +626,50 @@ CAPABILITIES: tuple[Capability, ...] = (
         domains=("legal", "education", "corporate", "ca"),
         note="Needs schema/platform_governance.sql. Until it is applied the Command Center's "
              "capabilities are refused, which is the safe direction.",
+    ),
+    Capability(
+        "platform.directory", "People and organizations", "command_center",
+        "The staff directory of accounts and workspaces, and the account, membership, seat, "
+        "classification and lifecycle actions on them.",
+        evidence=(module("Backend.directory.people"), module("Backend.directory.orgs"),
+                  module("Backend.governance.sensitive")),
+        depends_on=("platform.governance",),
+        domains=("legal", "education", "corporate", "ca"),
+        note="The account and membership actions work without the governance schema — they are "
+             "enforced by the engine's own account and membership checks — but step-up and approval "
+             "cannot be recorded until it is applied, and the capabilities themselves are refused "
+             "without a grant.",
+    ),
+    Capability(
+        "platform.operations", "Operations", "command_center",
+        "What is failing across every tenant, incidents from noticing to resolved, and support "
+        "cases.",
+        evidence=(module("Backend.operations.jobs"), module("Backend.operations.incidents"),
+                  table("incidents"), table("support_cases")),
+        domains=("legal", "education", "corporate", "ca"),
+        note="Needs schema/platform_operations.sql for incidents and cases. The job and dependency "
+             "views work without it, because they read tables the orchestration layer already "
+             "maintains.",
+    ),
+    Capability(
+        "platform.integrations", "Integrations and service credentials", "command_center",
+        "Outward connections, API credentials that can act on a workspace, and webhook delivery.",
+        declared="not_implemented",
+        domains=("legal", "education", "corporate", "ca"),
+        note="The `integrations` and `api_access` allowances exist as names in the entitlement "
+             "vocabulary and nothing stands behind them: no connection, no credential store, no "
+             "webhook endpoint and no provider. A credential that can act on a customer's "
+             "workspace is an authentication surface of its own — scoping, revocation, rate "
+             "limiting and a verification path — and half of one would be worse than none.",
+    ),
+    Capability(
+        "platform.runbooks", "Runbooks and internal tasks", "command_center",
+        "Written procedures for an incident, and a task list for the staff.",
+        declared="not_implemented",
+        domains=("legal", "education", "corporate", "ca"),
+        note="Deliberately not built. A document store and a to-do list are both real things to "
+             "want and neither is operations tooling; building them here would be a wiki and a "
+             "task board with a Command Center page in front of them.",
     ),
     Capability(
         "platform.registry", "Product registry", "command_center",
