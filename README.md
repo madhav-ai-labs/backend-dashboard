@@ -1576,6 +1576,15 @@ hand like every other schema file. Until it is, `format_profiles.available()` is
 answer `501` with a reason, importing still works, and an import simply reports
 `keeps_original: false`.
 
+**A purged draft takes its original with it.** `retention/deletion.py`'s derived step calls
+`format_profiles.purge_sources`, which deletes the `document_sources` row and unlinks the stored
+`.docx`. The foreign key is not relied on: a purged artifact's row is kept as a tombstone, so
+nothing cascades from it, and without this the client's Word file would have outlived the draft it
+became. Packages are content-addressed per organization, so the file is unlinked only once no row
+still points at it — otherwise purging one draft would empty another's original. The gap was found
+by `compliance_check`, which fails when a table in `schema/` is missing from
+`compliance/data_map.json`; both this table and the stored files are now in it.
+
 ### The table of authorities
 
 `GET /artifacts/{uid}/authorities`, mirrored under the matter. Cases, statutes and constitutional
@@ -1743,12 +1752,142 @@ gated on proving who you are; there is simply nothing to record or reuse.
 `scratchpad/platform_governance_check.py` (84 checks) holds the evidence, including that every one
 of the nine original capabilities keeps its name and its required role.
 
-**Not yet built — the rest of the Command Center.** There are no `/platform` routes for any of this
-yet, no product/capability registry, no feature flags, no usage metering, no AI model registry, no
-incidents, no privacy-request workflow, no backup inventory, no communications templates, no
-automation engine, no integrations or API credentials, no support cases, and no Command Center UI.
-Corporate and CA have no customer-facing implementation at all and must be registered as
-scaffold-only when the registry exists.
+### The permission map
+
+`authz/PERMISSIONS.md` is one row per platform capability: the specifications' own name for it, the
+canonical key, the role, whether a grant is needed, the scope, step-up, approval, **every place the
+source asks the engine about it**, and which suites name it. It is **generated** by
+`scripts/permission_map.py --write`, because a hand-kept permission matrix is wrong within a month
+and is then read as current. `registry_check` fails if it has gone stale.
+
+It reports, today, that 45 of the 58 capabilities have no enforcement site yet. That is the honest
+state of a vocabulary built ahead of its surfaces, and a key with no route grants nothing to
+anybody.
+
+## The product registry: what this deployment actually has
+
+`product/` answers a question nothing could answer before: **does this part of the product work
+here, and if not, why not.** It is not an authorization layer and not an entitlement layer — the
+engine and the allowance axis already are those, transactionally.
+
+### Nothing asserts a state
+
+`product/catalog.py` lists 53 capabilities, 14 products, four professional ecosystems and ten
+personas, and **not one of them declares itself available**. Each names the evidence that would have
+to be true: a module that must import, a table or column that must be present, an allowance the
+vocabulary must define, a configuration switch that must be on, a dependency probe that must not be
+down. `service.reconcile()` checks each and reports which failed.
+
+The effective state is the **least available** of three inputs — what the code declares, what its
+evidence supports, and what an administrator decided. One comparison, and no input can overstate
+the others. The administrator's half is held by a database CHECK that accepts only restrictions, so
+there is no path through the API, a script or psql by which anyone can write "implemented" into
+this database. Whether something is implemented is a fact about the code, and the code is read for
+it.
+
+Modules are located with `importlib.util.find_spec`, which does not execute them. Importing for a
+liveness check would run connections, model loads and router registration as a side effect of
+drawing a status page.
+
+### The absence of each kind of evidence means its own thing
+
+| What is missing | What it means |
+|---|---|
+| a module, a table, a column, an allowance | `not_implemented` |
+| a configuration switch is off | `disabled_by_policy` |
+| a dependency probe is down | `temporarily_unavailable` |
+
+"Study Mode cannot answer because the model is down" and "Study Mode was never built" look
+identical on a screen that only knows the word unavailable. One is an incident and the other is a
+roadmap. The missing evidence is named precisely for the same reason: a dependency nobody has
+measured says `(not measured)` rather than reading as down, and a missing table names **the schema
+file that creates it** — derived by scanning `schema/*.sql` — so the answer is an instruction. On
+this machine it currently reports `table:format_profiles (schema/document_format.sql not applied)`,
+which is how the registry discovered three unapplied schema files without being told.
+
+A dependency that is `degraded` still counts as present. Treating it as absent would turn every
+slow afternoon into an outage on this screen.
+
+### Corporate and CA are registered, and registered truthfully
+
+Both are `scaffold_only`, which is a precise claim rather than a softer word for absent: an
+organization can be *classified* as either (`organization_profiles.sector` accepts both) and that
+is all. Their evidence is the profiles table, so a deployment that has not applied
+`organization_profiles.sql` reports them as not implemented rather than as a scaffold it does not
+have. No customer surface may read as available for either, which `registry_check` asserts.
+
+Personas carry **no authorization**, and `registry_check` proves it by reading the source: nothing
+under `authz/` reads the `personas` table or imports this package. A persona's `supported` or
+`planned` status is derived from its ecosystem, so nobody has to remember a second field.
+
+### What the registry will not pretend to do
+
+A capability's `admin_state` may be set to `available`, `deprecated` or `retired` freely.
+`disabled_by_policy` is accepted **only where a real, enforced control exists to carry it** — the
+allowance in the plan catalogue, or a configuration switch — and the response names which. Where
+neither exists the call is refused with what would be needed. A control that appeared to switch
+something off and did not would be worse than no control, and this is where that temptation is
+strongest.
+
+### Feature flags, and the line they must not cross
+
+A flag decides whether a surface is **offered**. Whether a person may use it is the engine's
+answer, and four things hold that apart:
+
+- `feature_flags.key` may not begin with `platform.` — a CHECK constraint, written as a regex
+  because a literal percent sign in a schema file makes it unapplyable through `db.execute`;
+- `flags.create` refuses a key that collides with any of the three permission key spaces;
+- nothing under `authz/` imports `product.flags`, which `registry_check` reads the source to
+  confirm;
+- there is no `require_flag`, so nothing can be used in place of `guard.require_capability`.
+
+`off`, `targeted` or `on`, and no percentage rollout: a flag on for an unpredictable fraction of
+requests makes a bug report impossible to reproduce. A target names one organization, person or
+plan; an **exclusion wins**, so a flag can be on for everybody with one firm held back. A target
+may expire, read with `expires_at > NOW()` in the WHERE clause as everything expiring here is.
+An unknown flag is off: a flag that defaulted to on would turn "we have not got to it" into a
+release.
+
+### Configuration keeps its history now
+
+`platform_setting_versions` records every change to `platform_settings` — the value, what it
+replaced, who, and why. Written by a **trigger**, not by `authz/settings.py`, which is the
+difference between a convention and a guarantee: `sharing/service.py` writes that table directly
+and predates the accessor, and a script or a psql session is not the accessor either. All of them
+are recorded. A trigger cannot know a reason, so the reason is passed through a transaction-local
+setting (`set_config(..., true)`) that is reverted on commit and cannot leak onto the next user of
+a pooled connection.
+
+Two triggers rather than one: a trigger's `WHEN` clause can see only `NEW` and `OLD`, so "on
+insert, or on an update that changed something" cannot be one condition. Rewriting a setting to the
+value it already had records nothing, so the history is changes and not writes. A rollback is a
+**new version**, never an erasure — "it was changed and changed back" is the fact an incident
+review needs.
+
+### Schema, routes and verification
+
+**`schema/platform_registry.sql`**, yours to apply, re-runnable. It **seeds no list of its own**:
+the catalogue in the code is the only one, projected into the tables by `service.sync()` (also a
+`registry` maintenance step), which never overwrites a decision and never deletes a withdrawn
+entry — it marks it. Until the file is applied there is no administrative overlay and no flags, and
+reconciliation still reports the truth, because it reads the code and the deployment live.
+
+Routes are under the existing `/platform` prefix and each gates on its own capability. The one
+route a signed-in customer may reach, `GET /registry/offered`, is mounted **outside** that prefix on
+purpose: `authz_leakage_check` treats everything under `/platform` as internal-only, and one
+customer route hiding inside it would weaken a rule worth more than a tidy prefix. That scan now
+covers **every** `/platform` router, found by reading the source rather than from a list, so a new
+staff router is covered the day it is written.
+
+`scratchpad/registry_check.py` (127 checks) holds the evidence. The schema half runs in a temporary
+PostgreSQL schema that is dropped at the end, and checks afterwards that the real tables were not
+touched.
+
+**Not yet built — the rest of the Command Center.** No usage metering, no AI model registry, no
+incidents or support cases, no privacy-request workflow, no backup inventory, no communications
+templates, no automation engine, no integrations or API credentials, and no Command Center UI. The
+registry lists each of those as `not_implemented` or `scaffold_only` with a reason, which is the
+point of it.
 
 ## Not built
 

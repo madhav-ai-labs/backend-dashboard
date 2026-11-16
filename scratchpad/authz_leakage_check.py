@@ -113,6 +113,75 @@ try:
             pack_source.count("mark_matter_content(") == 1 and "def render(" in pack_source
             and pack_source.index("def render(") < pack_source.index("mark_matter_content("))
 
+    # ------------------------------------------- static: the staff API is blind
+    s.section("static: the internal API cannot read a customer's work")
+    # The specifications' hardest rule is that administering the platform never
+    # becomes a way to read a lawyer's matter, a client's contract or a
+    # student's submission. A rule like that cannot be kept by review: it is
+    # kept by making the code unable to do it, and checked mechanically here.
+    #
+    # The scan is driven by the routers themselves rather than a hand-kept
+    # list, so a NEW staff router is covered the day it is written. Everything
+    # mounted under /platform, and every module in those routers' packages, is
+    # scanned.
+    PLATFORM_PACKAGES = ("provisioning", "support", "product", "governance", "security")
+    platform_routers = set()
+    for path in BACKEND.rglob("*.py"):
+        rel = path.relative_to(BACKEND).as_posix()
+        if rel.startswith((".venv/", "scratchpad/")):
+            continue
+        if 'APIRouter(prefix="/platform' in path.read_text(encoding="utf-8", errors="replace"):
+            platform_routers.add(rel)
+    s.check("the staff API is these three routers, and a new one would have to be named here",
+            platform_routers == {"provisioning/router.py", "support/router.py", "product/router.py"},
+            sorted(platform_routers))
+    # `support/service.py` is the one module here that may name a tenant table
+    # at all, and only to resolve a matter's id and to count — the states-and-
+    # counts diagnostics a staff engineer sees under an approved grant. It is
+    # already in DOC_READERS above; the content-column check below is what
+    # holds it to counting.
+    STAFF_TABLE_EXCEPTION = {"support/service.py"}
+    CONTENT_COLUMNS = re.compile(r"\b(title|content|body|filename|file_name|summary|description)\b",
+                                 re.IGNORECASE)
+    staff_readers, staff_importers, content_reads = [], [], []
+    for package in PLATFORM_PACKAGES:
+        for path in (BACKEND / package).rglob("*.py"):
+            rel = path.relative_to(BACKEND).as_posix()
+            text = path.read_text(encoding="utf-8", errors="replace")
+            code = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
+            for m in re.finditer(r"(FROM|JOIN|INTO|UPDATE)\s+" + TENANT_TABLES.pattern,
+                                 code, re.IGNORECASE):
+                if rel in STAFF_TABLE_EXCEPTION:
+                    # Allowed to name the table; not allowed to select from it
+                    # anything a person wrote. The window is the select list
+                    # that leads into this FROM.
+                    window = code[max(0, m.start() - 200):m.start()]
+                    if CONTENT_COLUMNS.search(window):
+                        content_reads.append(f"{rel}: {CONTENT_COLUMNS.search(window).group(0)}")
+                    continue
+                staff_readers.append(f"{rel}: {m.group(0)}")
+            for m in re.finditer(r"^\s*((?:from|import)\s+Backend\.casespace\b[^\n]*)",
+                                 code, re.MULTILINE):
+                staff_importers.append(f"{rel}: {' '.join(m.group(1).split())}")
+    s.check("no module behind the staff API reads a tenant workspace table",
+            not staff_readers, staff_readers[:5])
+    s.check("and none of them imports the package that reads a matter's content",
+            not staff_importers, staff_importers[:5])
+    s.check("the one that may name those tables selects counts and ids, never anything written in them",
+            not content_reads, content_reads[:5])
+    # The registry describes the product. It has no business reading a matter.
+    registry_source = "\n".join(
+        (BACKEND / "product" / name).read_text(encoding="utf-8")
+        for name in ("catalog.py", "service.py", "flags.py", "router.py"))
+    # It *names* `Backend.casespace.router` as evidence that the matter module
+    # exists — a string the registry checks with `find_spec`, which locates
+    # without importing. Naming a module is not reading one, and the check is
+    # written against the import so it says which it means.
+    s.check("the product registry reads no workspace table and imports no matter module",
+            not TENANT_TABLES.search(registry_source)
+            and not re.search(r"^\s*(from|import)\s+Backend\.casespace\b",
+                              registry_source, re.MULTILINE))
+
     # ------------------------------------------------------------ setup
     alice = fx.user("Alice")
     bob = fx.user("Bob")
