@@ -48,6 +48,11 @@ from Backend.support.router import router as support_router
 from Backend.support.service import SupportError
 from Backend.authz.entitlements import LimitReached
 from Backend.authz.guard import AccessDenied
+from Backend.governance.approvals import ApprovalError, ApprovalRequired
+from Backend.product.flags import FlagError
+from Backend.product.router import router as product_router, public_router as registry_router
+from Backend.product.service import RegistryError
+from Backend.security.stepup import StepUpRequired
 from Backend.authz.router import router as authz_router
 from Backend.casespace.facts import ContextError
 from Backend.casespace.fields import FieldError
@@ -206,6 +211,11 @@ app.include_router(org_admin_router)
 app.include_router(billing_router)
 # Platform provisioning: the one service the console, the API and the CLI share.
 app.include_router(provisioning_router)
+# The product and capability registry, and feature flags. Staff only; the one
+# route a signed-in customer may reach is mounted separately, outside the
+# /platform prefix, so that prefix stays wholly internal.
+app.include_router(product_router)
+app.include_router(registry_router)
 # Support access: staff-only, two-person, and refused every resource action.
 app.include_router(support_router)
 # Retention, deletion and legal hold: a data lifecycle of its own, never
@@ -339,6 +349,44 @@ async def policy_error(_: Request, err: PolicyError):
 
 @app.exception_handler(SupportError)
 async def support_error(_: Request, err: SupportError):
+    return _error(err.status, err.code, err.message)
+
+
+@app.exception_handler(StepUpRequired)
+async def step_up_required(_: Request, err: StepUpRequired):
+    """Prove who you are again before this action runs. `code` tells the client
+    which of three things to do: ask for a password, say the code was wrong, or
+    say the account has no credential to confirm with."""
+    return _error(err.status, err.code, err.message)
+
+
+@app.exception_handler(ApprovalRequired)
+async def approval_required(_: Request, err: ApprovalRequired):
+    """Not an error: the first attempt at an action needing two people *raises
+    the request*, and this tells the caller what it is now waiting for. The
+    body carries the approval so a screen can show it rather than guess."""
+    from fastapi.responses import JSONResponse
+
+    from Backend.db import to_jsonable
+
+    return JSONResponse(status_code=err.status, content={
+        "detail": {"code": err.code,
+                   "message": "This action needs a second person's approval.",
+                   "approval": to_jsonable(err.approval)}})
+
+
+@app.exception_handler(ApprovalError)
+async def approval_error(_: Request, err: ApprovalError):
+    return _error(err.status, err.code, err.message)
+
+
+@app.exception_handler(RegistryError)
+async def registry_error(_: Request, err: RegistryError):
+    return _error(err.status, err.code, err.message)
+
+
+@app.exception_handler(FlagError)
+async def flag_error(_: Request, err: FlagError):
     return _error(err.status, err.code, err.message)
 
 

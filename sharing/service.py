@@ -24,7 +24,8 @@ import secrets
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from Backend.authz import clock, audit as authz_audit, engine, registry, resources as res
+from Backend.authz import (clock, audit as authz_audit, engine, registry, resources as res,
+                          settings as platform_settings)
 from Backend.authz.contexts import platform_context_id
 from Backend.authz.external import EXTERNAL_VERBS, _policy, platform_setting
 from Backend.authz.guard import AccessDenied, require, require_capability
@@ -502,6 +503,11 @@ def update_platform_settings(p: Principal, *, default_days: int | None = None, m
     values = {"external_share.default_days": new_default, "external_share.max_days": new_max,
               "external_share.allowed_resource_types": sorted(set(types))}
     with db_cursor(commit=True) as cur:
+        # This writer predates `authz/settings.py` and still writes the table
+        # directly. The history of a settings change is kept by a trigger, not
+        # by the accessor, so these writes are recorded either way — but a
+        # trigger cannot know why, so the reason is left where it can read one.
+        platform_settings.note_reason(cur, reason)
         for key, value in values.items():
             cur.execute("INSERT INTO platform_settings (key, value, updated_by, updated_at) VALUES (%s, %s, %s, NOW()) "
                         "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_by = EXCLUDED.updated_by, "

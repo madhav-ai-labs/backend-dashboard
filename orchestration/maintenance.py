@@ -201,6 +201,30 @@ def prune_outbound_messages(days: int | None = None, *, organization_id: int | N
         return {"window_days": window, "messages_deleted": len(cur.fetchall())}
 
 
+def _registry_converge() -> dict[str, Any]:
+    """Make the registry tables match the product catalogue, and tidy expired
+    feature-flag targets.
+
+    Housekeeping, like `governance` above. A sync changes no decision — an
+    administrator's `admin_state`, its reason and its history are never
+    overwritten by a code deployment — and reconciliation reads the catalogue
+    and the deployment live, so a registry that has never synced still reports
+    the truth. It simply has no rows for a decision to hang on.
+
+    A flag target's expiry is in the WHERE clause of every read, so an expired
+    target is already inert before this runs.
+    """
+    from Backend.db import db_cursor
+    from Backend.product import flags
+    from Backend.product import service as registry
+
+    out = dict(registry.converge())
+    if flags.available():
+        with db_cursor(commit=True) as cur:
+            out["flag_targets_pruned"] = flags.prune(cur)
+    return out
+
+
 STEPS: tuple[tuple[str, Callable[[], dict[str, Any]]], ...] = (
     ("deletions", _due_deletions),
     # After the items: an account's own content is removed by the walk above
@@ -211,6 +235,7 @@ STEPS: tuple[tuple[str, Callable[[], dict[str, Any]]], ...] = (
     ("retention", _retention_sweep),
     ("exports", _expired_exports),
     ("governance", _governance_expiry),
+    ("registry", _registry_converge),
     ("job_records", prune_job_records),
     ("search_events", prune_search_events),
     ("outbound_messages", prune_outbound_messages),
