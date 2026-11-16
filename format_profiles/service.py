@@ -26,12 +26,22 @@ def available() -> bool:
     Both are checked, not one: a deployment that applied an earlier version of
     the file should be told the feature is absent rather than discover the
     second table missing halfway through an import.
+
+    `document_sources.preserved` is checked for the same reason, one level
+    down. It was added to `document_format.sql` after the tables themselves, so
+    a deployment that applied the file in between has both tables and no
+    column — which `table_exists` alone calls "installed" and the first import
+    then fails on.
     """
     global _installed
     if _installed is None:
-        from Backend.db import table_exists
+        from Backend.db import column_exists, table_exists
 
-        _installed = table_exists("format_profiles") and table_exists("document_sources")
+        _installed = (
+            table_exists("format_profiles")
+            and table_exists("document_sources")
+            and column_exists("document_sources", "preserved")
+        )
     return _installed
 
 

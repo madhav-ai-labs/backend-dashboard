@@ -233,6 +233,26 @@ def table_exists(table_name: str) -> bool:
     return bool(row and row.get("exists"))
 
 
+def column_exists(table_name: str, column_name: str) -> bool:
+    """Whether one column is present, for a feature detected by more than a table.
+
+    A schema file that grows a column after it was first applied cannot be
+    detected by `table_exists`: the table is there, the column is not, and the
+    feature fails at the first INSERT rather than at the check. Ask for the
+    column when the feature needs one.
+    """
+    row = fetch_one(
+        """
+        SELECT EXISTS (
+          SELECT 1 FROM information_schema.columns
+          WHERE table_schema = 'public' AND table_name = %s AND column_name = %s
+        ) AS exists
+        """,
+        [table_name, column_name],
+    )
+    return bool(row and row.get("exists"))
+
+
 def view_exists(view_name: str) -> bool:
     row = fetch_one(
         """
