@@ -105,6 +105,31 @@ def _expired_exports() -> dict[str, Any]:
     return service.sweep()
 
 
+def _governance_expiry() -> dict[str, Any]:
+    """Tidy approvals and step-up proofs that have run out of time.
+
+    Housekeeping, not enforcement, and the difference matters. Every lookup in
+    `governance/approvals.py` and `security/stepup.py` carries its own
+    `expires_at > NOW()`, so an expired approval is already inert and an
+    expired proof already unspendable. This pass only makes the operational
+    inbox tell the truth and keeps the tables from growing without end.
+
+    If it never runs, nothing becomes permitted that should not be — which is
+    the property `support/service.py::live_grant` documents and the reason the
+    expiry is in the WHERE clause rather than here.
+    """
+    from Backend.db import db_cursor
+    from Backend.governance import approvals
+    from Backend.security import stepup
+
+    if not (approvals.available() or stepup.available()):
+        return {"skipped": "not_installed"}
+    with db_cursor(commit=True) as cur:
+        expired = approvals.expire_due(cur)
+        pruned = stepup.prune(cur)
+    return {"approvals_expired": expired, "step_ups_pruned": pruned}
+
+
 def prune_job_records(days: int | None = None, *, organization_id: int | None = None) -> dict[str, Any]:
     """Empty finished jobs older than the window. Returns how many.
 
@@ -185,6 +210,7 @@ STEPS: tuple[tuple[str, Callable[[], dict[str, Any]]], ...] = (
     ("login_throttle", _login_throttle),
     ("retention", _retention_sweep),
     ("exports", _expired_exports),
+    ("governance", _governance_expiry),
     ("job_records", prune_job_records),
     ("search_events", prune_search_events),
     ("outbound_messages", prune_outbound_messages),

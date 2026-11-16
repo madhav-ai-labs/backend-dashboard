@@ -1632,6 +1632,124 @@ from (an anchor only restores against its own original), and relationship-bearin
 whose bytes live in `word/media/` restores its reference, which resolves because the part was never
 removed, but would not survive being pasted into another document.
 
+## The Command Center: who among the staff may do what
+
+An internal control plane is being built against two specifications at the workspace root. This
+section records what exists today. **The first stage is the permission spine, and it is done;
+everything above it is not yet built** — see the end of this section for exactly what.
+
+### Four separate key spaces, not one
+
+`authz/registry.py` already kept three apart, and the Command Center adds to the third rather than
+inventing a fourth:
+
+* `CAPABILITIES` (16) — what a role permits a person to **do** inside an organization. Administration,
+  never content.
+* `ALLOWANCES` (9) — what a plan permits a context to **use**. The entitlement axis.
+* `PLATFORM_CAPABILITIES` (**57**, was 9) — what a member of Madhav.ai staff may do.
+* `CLASSIFICATIONS` (5, ordered) — how confidential a thing is.
+
+A plan is not a role, a persona is not a permission, and a feature flag is not a security boundary.
+That was already true here; the new keys follow the same shape, `platform.<domain>.<action>`, and
+there is deliberately no `platform.admin.manage`.
+
+### A role is not a grant
+
+This is the part worth understanding before changing anything.
+
+`engine.authorize_capability` grants a platform capability on **role alone** — `staff` holds every
+read, `admin` holds everything. With nine capabilities that was a defensible shorthand. It stops
+being one at fifty-seven: measured on the branch that added the keys, a plain `admin` row held all
+48 new powers and a plain `staff` row held 19, including suspending an account and approving a
+refund. **Nobody had granted those.**
+
+So the nine originals keep answering to the role, exactly as they do today, and every new capability
+additionally needs a row in `platform_capability_grants` naming who gave it, why, and for how long.
+A grant may be bound to one organization, so handling one firm's incident does not confer the power
+across every tenant.
+
+With `schema/platform_governance.sql` unapplied the grant set is empty and those 48 capabilities are
+**refused**. That is deliberate: unavailable authorization state fails closed, and a deployment with
+no Command Center has nothing to authorize for. Nothing that works today stops working.
+
+### Step-up, and why it is single use
+
+`security/stepup.py` is `support/service.py::step_up` lifted out so every sensitive action can use
+it — support still calls it, and keeps its own wording and error codes. Three things were added:
+
+* The proof **names the capability** it was collected for. Confirming a password to export the audit
+  log does not then authorize suspending an account; the lookup matches on the capability.
+* The proof is **single use**, spent by a compare-and-set, so a replay or a second concurrent use
+  finds nothing.
+* The window is configurable (`stepup.ttl_seconds`) but the table has a `CHECK` capping it at
+  fifteen minutes, so no configuration turns a step-up into a session.
+
+A step-up authorizes nothing by itself. `guard.require_capability` still decides whether the caller
+may act at all, and it runs first.
+
+### Approvals: the second person
+
+`governance/approvals.py` generalizes `support_grants`, which has carried a two-person rule in
+production. `registry.PLATFORM_NEEDS_APPROVAL` names the eight actions that need one.
+
+Four things make an approval mean something, and the database enforces all four:
+
+* **The approver is not the requester** — in Python, in the UPDATE's `WHERE`, and in a table
+  `CHECK`. Three layers, because a separation-of-duties rule that lives only in application code is
+  one refactor away from being gone.
+* **It is bound to the exact action.** `payload_hash` is computed by a trigger, never supplied, so no
+  code path can store a hash disagreeing with its payload — and a second trigger freezes the
+  subject columns outright, so the payload cannot be edited at all. The specification asks that
+  changing the payload invalidate the approval; this is the stronger form, where there is nothing to
+  invalidate. A different action is a different request.
+* **It expires**, with the expiry in the `WHERE` clause of every lookup rather than left to a
+  sweeper — `support/service.py::live_grant` explains why: a sweeper that never runs must not extend
+  access.
+* **It is spent once**, in the caller's transaction, so it cannot be spent for work that rolled back
+  nor the work happen with the approval unspent.
+
+A `payload_hash` was first written as a generated column, which PostgreSQL refuses: `payload::text`
+is *stable*, not immutable. A trigger may call a stable function and gives the same guarantee.
+
+### Ecosystem types do not touch `org_type`
+
+`organizations.org_type` is `individual | firm | platform` and it is **structural, not descriptive**:
+`individual` is one person's Personal workspace, `platform` is the context nobody may work inside, a
+trigger in `schema/authorization.sql` branches on both, and a unique index guarantees one platform
+row. Widening that CHECK to add `law_firm` would send a new value through code asking "is this a
+firm?" and get the wrong answer.
+
+A law firm and a CA firm are both structurally a `firm`; what differs is the profession. That lives
+in `organization_profiles.sector`, beside `organizations` rather than inside it, so an organization
+can be classified with no risk of changing who can see what. `organization_domains` records a domain
+*claim* separately from its *verification*, and nothing here auto-joins anyone by email domain.
+
+### Telling the staff
+
+`notifications/operator.py` writes to the platform context, which has no members and which
+`context_is_usable` refuses to let anyone enter — so the separation between internal alerts and
+customer messages comes from the **organization**, and needs no new notification type. Text is
+fixed, like its neighbour in `notifications/security.py`: an action, a severity and an opaque
+reference, never a matter, a client or a document name.
+
+### Schema and verification
+
+Two files, yours to apply, both re-runnable: **`schema/platform_governance.sql`** (roles, capability
+grants, approvals, elevations, step-up) and **`schema/organization_profiles.sql`** (sector, domains,
+departments). Until they are applied, the new capabilities are refused, approvals answer 501 and
+`stepup.available()` is false — the credential check still runs, so a sensitive action is still
+gated on proving who you are; there is simply nothing to record or reuse.
+
+`scratchpad/platform_governance_check.py` (84 checks) holds the evidence, including that every one
+of the nine original capabilities keeps its name and its required role.
+
+**Not yet built — the rest of the Command Center.** There are no `/platform` routes for any of this
+yet, no product/capability registry, no feature flags, no usage metering, no AI model registry, no
+incidents, no privacy-request workflow, no backup inventory, no communications templates, no
+automation engine, no integrations or API credentials, no support cases, and no Command Center UI.
+Corporate and CA have no customer-facing implementation at all and must be registered as
+scaffold-only when the registry exists.
+
 ## Not built
 
 - **Integrations and service credentials.** The `integrations` and `api_access` allowances exist as

@@ -579,10 +579,17 @@ try:
             s.check("a second process skips while one is running", maintenance.run_once() == {"skipped": "locked"})
     finally:
         maintenance.STEPS = real_steps
-    s.check("the scheduled pass has all nine steps, items before the accounts that own them",
+    # Pinned as an exact list on purpose: the order carries meaning, and the
+    # one that matters is `deletions` before `accounts` — an account's items
+    # are removed by the walk above when they are due, and by the account's
+    # own removal when they are not, so reversing those two would leave
+    # orphans. `governance` joined the list when the Command Center's
+    # approvals and step-up proofs gained expiries; it sits after the two that
+    # are ordered against each other and touches neither.
+    s.check("the scheduled pass has all ten steps, items before the accounts that own them",
             [name for name, _ in maintenance.STEPS]
             == ["deletions", "accounts", "unconfirmed_accounts", "login_throttle", "retention", "exports",
-                "job_records", "search_events", "outbound_messages"])
+                "governance", "job_records", "search_events", "outbound_messages"])
 except Exception as exc:  # noqa: BLE001
     import traceback
 
