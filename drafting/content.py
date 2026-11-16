@@ -227,8 +227,24 @@ _STYLE_CLASSES = frozenset({
 _STYLE_CLASS_TAGS = frozenset({"p", "h1", "h2", "h3", "h4", "li", "blockquote", "div"})
 
 
-def safe_class(value: str | None) -> str:
-    """The style names in a `class`, with everything else dropped."""
+#: A code block's language hint, which TipTap's CodeBlock writes and reads back
+#: to restore the language. It predates the style vocabulary below and is a
+#: different kind of thing: it names a *language*, not a document style.
+_CODE_CLASS = re.compile(r"language-[A-Za-z0-9_+#-]{1,32}")
+
+
+def safe_class(value: str | None, tag: str | None = None) -> str:
+    """The style names in a `class`, with everything else dropped.
+
+    Tag-aware, because two unrelated vocabularies share this attribute. On a
+    `code` element a class is a language hint (`language-python`); everywhere
+    else it is one of the format profile's style names. Judging a language hint
+    against the style names silently dropped it on every save — the code block
+    kept its text and lost which language it was.
+    """
+    if tag == "code":
+        found = _CODE_CLASS.fullmatch((value or "").strip())
+        return found.group(0) if found else ""
     kept = [one for one in (value or "").split() if one in _STYLE_CLASSES]
     # One style per block: two would leave the renderer and the exporter each
     # picking a different one, which is the drift this vocabulary exists to stop.
@@ -323,7 +339,7 @@ _SAFE_REL = frozenset({"noopener", "noreferrer", "nofollow"})
 _SAFE_TARGET = frozenset({"_blank", "_self"})
 
 
-def _attr_ok(name: str, value: str) -> bool:
+def _attr_ok(name: str, value: str, tag: str | None = None) -> bool:
     if name == "href":
         return bool(_SAFE_HREF.match(value))
     if name == "rel":
@@ -336,7 +352,7 @@ def _attr_ok(name: str, value: str) -> bool:
         # to the real sanitiser to be cleaned rather than rejected.
         return safe_style(value) == value.strip()
     if name == "class":
-        return safe_class(value) == value.strip()
+        return safe_class(value, tag) == value.strip()
     if name == "colwidth":
         return bool(re.fullmatch(r"\d+(?:\s*,\s*\d+)*", value.strip()))
     if name.startswith("data-"):
@@ -371,7 +387,7 @@ def _is_clean(html: str) -> bool:
             continue
         allowed = _ALLOWED_ATTRS.get(tag, frozenset())
         for attr, value in _ATTR.findall(attrs.rstrip("/")):
-            if attr.lower() not in allowed or not _attr_ok(attr.lower(), value.strip("\"'")):
+            if attr.lower() not in allowed or not _attr_ok(attr.lower(), value.strip("\"'"), tag):
                 return False
     return True
 
@@ -405,14 +421,17 @@ def sanitize_html(html: str | None) -> str:
                     # whole attribute would lose a lawyer's alignment because
                     # their paste also carried a colour we do not keep. `class`
                     # is the same bargain over the style-name vocabulary.
-                    clean = safe_style if lowered == "style" else safe_class
-                    cleaned = clean(element.attrib[name])
+                    cleaned = (
+                        safe_style(element.attrib[name])
+                        if lowered == "style"
+                        else safe_class(element.attrib[name], tag)
+                    )
                     if cleaned:
                         element.attrib[name] = cleaned
                     else:
                         del element.attrib[name]
                     continue
-                if not _attr_ok(lowered, element.attrib[name] or ""):
+                if not _attr_ok(lowered, element.attrib[name] or "", tag):
                     del element.attrib[name]
     parts = [root.text or ""]
     parts += [lxml_html.tostring(child, encoding="unicode", method="html") for child in root]
