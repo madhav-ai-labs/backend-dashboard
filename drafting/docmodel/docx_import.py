@@ -92,6 +92,81 @@ def _escape(text: str) -> str:
     return (text or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
+#: Body-level elements worth stashing whole, so an `original` export can put
+#: them back. A block-level content control or a floating shape is a thing a
+#: lawyer put in their document on purpose; losing it silently is the failure
+#: this module exists to avoid, and describing it in words is the next best
+#: answer to carrying it as itself.
+_ANCHORABLE = frozenset({f"{_W}sdt", f"{_W}customXml"})
+
+#: The same, but found *inside* a paragraph: a text box, a chart, a picture.
+#:
+#: **Outermost first.** A `w:pict` contains the `w:txbxContent` of its text box,
+#: so stashing the inner one first left the outer one empty and produced two
+#: entries for one thing — a text box with the words and a picture with none.
+#: Taking the container first removes its children with it.
+_ANCHORABLE_INLINE = (f"{_W}object", f"{_W}pict", f"{_W}drawing", f"{_W}txbxContent")
+
+#: What each one is, in words a lawyer can act on.
+_ANCHOR_NAME = {
+    f"{_W}sdt": "content control",
+    f"{_W}customXml": "custom XML block",
+    f"{_W}txbxContent": "text box",
+    f"{_W}object": "embedded object",
+    f"{_W}pict": "picture",
+    f"{_W}drawing": "image or drawing",
+}
+
+_ANCHOR_COUNTER = {"n": 0}
+
+
+def _stash(element: Any) -> dict[str, Any]:
+    """One element kept as its own XML, with an id and a description."""
+    from lxml import etree
+
+    _ANCHOR_COUNTER["n"] += 1
+    kind = _ANCHOR_NAME.get(element.tag, "element")
+    # Any text inside it is shown in the anchor, so the drafter can tell one
+    # text box from another without opening the original.
+    #
+    # Read from the `w:t` runs, not `itertext()`: in a Word package that walk
+    # returned each string several times over, and the anchor's label then read
+    # "Case number field Case number field Case number field". The text of a
+    # document is in its `w:t` elements, so that is what is asked for.
+    words = " ".join(
+        node.text for node in element.iter(f"{_W}t") if node.text
+    ).strip()
+    return {
+        "id": f"pr-{_ANCHOR_COUNTER['n']:04d}",
+        "kind": kind,
+        "preview": (words[:80] + "…") if len(words) > 80 else words,
+        "xml": etree.tostring(element, encoding="unicode"),
+    }
+
+
+def _preserve_within(paragraph: Any) -> list[dict[str, Any]]:
+    """Stash and remove anything inside a paragraph we cannot model.
+
+    Removed from the tree as it is stashed, so the run walk that follows does
+    not also emit the text inside a text box as if it were body prose — which
+    would put the same words in the document twice, once in the wrong place.
+    """
+    held: list[dict[str, Any]] = []
+    for tag in _ANCHORABLE_INLINE:
+        for node in list(paragraph.iter(tag)):
+            held.append(_stash(node))
+            parent = node.getparent()
+            if parent is not None:
+                parent.remove(node)
+    return held
+
+
+def _anchor_html(one: dict[str, Any]) -> str:
+    """The placeholder left in the draft where the element was."""
+    label = one["kind"] if not one["preview"] else f"{one['kind']}: {one['preview']}"
+    return f'<p data-preserved="{one["id"]}">{_escape(label)}</p>'
+
+
 def _runs_of(element: Any, document: Any) -> list[Any]:
     """Every run in a paragraph, including the ones Word nests.
 
@@ -326,6 +401,7 @@ def import_docx(stream: BinaryIO | bytes, *, accept_tracked: bool = False) -> di
         raise DocxImportError(f"This file could not be read as a Word document: {exc}") from None
 
     html: list[str] = []
+    preserved: list[dict[str, Any]] = []
     body = document.element.body
     # Walked in document order, so a table between two paragraphs stays between
     # them. Iterating `document.paragraphs` then `document.tables` would put
@@ -336,7 +412,15 @@ def import_docx(stream: BinaryIO | bytes, *, accept_tracked: bool = False) -> di
     for child in body.iterchildren():
         if child.tag == f"{_W}p":
             paragraph = Paragraph(child, document)
+            # A paragraph can *contain* something we cannot model — a text box,
+            # an embedded chart, a content control. The words around it still
+            # come across; the thing itself is stashed and anchored, so an
+            # `original` export can put it back exactly where it was.
+            held = _preserve_within(child)
             text = "".join(_run_html(run) for run in _runs_of(child, document))
+            if held:
+                preserved.extend(held)
+                html.append("".join(_anchor_html(one) for one in held))
             if not text.strip():
                 continue
             tag, style = _paragraph_style(paragraph)
@@ -347,6 +431,11 @@ def import_docx(stream: BinaryIO | bytes, *, accept_tracked: bool = False) -> di
             html.append(f"<{tag}{attrs}>{text}</{tag}>")
         elif child.tag == f"{_W}tbl":
             html.append(_table_html(Table(child, document)))
+        elif child.tag in _ANCHORABLE:
+            # A whole block this editor has no representation for.
+            one = _stash(child)
+            preserved.append(one)
+            html.append(_anchor_html(one))
 
     title = (document.core_properties.title or "").strip()
 
@@ -357,4 +446,8 @@ def import_docx(stream: BinaryIO | bytes, *, accept_tracked: bool = False) -> di
         "format_overrides": _page_overrides(document),
         "title": title,
         "report": found,
+        # Body-level content this editor cannot model, stashed as its own XML
+        # and anchored in the HTML above — so an original-fidelity export can
+        # put each one back exactly where it was.
+        "preserved": preserved,
     }

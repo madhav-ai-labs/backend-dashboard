@@ -71,15 +71,49 @@ def _add_runs(paragraph: Any, block: dict[str, Any]) -> None:
 _HEADING_LEVEL = {1: 2, 2: 2, 3: 3, 4: 4, 5: 4, 6: 4}
 
 
-def _write_body(document: Any, content: str, styles_present: set[str]) -> None:
+def _write_body(
+    document: Any,
+    content: str,
+    styles_present: set[str],
+    preserved: dict[str, dict[str, Any]] | None = None,
+) -> int:
     """Write the draft's blocks into a document that is otherwise already set up.
 
     `iter_blocks` has already computed clause numbers into each block's text,
     so a numbered clause arrives here reading "1.2 The applicant…" exactly as
     it does in every other projection.
+
+    A block carrying `preserved` is an **anchor**: a placeholder standing where
+    a text box, chart or content control was in the original Word file. Where
+    the stashed element is available it is put back *at that point*, so moving
+    the anchor moves the element and deleting it removes the element — a
+    deletion the lawyer performed, not a silent discard. Returns how many came
+    back, so the caller can say.
     """
+    restored = 0
     for block in iter_blocks(content or ""):
         kind = block["kind"]
+
+        marker = block.get("preserved")
+        if marker and preserved and marker in preserved:
+            from lxml import etree
+
+            try:
+                fragment = etree.fromstring(preserved[marker]["xml"])
+            except etree.XMLSyntaxError:
+                # A fragment that will not parse is left out rather than
+                # allowed to produce a package Word asks to repair.
+                fragment = None
+            if fragment is not None:
+                document.element.body.append(fragment)
+                restored += 1
+                continue
+        if marker:
+            # The anchor is still in the draft but its element is not available
+            # — the source file is gone, or this is a house export. Writing the
+            # label keeps the fact visible rather than dropping it in silence.
+            _add_runs(document.add_paragraph(), block)
+            continue
         if kind == "heading":
             document.add_heading(block["text"], level=_HEADING_LEVEL.get(block["level"], 4))
             continue
@@ -95,6 +129,7 @@ def _write_body(document: Any, content: str, styles_present: set[str]) -> None:
         elif kind == "quote" and "Intense Quote" in styles_present:
             style = "Intense Quote"
         _add_runs(document.add_paragraph(style=style), block)
+    return restored
 
 
 # ---------------------------------------------------------------------------
@@ -267,7 +302,13 @@ def write_house(title: str, content: str, formatting: dict[str, Any], path: Path
 # original: patch the package the draft came from
 # ---------------------------------------------------------------------------
 
-def write_patched(title: str, content: str, original: bytes, path: Path) -> Path:
+def write_patched(
+    title: str,
+    content: str,
+    original: bytes,
+    path: Path,
+    preserved: list[dict[str, Any]] | None = None,
+) -> Path:
     """Replace the body of the original package, and nothing else.
 
     `styles.xml`, `numbering.xml`, the `sectPr`, headers, footers, the theme
@@ -293,7 +334,10 @@ def write_patched(title: str, content: str, original: bytes, path: Path) -> Path
             body.remove(child)
 
     present = {style.name for style in document.styles}
-    _write_body(document, content, present)
+    # Anchors in the draft are swapped back for the elements they stand in for
+    # — the text boxes, charts and content controls this editor cannot show.
+    _write_body(document, content, present,
+                {one["id"]: one for one in (preserved or []) if one.get("id")})
 
     # Everything just written landed before the sectPr only if it was absent;
     # put it back at the end so Word reads the page setup where it expects to.
@@ -324,11 +368,18 @@ def has_original(artifact_id: int | None) -> bool:
     return bool(sources.source_for_artifact(artifact_id))
 
 
-def original_for(artifact_id: int) -> bytes | None:
+def original_for(artifact_id: int) -> tuple[bytes, list[dict[str, Any]]] | None:
+    """The Word file a draft came from, and what was stashed out of its body."""
     from Backend.format_profiles import service as sources
 
     source = sources.source_for_artifact(artifact_id)
-    return sources.source_bytes(source) if source else None
+    if not source:
+        return None
+    data = sources.source_bytes(source)
+    if data is None:
+        return None
+    held = source.get("preserved")
+    return data, list(held) if isinstance(held, list) else []
 
 
 # ---------------------------------------------------------------------------

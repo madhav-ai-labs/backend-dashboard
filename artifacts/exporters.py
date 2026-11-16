@@ -146,7 +146,11 @@ def export_docx_for(
     if fidelity in ("auto", "original") and artifact_id is not None:
         original = docx_export.original_for(artifact_id)
         if original is not None:
-            return docx_export.write_patched(title, content, original, path), "original"
+            data, preserved = original
+            return (
+                docx_export.write_patched(title, content, data, path, preserved),
+                "original",
+            )
         if fidelity == "original":
             raise ExportUnavailable(
                 "docx",

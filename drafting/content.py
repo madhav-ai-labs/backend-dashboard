@@ -249,7 +249,16 @@ _MARKER_ATTRS: dict[str, dict[str, str]] = {
     # A clause's depth, and — on the paragraph holding a footnote's text — the
     # id of the reference it belongs to. Paired by id rather than by position,
     # so moving a reference moves its note with it.
-    "p": {"data-level": r"[0-4]", "data-footnote": r"fn-[a-z0-9]{2,16}"},
+    # …and, on an anchor paragraph, the id of a piece of the original Word file
+    # this editor cannot show — a text box, a chart, a content control. The
+    # element itself is stashed beside the package; this marks where it goes
+    # back. Delete the anchor and the element is gone, which is a deletion the
+    # lawyer performed, not a silent discard.
+    "p": {
+        "data-level": r"[0-4]",
+        "data-footnote": r"fn-[a-z0-9]{2,16}",
+        "data-preserved": r"pr-\d{1,8}",
+    },
     "li": {"data-level": r"[0-4]"},
     # A tracked change, and who made it. The date is a plain `YYYY-MM-DD`; the
     # author is a display name the editor was given, never resolved here, and
@@ -713,7 +722,11 @@ def iter_blocks(html: str | None) -> Iterable[dict[str, Any]]:
                                    # A clause stores *that it is a clause*; the
                                    # number is computed, here and in the editor.
                                    "class": child.get("class"),
-                                   "level_attr": child.get("data-level")})
+                                   "level_attr": child.get("data-level"),
+                                   # An anchor standing in for a piece of the
+                                   # original Word file. The DOCX writer puts
+                                   # the real element back here.
+                                   "preserved": child.get("data-preserved")})
             elif tag in ("ul", "ol"):
                 counter = 0
                 for item in child:
