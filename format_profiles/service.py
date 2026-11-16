@@ -284,3 +284,51 @@ def source_bytes(source: dict[str, Any]) -> bytes | None:
         # regenerating from the house profile, which is a worse answer than the
         # original but a much better one than a failure.
         return None
+
+
+def purge_sources(*, artifact_id: int | None = None,
+                  organization_id: int | None = None) -> dict[str, Any]:
+    """Remove stored original packages — the row and the file on disk.
+
+    Called by `retention/deletion.py`'s derived step when a draft is purged.
+    The cascade alone is not enough: a purged artifact's row is kept as a
+    tombstone, so nothing cascades from it, and the `.docx` would have outlived
+    the draft it belonged to. A client's Word file surviving a matter's deletion
+    is the plainest kind of retention failure there is.
+
+    **Reference counted.** Stored packages are content-addressed per
+    organization, so two drafts imported from the same file share one path on
+    disk. The file is unlinked only once no row still points at it; otherwise
+    purging one draft would empty another's original.
+    """
+    if not available() or (artifact_id is None and organization_id is None):
+        return {"originals_removed": 0}
+    # `execute(..., returning=True)`, not `fetch_all`: the read helpers do not
+    # commit, so a delete through one of them would roll back and the purge
+    # would record a removal that never happened.
+    if artifact_id is not None:
+        rows_found = execute(
+            "DELETE FROM document_sources WHERE artifact_id = %s RETURNING storage_path",
+            [artifact_id], returning=True) or []
+    else:
+        rows_found = execute(
+            "DELETE FROM document_sources WHERE organization_id = %s RETURNING storage_path",
+            [organization_id], returning=True) or []
+    removed = files = 0
+    for row in rows_found:
+        removed += 1
+        path = str(row.get("storage_path") or "")
+        if not path:
+            continue
+        still = fetch_one("SELECT 1 AS held FROM document_sources WHERE storage_path = %s LIMIT 1",
+                          [path])
+        if still:
+            continue
+        try:
+            Path(path).unlink(missing_ok=True)
+            files += 1
+        except OSError:
+            # The row is gone either way, which is what the record of the purge
+            # must not overstate: the file is reported as not removed.
+            pass
+    return {"originals_removed": removed, "original_files_removed": files}

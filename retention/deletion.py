@@ -349,6 +349,15 @@ def _derived(req: dict[str, Any]) -> dict[str, Any]:
         from Backend.casespace.draft_context import purge_artifact
 
         out["casespace"] = purge_artifact(str(req["resource_uid"]))
+
+    if rtype == "artifact":
+        # The Word file the draft was imported from, if it was. The foreign key
+        # cascades from `workspace_artifacts`, but the artifact's row is kept
+        # below as a tombstone — so nothing cascades, and without this the
+        # client's `.docx` would outlive the draft it became.
+        from Backend.format_profiles.service import purge_sources
+
+        out.update(purge_sources(artifact_id=rid))
     with db_cursor(commit=True) as cur:
         if rtype == "artifact":
             # Earlier versions kept for undo, and the evidence it was written from.
