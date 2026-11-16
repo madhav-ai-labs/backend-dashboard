@@ -99,6 +99,31 @@ def get_profile(profile_uid: str) -> dict[str, Any] | None:
     return to_jsonable(row) if row else None
 
 
+def type_profile(document_family: str, document_type: str) -> dict[str, Any] | None:
+    """Rung 3: a profile for one kind of pleading.
+
+    More specific wins — a profile for `bail_regular` beats one for the whole
+    criminal family, which beats one for `*`. That ordering is the whole point
+    of a ladder: a firm can say "our bail applications are laid out like this"
+    without restating everything else about every other document.
+    """
+    if not available():
+        return None
+    ctx = get_current_context()
+    row = fetch_one(
+        """
+        SELECT format_profile_uid::text, name, spec, document_family
+        FROM format_profiles
+        WHERE organization_id = %s AND kind = 'document_type'
+          AND document_family IN (%s, %s, '*')
+        ORDER BY CASE document_family WHEN %s THEN 0 WHEN %s THEN 1 ELSE 2 END
+        LIMIT 1
+        """,
+        [ctx.organization_id, document_type, document_family, document_type, document_family],
+    )
+    return to_jsonable(row) if row else None
+
+
 def default_profile() -> dict[str, Any] | None:
     """The firm's default, if it has set one. Rung 4 of the ladder."""
     if not available():
@@ -191,6 +216,7 @@ def store_source(
     filename: str,
     census: dict[str, Any],
     artifact_id: int | None = None,
+    preserved: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any] | None:
     """Keep an imported `.docx` so an export can patch it rather than rebuild it.
 
@@ -209,12 +235,13 @@ def store_source(
     created = execute(
         """
         INSERT INTO document_sources
-            (organization_id, artifact_id, filename, byte_size, sha256, storage_path, census)
-        VALUES (%s, %s, %s, %s, %s, %s, %s)
-        RETURNING document_source_uid::text, filename, byte_size, sha256, census
+            (organization_id, artifact_id, filename, byte_size, sha256, storage_path,
+             census, preserved)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+        RETURNING document_source_uid::text, filename, byte_size, sha256, census, preserved
         """,
         [ctx.organization_id, artifact_id, filename, len(data), digest, str(path),
-         as_jsonb(census)],
+         as_jsonb(census), as_jsonb(preserved or [])],
         returning=True,
     )
     return to_jsonable(created[0])
@@ -227,7 +254,7 @@ def source_for_artifact(artifact_id: int) -> dict[str, Any] | None:
     ctx = get_current_context()
     row = fetch_one(
         """
-        SELECT document_source_uid::text, filename, storage_path, census
+        SELECT document_source_uid::text, filename, storage_path, census, preserved
         FROM document_sources
         WHERE artifact_id = %s AND organization_id = %s
         ORDER BY created_at DESC LIMIT 1

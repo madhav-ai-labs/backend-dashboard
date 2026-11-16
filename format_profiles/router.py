@@ -97,8 +97,21 @@ def resolve(
         state=state,
         district=district,
         law_version=law_version,
+        type_profile=_type_profile(document_family or tmpl["family"], match.template_key),
         firm_profile=_firm_profile(),
         template_key=match.template_key,
+    )
+
+
+def _type_profile(document_family: str, document_type: str) -> dict[str, Any] | None:
+    """A stored profile for this kind of pleading, rung 3 of the ladder."""
+    from Backend.format_profiles import service
+
+    found = service.type_profile(document_family, document_type)
+    return (
+        {"format_profile_uid": found["format_profile_uid"], "formatting": found["spec"]}
+        if found
+        else None
     )
 
 
@@ -127,6 +140,7 @@ async def profile_from_upload(
     file: UploadFile = File(...),
     name: Optional[str] = Form(None),
     make_default: bool = Form(False),
+    document_type: Optional[str] = Form(None),
 ):
     """Read a firm's own Word document as a reusable formatting template.
 
@@ -182,7 +196,12 @@ async def profile_from_upload(
             "verified_at": None,
         },
         unsupported=read["unsupported"],
-        make_default=make_default,
+        # Named a document type, this becomes rung 3 — "our bail applications
+        # are laid out like this" — rather than the firm's default for
+        # everything, which is rung 4.
+        kind="document_type" if document_type else "firm_template",
+        document_family=document_type or "*",
+        make_default=make_default and not document_type,
     )
     service.store_source(data=data, filename=file.filename or "template.docx",
                          census=read["census"])

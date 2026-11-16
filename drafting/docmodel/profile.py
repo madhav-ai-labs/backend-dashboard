@@ -200,6 +200,7 @@ def resolve_document_format(
     state: str | None = None,
     district: str | None = None,
     law_version: str = "current",
+    type_profile: dict[str, Any] | None = None,
     firm_profile: dict[str, Any] | None = None,
     overrides: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -237,6 +238,20 @@ def resolve_document_format(
         resolved = _merge(resolved, found.spec.formatting, "document_type", sources)
         chain.append({"rung": "document_type", "id": found.spec.format_spec_id,
                       "confidence": found.confidence})
+
+    # …and a stored profile for this kind of pleading, which is the same rung
+    # reached a different way: `resolve_format` answers "which court's format",
+    # this answers "how this firm lays out a bail application". Applied after,
+    # so a firm's own choice about its own document types wins over a registry
+    # entry that is about courts.
+    if type_profile:
+        formatting = type_profile.get("formatting")
+        if not isinstance(formatting, dict):
+            raise ProfileError("A document-type profile must carry a `formatting` object.")
+        resolved = _merge(resolved, formatting, "document_type", sources)
+        chain.append({"rung": "document_type",
+                      "id": type_profile.get("format_profile_uid") or "document_type",
+                      "confidence": format_spec.LOW})
 
     if firm_profile:
         formatting = firm_profile.get("formatting")

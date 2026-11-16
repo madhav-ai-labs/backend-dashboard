@@ -237,6 +237,7 @@ def document_format(artifact_uid: str):
             # Rung 4. Resolved here as well as at export time, or the page the
             # editor shows and the page the .docx carries would differ for any
             # firm that has a template.
+            type_profile=_type_profile(tmpl.get("family") or "*", template_key),
             firm_profile=_firm_profile(),
             overrides=content_json.get("format_overrides") or None,
         )
@@ -335,6 +336,10 @@ async def import_docx_file(
         filename=file.filename or "imported.docx",
         census=opened["report"],
         artifact_id=artifact.get("id"),
+        # The body-level content that could not be modelled, stashed beside the
+        # package and anchored in the draft, so an original-fidelity export can
+        # put each piece back where it was.
+        preserved=opened.get("preserved") or [],
     )
 
     return {
@@ -343,6 +348,7 @@ async def import_docx_file(
         "format_overrides": opened["format_overrides"],
         # Whether a later export can keep the original's own formatting.
         "keeps_original": bool(kept),
+        "preserved": len(opened.get("preserved") or []),
     }
 
 
@@ -534,6 +540,7 @@ def _resolved_formatting(art: dict[str, Any]) -> dict[str, Any] | None:
             document_type=template.get("document_type") or key,
             court_name=content_json.get("court"),
             state=content_json.get("jurisdiction"),
+            type_profile=_type_profile(template.get("family") or "*", key),
             firm_profile=_firm_profile(),
             overrides=content_json.get("format_overrides") or None,
         )
@@ -546,11 +553,23 @@ def _resolved_formatting(art: dict[str, Any]) -> dict[str, Any] | None:
 
 
 def _firm_profile() -> dict[str, Any] | None:
-    """The organization's default format profile, if it has one."""
+    """The organization's default format profile, if it has one. Rung 4."""
     try:
         from Backend.format_profiles import service as profiles
 
         found = profiles.default_profile()
+        return {"format_profile_uid": found["format_profile_uid"],
+                "formatting": found["spec"]} if found else None
+    except Exception:
+        return None
+
+
+def _type_profile(document_family: str, document_type: str) -> dict[str, Any] | None:
+    """A stored profile for this kind of pleading. Rung 3."""
+    try:
+        from Backend.format_profiles import service as profiles
+
+        found = profiles.type_profile(document_family, document_type)
         return {"format_profile_uid": found["format_profile_uid"],
                 "formatting": found["spec"]} if found else None
     except Exception:
