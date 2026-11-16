@@ -6,6 +6,28 @@ from typing import  List
 _WORD_RE = re.compile(r"[A-Za-z0-9]+")
 DEFAULT_SNIPPET_LIMIT = 420
 
+# ---------------------------------------------------------------------------
+# How an Indian authority is written
+# ---------------------------------------------------------------------------
+# These live here, in a module that holds no tenant data and reads no table,
+# because two packages need them and neither may import the other: research
+# inside a matter plans a search with them, and the drafting engine builds a
+# table of authorities with them. `scratchpad/authz_leakage_check.py` fails the
+# build if `drafting` imports `casespace`, and rightly — an import is a doorway,
+# whatever travels through it. One definition in neutral ground keeps the two
+# readings identical without opening that door.
+
+#: A reporter citation: `(2017) 10 SCC 1`, `AIR 1973 SC 1461`, `2023 INSC 456`,
+#: `[1950] 1 SCR 88`.
+CITATION = re.compile(r"\(?\b(?:19|20)\d{2}\)?\s+\d{1,2}\s+SCC\s+\d+|\bAIR\s+(?:19|20)\d{2}\s+SC\s+\d+|"
+                      r"\b(?:19|20)\d{2}\s+INSC\s+\d+|\[\s*(?:19|20)\d{2}\s*\]\s+\d+\s+SCR\s+\d+", re.IGNORECASE)
+
+#: `Kesavananda Bharati v. State of Kerala` — up to five capitalised words each
+#: side of the v. Deliberately case-sensitive: with IGNORECASE the `[A-Z]`
+#: classes match any letter and the pattern swallows ordinary prose.
+CASE_NAME = re.compile(r"\b([A-Z][A-Za-z.&'-]+(?:\s+[A-Z][A-Za-z.&'-]+){0,4})\s+(?:v\.?|vs\.?|versus)\s+"
+                       r"([A-Z][A-Za-z.&'-]+(?:\s+(?:of\s+)?[A-Z][A-Za-z.&'-]+){0,4})")
+
 
 def normalize_query(text: str | None) -> str:
     value = (text or "").lower()

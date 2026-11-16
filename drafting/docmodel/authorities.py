@@ -28,7 +28,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from Backend.casespace.research.planning import _CASE_NAME, _CITATION
+from Backend.utils.text import CASE_NAME as _CASE_NAME, CITATION as _CITATION
 from Backend.drafting.content import iter_blocks
 
 #: A statute reference: one or more sections, then the enactment they are of.

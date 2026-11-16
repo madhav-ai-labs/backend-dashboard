@@ -34,10 +34,10 @@ PLAN_VERSION = "matter-research-plan-1"
 _SECTION = re.compile(r"\b(?:[Ss]ections?|[Ss]ec\.|[Uu]/[Ss]\.?|[Ss]\.)\s*(\d{1,4}[A-Z]{0,2}(?:\(\d+\))?)"
                       r"(?:\s*(?:of\s+(?:the\s+)?)?(" + extraction._ACTS + r"))?")
 _ARTICLE = re.compile(r"\b[Aa]rticles?\s+(\d{1,3}[A-Z]?)\b")
-_CITATION = re.compile(r"\(?\b(?:19|20)\d{2}\)?\s+\d{1,2}\s+SCC\s+\d+|\bAIR\s+(?:19|20)\d{2}\s+SC\s+\d+|"
-                       r"\b(?:19|20)\d{2}\s+INSC\s+\d+|\[\s*(?:19|20)\d{2}\s*\]\s+\d+\s+SCR\s+\d+", re.IGNORECASE)
-_CASE_NAME = re.compile(r"\b([A-Z][A-Za-z.&'-]+(?:\s+[A-Z][A-Za-z.&'-]+){0,4})\s+(?:v\.?|vs\.?|versus)\s+"
-                        r"([A-Z][A-Za-z.&'-]+(?:\s+(?:of\s+)?[A-Z][A-Za-z.&'-]+){0,4})")
+# How a citation and a case name are written now lives in `utils/text.py`:
+# the drafting engine's table of authorities reads them the same way, and it
+# may not import this package. Same objects, one definition.
+from Backend.utils.text import CASE_NAME as _CASE_NAME, CITATION as _CITATION  # noqa: E402
 _PHRASE = re.compile(r"[\"“]([^\"”]{3,120})[\"”]")
 _JUDGE = re.compile(r"\b(?:Justice|J\.)\s+([A-Z][A-Za-z.]+(?:\s+[A-Z][A-Za-z.]+){0,3})")
 _YEAR = r"((?:19|20)\d{2})"
