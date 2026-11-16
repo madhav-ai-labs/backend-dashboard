@@ -100,6 +100,14 @@ storage/exports/
 # Uploaded profile photos. Same reason as the three above: user content, not
 # source. storage/exports/ had to be added after a generated file was committed.
 storage/avatars/
+# The original .docx a draft was imported from, kept so an `original` export can
+# patch the package rather than rebuild it. These are a client's own pleadings —
+# privileged material, and the most sensitive thing this folder holds. Without
+# this line `git add .` stages them, which was verified, not assumed.
+storage/document_sources/
+# And the rule the four lines above keep re-learning: nothing written into
+# storage/ at runtime is source. New subdirectory, same answer.
+storage/
 artifacts/generated/
 artifacts/exports/
 

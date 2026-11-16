@@ -1,0 +1,56 @@
+# What a Claude session in this repo should not open.
+#
+# Two of these are the mechanical form of rules the root CLAUDE.md states in
+# prose. A rule that is only written down is one an agent can read past; a rule
+# in this file is one it cannot reach past in the first place.
+
+# ==========================================
+# Secrets
+# ==========================================
+# "Never print the database password from Backend/.env." That is the rule. This
+# is the rule enforced.
+.env
+.env.*
+!.env.example
+!.env.template
+*.pem
+*.key
+*.crt
+*.p12
+*.pfx
+secrets/
+
+# ==========================================
+# Client material
+# ==========================================
+# Everything under storage/ is written at runtime and belongs to a user, not to
+# this repo: uploaded pleadings, generated exports, profile photos, and the
+# original .docx a draft was imported from. A lawyer's own filings are the most
+# sensitive thing this folder holds and there is no reason to read them.
+storage/
+
+# ==========================================
+# Environment and caches — large, generated, never source
+# ==========================================
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# ==========================================
+# Git internals
+# ==========================================
+.git/
+
+# ==========================================
+# Logs and scratch output
+# ==========================================
+*.log
+logs/
+*.out
