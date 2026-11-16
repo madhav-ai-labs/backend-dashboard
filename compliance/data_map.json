@@ -1245,6 +1245,17 @@
    "deletion": "Removed when the response has been sent."
   },
   {
+   "store": "storage/document_sources/",
+   "kind": "files",
+   "owner": "this service (files on the server's disk)",
+   "category": "workspace_content",
+   "purpose": "The original .docx package a draft was imported from, kept whole so an export can patch it rather than rebuild it. A client's Word file, with everything in it: headers, comments, custom styles, embedded images.",
+   "personal_data": true,
+   "client_confidential": true,
+   "retention": "While the draft it belongs to exists. Named by organization and content digest, so two drafts imported from the same file share one stored package.",
+   "deletion": "retention/deletion.py, derived step: format_profiles.purge_sources unlinks the file once no document_sources row still points at it. A file whose row is gone but whose unlink failed is reported as not removed rather than counted as removed."
+  },
+  {
    "store": "application logs",
    "kind": "logs",
    "owner": "wherever the deployment sends standard output",
@@ -1287,6 +1298,270 @@
    "client_confidential": true,
    "retention": "Not known from this code.",
    "deletion": "Not known from this code. Deleted data persists in a backup until the backup expires."
+  },
+  {
+   "store": "format_profiles",
+   "kind": "table",
+   "owner": "this service (Backend/schema)",
+   "category": "configuration",
+   "purpose": "A format profile: the page, margins, typeface, sizes and Word styles one kind of document follows, including a firm's own template read out of an uploaded .docx. Formatting only — it holds no facts about a case or a client.",
+   "personal_data": false,
+   "client_confidential": false,
+   "retention": "While the organization exists, or until the firm deletes the profile.",
+   "deletion": "Cascades when the organization is removed; a firm can delete its own profile through the format API."
+  },
+  {
+   "store": "document_sources",
+   "kind": "table",
+   "owner": "this service (Backend/schema)",
+   "category": "workspace_content",
+   "purpose": "The original .docx package a draft was imported from — its name, size, digest and the path of the stored file — plus the elements stashed out of its body (text boxes, content controls, embedded charts) so an export can patch the original rather than rebuild it. The bytes themselves are the `files` store below.",
+   "personal_data": true,
+   "client_confidential": true,
+   "retention": "While the draft it belongs to exists. A firm template row has no draft and is kept while the organization exists.",
+   "deletion": "retention/deletion.py, derived step: format_profiles.purge_sources removes the row and unlinks the stored file once no other row points at it. The foreign key cascade is not relied on — a purged draft's row is kept as a tombstone, so nothing cascades from it."
+  },
+  {
+   "store": "platform_roles",
+   "kind": "table",
+   "owner": "this service (Backend/schema)",
+   "category": "access",
+   "purpose": "Platform role templates (Root Owner, Operations, Support, Security and the rest) and whether each is protected from ordinary editing.",
+   "personal_data": false,
+   "client_confidential": false,
+   "retention": "Kept.",
+   "deletion": "Configuration, not personal data. Kept."
+  },
+  {
+   "store": "platform_role_capabilities",
+   "kind": "table",
+   "owner": "this service (Backend/schema)",
+   "category": "access",
+   "purpose": "Which platform capability each role template carries. One row per capability, so a single power can be granted or withdrawn without rewriting the set.",
+   "personal_data": false,
+   "client_confidential": false,
+   "retention": "Kept.",
+   "deletion": "Configuration, not personal data. Kept."
+  },
+  {
+   "store": "platform_staff_roles",
+   "kind": "table",
+   "owner": "this service (Backend/schema)",
+   "category": "access",
+   "purpose": "Which member of staff holds which platform role, who assigned it, and when it expires.",
+   "personal_data": true,
+   "client_confidential": false,
+   "retention": "While the assignment exists; an expired one is kept as a record that it was held.",
+   "deletion": "Cascades when the account is removed."
+  },
+  {
+   "store": "platform_capability_grants",
+   "kind": "table",
+   "owner": "this service (Backend/schema)",
+   "category": "access",
+   "purpose": "One staff capability granted to one person: by whom, why, optionally bound to one organization, optionally expiring. This is what makes a platform role insufficient on its own.",
+   "personal_data": true,
+   "client_confidential": false,
+   "retention": "Kept after it is revoked or expires — who held which power, and when, is the point of the table.",
+   "deletion": "Cascades when the account is removed."
+  },
+  {
+   "store": "approval_requests",
+   "kind": "table",
+   "owner": "this service (Backend/schema)",
+   "category": "audit",
+   "purpose": "An action that needs a second person: what it is, a hash of its exact payload, who asked, their reason, the stated impact, who decided and when. The payload may name an organization or a person, never a matter's contents.",
+   "personal_data": true,
+   "client_confidential": false,
+   "retention": "Kept.",
+   "deletion": "The record of a decision. Kept; the row is frozen against edits by trigger."
+  },
+  {
+   "store": "approval_events",
+   "kind": "table",
+   "owner": "this service (Backend/schema)",
+   "category": "audit",
+   "purpose": "Each step of one approval: requested, approved, rejected, executed, failed, cancelled, expired.",
+   "personal_data": true,
+   "client_confidential": false,
+   "retention": "Kept.",
+   "deletion": "Cascades with its approval request. Otherwise kept."
+  },
+  {
+   "store": "privilege_elevations",
+   "kind": "table",
+   "owner": "this service (Backend/schema)",
+   "category": "access",
+   "purpose": "A short-lived capability borrowed by a member of staff: which capabilities, why, approved by whom, and when it expires.",
+   "personal_data": true,
+   "client_confidential": false,
+   "retention": "Kept after it expires — a borrowed privilege is exactly what a later review asks about.",
+   "deletion": "Cascades when the account is removed."
+  },
+  {
+   "store": "step_up_events",
+   "kind": "table",
+   "owner": "this service (Backend/schema)",
+   "category": "access",
+   "purpose": "That somebody proved who they were again before a sensitive action: when, by password or authenticator, for which capability, and whether the proof was spent. No credential is stored.",
+   "personal_data": true,
+   "client_confidential": false,
+   "retention": "30 days.",
+   "deletion": "orchestration/maintenance.py, governance step: security.stepup.prune removes rows older than 30 days. Nothing depends on it running — every lookup carries its own expiry test."
+  },
+  {
+   "store": "organization_profiles",
+   "kind": "table",
+   "owner": "this service (Backend/schema)",
+   "category": "account",
+   "purpose": "What kind of organization a workspace belongs to: professional sector, subtype, registered name, a registration reference as given, state and country.",
+   "personal_data": false,
+   "client_confidential": false,
+   "retention": "While the organization exists.",
+   "deletion": "Cascades when the organization is removed."
+  },
+  {
+   "store": "organization_domains",
+   "kind": "table",
+   "owner": "this service (Backend/schema)",
+   "category": "account",
+   "purpose": "An email domain an organization claims, and whether that claim was ever verified and how. A claim is not a verification, and the two are separate columns.",
+   "personal_data": false,
+   "client_confidential": false,
+   "retention": "While the organization exists.",
+   "deletion": "Cascades when the organization is removed."
+  },
+  {
+   "store": "organization_departments",
+   "kind": "table",
+   "owner": "this service (Backend/schema)",
+   "category": "account",
+   "purpose": "A practice group, business unit, audit team, faculty or cohort inside an organization, and who heads it. Organizational only: a department grants no access.",
+   "personal_data": true,
+   "client_confidential": false,
+   "retention": "While the organization exists.",
+   "deletion": "Cascades when the organization is removed."
+  },
+  {
+   "store": "products",
+   "kind": "table",
+   "owner": "this service (Backend/schema)",
+   "category": "configuration",
+   "purpose": "The product surfaces a person works in, projected from the catalogue in Backend/product/catalog.py.",
+   "personal_data": false,
+   "client_confidential": false,
+   "retention": "Kept. A withdrawn entry is marked, never deleted.",
+   "deletion": "Configuration, not personal data. Kept."
+  },
+  {
+   "store": "professional_domains",
+   "kind": "table",
+   "owner": "this service (Backend/schema)",
+   "category": "configuration",
+   "purpose": "The four professional ecosystems — legal, corporate, chartered accountancy, education — projected from the catalogue.",
+   "personal_data": false,
+   "client_confidential": false,
+   "retention": "Kept.",
+   "deletion": "Configuration, not personal data. Kept."
+  },
+  {
+   "store": "product_domains",
+   "kind": "table",
+   "owner": "this service (Backend/schema)",
+   "category": "configuration",
+   "purpose": "Which products serve which ecosystem.",
+   "personal_data": false,
+   "client_confidential": false,
+   "retention": "Kept.",
+   "deletion": "Rebuilt by each registry sync. Holds no personal data."
+  },
+  {
+   "store": "personas",
+   "kind": "table",
+   "owner": "this service (Backend/schema)",
+   "category": "configuration",
+   "purpose": "The kinds of person a surface was built for — advocate, firm partner, in-house counsel, chartered accountant, student, faculty. Descriptive labels about roles in a profession, not about any identified person, and they grant nothing.",
+   "personal_data": false,
+   "client_confidential": false,
+   "retention": "Kept.",
+   "deletion": "Configuration, not personal data. Kept."
+  },
+  {
+   "store": "capability_registry",
+   "kind": "table",
+   "owner": "this service (Backend/schema)",
+   "category": "configuration",
+   "purpose": "One row per thing the product can do: what the code declares, what evidence was found for it, and what an administrator decided about it.",
+   "personal_data": false,
+   "client_confidential": false,
+   "retention": "Kept. A withdrawn entry is marked, never deleted, so its decisions and history stay answerable.",
+   "deletion": "Configuration, not personal data. Kept."
+  },
+  {
+   "store": "capability_dependencies",
+   "kind": "table",
+   "owner": "this service (Backend/schema)",
+   "category": "configuration",
+   "purpose": "What a capability needs before it can work, so the registry cannot report that one works while something it depends on does not.",
+   "personal_data": false,
+   "client_confidential": false,
+   "retention": "Kept.",
+   "deletion": "Rebuilt by each registry sync. Holds no personal data."
+  },
+  {
+   "store": "capability_state_events",
+   "kind": "table",
+   "owner": "this service (Backend/schema)",
+   "category": "audit",
+   "purpose": "Every change to a capability's administered state: from what, to what, why, by whom.",
+   "personal_data": true,
+   "client_confidential": false,
+   "retention": "Kept.",
+   "deletion": "Append-only by trigger. Kept — 'who switched this off, and why' is asked under pressure."
+  },
+  {
+   "store": "feature_flags",
+   "kind": "table",
+   "owner": "this service (Backend/schema)",
+   "category": "configuration",
+   "purpose": "Whether a surface is offered: off, targeted or on. A flag never grants permission; its key cannot even be a capability name.",
+   "personal_data": false,
+   "client_confidential": false,
+   "retention": "Kept.",
+   "deletion": "Configuration, not personal data. Kept."
+  },
+  {
+   "store": "feature_flag_targets",
+   "kind": "table",
+   "owner": "this service (Backend/schema)",
+   "category": "configuration",
+   "purpose": "Which organization, person or plan is in or out of one flag, why, and until when.",
+   "personal_data": true,
+   "client_confidential": false,
+   "retention": "While the target stands. An expired one is tidied after 30 days.",
+   "deletion": "Cascades when the flag, the organization or the account is removed; orchestration/maintenance.py's registry step drops targets that expired over 30 days ago. Every read carries its own expiry test, so an expired target is already inert."
+  },
+  {
+   "store": "feature_flag_events",
+   "kind": "table",
+   "owner": "this service (Backend/schema)",
+   "category": "audit",
+   "purpose": "Every change to a flag and its targeting, including a kill switch thrown and thrown back.",
+   "personal_data": true,
+   "client_confidential": false,
+   "retention": "Kept.",
+   "deletion": "Append-only by trigger; cascades with its flag."
+  },
+  {
+   "store": "platform_setting_versions",
+   "kind": "table",
+   "owner": "this service (Backend/schema)",
+   "category": "configuration",
+   "purpose": "Every change to a platform setting: the new value, the value it replaced, who changed it and why. Written by a trigger, so a change made by a script or straight through psql is recorded too.",
+   "personal_data": true,
+   "client_confidential": false,
+   "retention": "Kept.",
+   "deletion": "Append-only by trigger. A rollback is a new version, never an erasure."
   }
  ]
 }
