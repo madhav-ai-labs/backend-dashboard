@@ -158,13 +158,27 @@ def main() -> None:  # noqa: C901 - one suite, read top to bottom
                 not TENANT.search(joined) and "Backend.casespace" not in joined)
         actors = []
         for name in ("incidents", "cases", "jobs"):
-            for match in re.finditer(r"^def ([a-z_]+)\(actor", sources[name], re.MULTILINE):
+            # Public actions only. `_require_tables(actor, capability)` takes an
+            # actor so it can gate on permission *before* it says anything
+            # about the deployment, and is not itself an action.
+            for match in re.finditer(r"^def (?!_)([a-z_]+)\(actor", sources[name], re.MULTILINE):
                 body = sources[name][match.start():]
                 cut = body.find("\ndef ", 1)
                 if "sensitive.perform(" not in body[:cut if cut > 0 else len(body)]:
                     actors.append(f"{name}.{match.group(1)}")
         s.check("every action that takes an actor goes through sensitive.perform",
                 not actors, str(actors))
+        # A 501 naming an unapplied schema file is information about this
+        # deployment. Somebody with no permission to act should be refused
+        # before they are told it — the order `sensitive.perform` uses
+        # internally, and which a precondition in front of it would invert.
+        ungated = [name for name in ("incidents", "cases")
+                   if "sensitive.gate(actor, capability)" not in sources[name]]
+        s.check("and a precondition in front of it refuses on permission first",
+                not ungated, str(ungated))
+        s.check("…with the capability its own action is about, not a guess",
+                sources["incidents"].count('_require_tables(actor, "platform.incidents.manage")')
+                >= 3)
         s.check("raising an incident needs neither a credential nor a second person, because "
                 "during an outage the cost of not raising one is the whole review",
                 "platform.incidents.manage" not in R.PLATFORM_STEP_UP

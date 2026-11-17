@@ -2177,11 +2177,110 @@ orchestration layer already maintains.
 not applied, runs, and drops the four tables and their functions again. The append-only children
 were written with the cascade rule from the start this time, and it is measured rather than assumed.
 
-**Not yet built — the rest of the Command Center.** No usage metering, no AI model registry, no
-privacy-request workflow, no backup inventory, no communications templates, no automation engine, no
-integrations or API credentials, and no Command Center UI. `organization_departments` has a table and
-still no writer. The registry lists each of those as `not_implemented` or `scaffold_only` with a
-reason, which is the point of it.
+## Metering, the model layer, and continuity
+
+This stage's risk was inventing numbers, so each of the three parts is shaped by what can honestly
+be known.
+
+### Metering needs no table, and that is the finding
+
+The plan named `usage_events`, `usage_rollups` and `usage_quotas`. Inspection says all three already
+exist under other names:
+
+- **The event stream is `orch_jobs`.** Everything expensive goes through `request_manager.submit`,
+  so every one is a job row carrying its organization, operation, model, tokens, cost and timings.
+- **It is already durable.** `retention/deletion.py::scrub_job_records` empties a finished job's
+  payload, result and error detail and **keeps the row** — in its own words, "for counting and for
+  provenance". The metering fields survive the retention sweep by design.
+- **The quotas are `quota_limits` and the plan's own limits**, two layers that already exist.
+
+So a rollup table would be an optimisation, and over this deployment's number of jobs a premature
+one — a materialised view is the answer if it ever matters, not a second write path. What was
+genuinely missing is reading any of it **across** tenants.
+
+**Counted exactly as the enforcement counts.** If this surface counted AI runs over a rolling day
+while `orchestration/quotas.py::_plan_ai_runs` counts them since midnight UTC, the Command Center
+would show a figure that disagreed with the refusal a customer had just received. The definitions
+are copied from the enforcing code, named in `metering.DEFINITIONS`, and pinned by a check that
+reads both files. `storage_gb` — the one limit stored and not enforced — says so instead of showing
+a bar that means nothing.
+
+### The model layer is read-only, and says why
+
+The plan named `ai_providers`, `ai_models` and versioned `ai_routing_policies`. Inspection says the
+model layer configures itself from **deployment settings**: `control_plane.local_models`,
+`model_vram_gb` and `model_cost_per_1k` all read `get_settings()`, and `llm/governance.py` routes
+from the same place plus the organization's own authorization record.
+
+A control that changed the model would therefore have to put a database override in front of
+`get_settings()` on the generation path. That is a real change to how every prompt resolves, it
+needs its own verification, and a half-built version is the worst outcome available: a screen that
+looks like it switched models and did not. So `platform.ai.change` has **no route**,
+`authz/PERMISSIONS.md` reports it as having none, and `configuration.editable` is `false` with the
+reason in the response.
+
+What the surface does instead is tell the truth about the configuration in force — read from the
+same places the model layer reads, so it cannot drift — and measure what the models produced: per
+model tokens and latencies, validation outcomes, degradation classes, and external transfers counted
+from the audit stream. `ai_provenance` carries the customer's own document and paragraph references
+and **none of them is read**.
+
+### Continuity: measured where it can be, a register where it cannot
+
+Two halves, deliberately different in kind.
+
+**An objective is measured.** `service_objectives` accepts only three metrics — job success rate,
+job latency p95, queue wait p95 — each with the query behind it, refused in Python **and** by a
+CHECK. So there is no way to write down a promise nobody can check, not even from psql. That
+refusal is the guarantee.
+
+Below `minimum_samples` the answer is "not enough data", not a figure: a hundred per cent success
+rate over three jobs is not a measurement, and `value` is NULL where zero would have been a lie.
+`objective_measurements` keeps `met` and `value` NULL together by CHECK, and the `objectives`
+maintenance step records one measurement per objective so a trend exists — measuring on read is
+always current and can never answer "did we meet it last month".
+
+**A backup is a register.** Nothing in this repository takes a copy of anything. Every row is a
+person, or real infrastructure through the API, saying one was taken — and `source` says which,
+because a figure typed in and a figure reported by a backup system are worth different amounts. With
+an empty register, "how much data would we lose" answers **not known**: not zero, not the target,
+not a dash a reader could mistake for zero. `location_note` is deliberately prose rather than a path
+or a credential — nothing in the register should be enough to fetch a backup.
+
+There is no recovery-time column. A target with no restore behind it is a hope, so `restore_tests`
+records how long a restore actually took and the surface reports the longest and most recent rather
+than a promise. Recording a restore needs `platform.backups.verify` — step-up and a second person —
+because an unverified claim about recovery is the most expensive kind of wrong. Recording a backup
+is `platform.continuity.record`, a new capability, because bookkeeping and attestation are different
+weights.
+
+### A refusal-order fix the smoke test found
+
+`governance/sensitive.py::perform` checks the capability first on purpose, so that somebody without
+permission learns nothing about what the action would have done. Five services inverted that by
+checking table availability — and answering **501 naming the unapplied schema file** — before
+reaching `perform`. A caller with no permission was being told which files this deployment is
+missing.
+
+`sensitive.gate` is now called first in all eleven places, with each call site's capability read out
+of that function's own `perform` line. Measured: those routes answered 501 before and answer 403
+now. The pattern came in with Stage 4 and `operations_check` now asserts the order.
+
+### Schema and verification
+
+**`schema/platform_continuity.sql`**, yours to apply, re-runnable: `service_objectives`,
+`objective_measurements`, `backup_records`, `restore_tests`. No new schema for metering or the model
+layer, for the reasons above. Until it is applied, continuity answers 501 and names the file, and
+usage and model operations work regardless.
+
+`scratchpad/continuity_check.py` (81 checks) applies the file if it is not applied, runs, and drops
+the four tables and the function again.
+
+**Not yet built — the rest of the Command Center.** No privacy-request workflow, no communications
+templates, no automation engine, no integrations or API credentials, and no Command Center UI.
+`platform.ai.change` has no route. `organization_departments` has a table and still no writer. The
+registry lists each of those as `not_implemented` or `scaffold_only` with a reason, which is the
+point of it.
 
 ## Not built
 

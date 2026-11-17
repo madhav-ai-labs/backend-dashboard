@@ -583,16 +583,17 @@ try:
     # one that matters is `deletions` before `accounts` — an account's items
     # are removed by the walk above when they are due, and by the account's
     # own removal when they are not, so reversing those two would leave
-    # orphans. `governance`, `registry` and `complimentary` joined the list
-    # with the Command Center — expiring approvals and step-up proofs, then the
-    # product catalogue and feature-flag targets, then complimentary access
-    # running out. All three sit after the two that are ordered against each
+    # orphans. Four steps joined the list with the Command Center —
+    # `governance` (expiring approvals and step-up proofs), `registry` (the
+    # product catalogue and feature-flag targets), `complimentary` (free access
+    # running out) and `objectives` (one measurement per service objective, so
+    # a trend exists). All four sit after the two that are ordered against each
     # other and touch neither.
-    s.check("the scheduled pass has all twelve steps, items before the accounts that own them",
+    s.check("the scheduled pass has all thirteen steps, items before the accounts that own them",
             [name for name, _ in maintenance.STEPS]
             == ["deletions", "accounts", "unconfirmed_accounts", "login_throttle", "retention", "exports",
-                "governance", "registry", "complimentary", "job_records", "search_events",
-                "outbound_messages"])
+                "governance", "registry", "complimentary", "objectives", "job_records",
+                "search_events", "outbound_messages"])
 except Exception as exc:  # noqa: BLE001
     import traceback
 

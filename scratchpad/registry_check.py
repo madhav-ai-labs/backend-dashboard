@@ -192,9 +192,17 @@ def main() -> None:  # noqa: C901 - one suite, read top to bottom
     s.check("sending content to an external model reads as switched off, not as unbuilt",
             external["state"] == "disabled_by_policy",
             f"{external['state']} {external['missing_evidence']}")
-    backups = rows["platform.backups"]
-    s.check("backups and restore tests read as not implemented, so no recovery figure is ever shown",
-            backups["state"] == "not_implemented", backups["state"])
+    continuity = rows["platform.continuity"]
+    s.check("continuity reads as a scaffold at best — the objectives half is measured and the "
+            "backup half is a register nothing fills by itself",
+            catalog.rank(continuity["state"]) < catalog.rank("deprecated"), continuity["state"])
+    s.check("…and it says in words that nothing here takes a copy of anything",
+            "takes a copy" in continuity["note"])
+    model_ops = rows["platform.ai_operations"]
+    s.check("model operations reads as a scaffold, because it is read-only and says so",
+            catalog.rank(model_ops["state"]) < catalog.rank("deprecated"), model_ops["state"])
+    s.check("…and names the reason rather than leaving a missing control to be noticed",
+            "deployment settings" in model_ops["note"])
 
     domains = registry.domain_states()
     s.check("the legal ecosystem is available", domains["legal"]["state"] == "available",
