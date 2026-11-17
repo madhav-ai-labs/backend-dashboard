@@ -115,6 +115,19 @@ CREATE INDEX IF NOT EXISTS incident_events_incident_idx ON incident_events (inci
 CREATE OR REPLACE FUNCTION fn_incident_events_immutable() RETURNS TRIGGER AS $fn$
 BEGIN
     IF TG_OP = 'UPDATE' THEN
+        -- The one UPDATE that is allowed, and it is not a rewrite: the foreign
+        -- key nulling actor_id because that account was erased. Everything
+        -- else about the row has to be identical, which `to_jsonb` compares
+        -- exactly without naming columns a later ALTER might add.
+        --
+        -- Without this the key's own ON DELETE SET NULL is refused, and an
+        -- account that ever wrote a line here can never be deleted — a
+        -- constraint that cannot fire, and a privacy erasure that cannot
+        -- complete.
+        IF OLD.actor_id IS NOT NULL AND NEW.actor_id IS NULL
+           AND to_jsonb(NEW) - 'actor_id' = to_jsonb(OLD) - 'actor_id' THEN
+            RETURN NEW;
+        END IF;
         RAISE EXCEPTION 'incident_events is append-only';
     END IF;
     IF EXISTS (SELECT 1 FROM incidents WHERE id = OLD.incident_id) THEN
@@ -213,6 +226,19 @@ CREATE INDEX IF NOT EXISTS support_case_notes_case_idx ON support_case_notes (ca
 CREATE OR REPLACE FUNCTION fn_support_case_notes_immutable() RETURNS TRIGGER AS $fn$
 BEGIN
     IF TG_OP = 'UPDATE' THEN
+        -- The one UPDATE that is allowed, and it is not a rewrite: the foreign
+        -- key nulling actor_id because that account was erased. Everything
+        -- else about the row has to be identical, which `to_jsonb` compares
+        -- exactly without naming columns a later ALTER might add.
+        --
+        -- Without this the key's own ON DELETE SET NULL is refused, and an
+        -- account that ever wrote a line here can never be deleted — a
+        -- constraint that cannot fire, and a privacy erasure that cannot
+        -- complete.
+        IF OLD.actor_id IS NOT NULL AND NEW.actor_id IS NULL
+           AND to_jsonb(NEW) - 'actor_id' = to_jsonb(OLD) - 'actor_id' THEN
+            RETURN NEW;
+        END IF;
         RAISE EXCEPTION 'support_case_notes is append-only';
     END IF;
     IF EXISTS (SELECT 1 FROM support_cases WHERE id = OLD.case_id) THEN

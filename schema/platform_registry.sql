@@ -216,8 +216,22 @@ CREATE TABLE IF NOT EXISTS capability_state_events (
 CREATE INDEX IF NOT EXISTS capability_state_events_key_idx
     ON capability_state_events (capability_key, id DESC);
 
+-- Append-only, with one exception that has to exist.
+--
+-- This table has no parent to cascade from — `capability_key` is text — so a
+-- DELETE is always a rewrite and is always refused. But `actor_id` carries
+-- `ON DELETE SET NULL`, and PostgreSQL implements that as an UPDATE against
+-- this table. A trigger refusing every UPDATE therefore makes the key unable
+-- to fire, and an account that ever changed a capability's state impossible to
+-- erase. So the one allowed UPDATE is the key nulling the actor, with every
+-- other column identical.
 CREATE OR REPLACE FUNCTION fn_capability_state_events_immutable() RETURNS TRIGGER AS $fn$
 BEGIN
+    IF TG_OP = 'UPDATE'
+       AND OLD.actor_id IS NOT NULL AND NEW.actor_id IS NULL
+       AND to_jsonb(NEW) - 'actor_id' = to_jsonb(OLD) - 'actor_id' THEN
+        RETURN NEW;
+    END IF;
     RAISE EXCEPTION 'capability_state_events is append-only';
 END;
 $fn$ LANGUAGE plpgsql;
@@ -345,6 +359,19 @@ CREATE INDEX IF NOT EXISTS feature_flag_events_flag_idx ON feature_flag_events (
 CREATE OR REPLACE FUNCTION fn_feature_flag_events_immutable() RETURNS TRIGGER AS $fn$
 BEGIN
     IF TG_OP = 'UPDATE' THEN
+        -- The one UPDATE that is allowed, and it is not a rewrite: the foreign
+        -- key nulling actor_id because that account was erased. Everything
+        -- else about the row has to be identical, which `to_jsonb` compares
+        -- exactly without naming columns a later ALTER might add.
+        --
+        -- Without this the key's own ON DELETE SET NULL is refused, and an
+        -- account that ever wrote a line here can never be deleted — a
+        -- constraint that cannot fire, and a privacy erasure that cannot
+        -- complete.
+        IF OLD.actor_id IS NOT NULL AND NEW.actor_id IS NULL
+           AND to_jsonb(NEW) - 'actor_id' = to_jsonb(OLD) - 'actor_id' THEN
+            RETURN NEW;
+        END IF;
         RAISE EXCEPTION 'feature_flag_events is append-only';
     END IF;
     IF EXISTS (SELECT 1 FROM feature_flags WHERE id = OLD.flag_id) THEN
@@ -431,8 +458,18 @@ CREATE TRIGGER trg_platform_setting_version_update
     EXECUTE FUNCTION fn_platform_setting_version();
 
 -- A version row is the record of a change that happened. Nothing edits it.
+-- Append-only, except for the key nulling `changed_by` when that account is
+-- erased — which is an UPDATE, and which a trigger refusing every UPDATE would
+-- make impossible, taking the ability to delete an account with it. The value
+-- and what it replaced are untouched by that: `to_jsonb` compares the rest of
+-- the row exactly.
 CREATE OR REPLACE FUNCTION fn_platform_setting_versions_immutable() RETURNS TRIGGER AS $fn$
 BEGIN
+    IF TG_OP = 'UPDATE'
+       AND OLD.changed_by IS NOT NULL AND NEW.changed_by IS NULL
+       AND to_jsonb(NEW) - 'changed_by' = to_jsonb(OLD) - 'changed_by' THEN
+        RETURN NEW;
+    END IF;
     RAISE EXCEPTION 'platform_setting_versions is append-only';
 END;
 $fn$ LANGUAGE plpgsql;

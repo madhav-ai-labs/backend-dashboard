@@ -167,6 +167,19 @@ CREATE INDEX IF NOT EXISTS billing_refund_events_refund_idx
 CREATE OR REPLACE FUNCTION fn_billing_refund_events_immutable() RETURNS TRIGGER AS $fn$
 BEGIN
     IF TG_OP = 'UPDATE' THEN
+        -- The one UPDATE that is allowed, and it is not a rewrite: the foreign
+        -- key nulling actor_id because that account was erased. Everything
+        -- else about the row has to be identical, which `to_jsonb` compares
+        -- exactly without naming columns a later ALTER might add.
+        --
+        -- Without this the key's own ON DELETE SET NULL is refused, and an
+        -- account that ever wrote a line here can never be deleted — a
+        -- constraint that cannot fire, and a privacy erasure that cannot
+        -- complete.
+        IF OLD.actor_id IS NOT NULL AND NEW.actor_id IS NULL
+           AND to_jsonb(NEW) - 'actor_id' = to_jsonb(OLD) - 'actor_id' THEN
+            RETURN NEW;
+        END IF;
         RAISE EXCEPTION 'billing_refund_events is append-only';
     END IF;
     IF EXISTS (SELECT 1 FROM billing_refunds WHERE id = OLD.refund_id) THEN
