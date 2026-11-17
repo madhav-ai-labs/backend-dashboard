@@ -57,7 +57,16 @@ def reference(row: dict[str, Any]) -> str:
     return f"CASE-{year}-{int(row['id']):05d}"
 
 
-def _require_tables() -> None:
+def _require_tables(actor=None, capability: str | None = None) -> None:
+    """Refuse on permission before saying anything about the deployment.
+
+    The capability goes first deliberately: a 501 naming an unapplied schema
+    file is information about this deployment, and somebody with no permission
+    to act should not be told it. `sensitive.perform` applies the same order
+    internally; this keeps it when a handler has to answer before reaching it.
+    """
+    if actor is not None and capability:
+        sensitive.gate(actor, capability)
     if not available():
         raise OperationsError(
             "not_configured",
@@ -93,7 +102,7 @@ def open(actor: Principal, *, subject: str, organization_uid: str | None = None,
          reporter_email: str | None = None, priority: str = "normal",
          note_text: str | None = None, take_ownership: bool = True) -> dict[str, Any]:
     """Record that somebody asked for help."""
-    _require_tables()
+    _require_tables(actor, "platform.cases.manage")
     subject = (subject or "").strip()
     if len(subject) < 8:
         raise OperationsError("invalid", "Give the case a subject somebody else would recognise.")
@@ -137,7 +146,7 @@ def update(actor: Principal, uid: str, *, status: str | None = None, priority: s
            owner: str | None = None, incident: str | None = None,
            support_grant_uid: str | None = None) -> dict[str, Any]:
     """Move a case on, or tie it to the incident it turned out to be about."""
-    _require_tables()
+    _require_tables(actor, "platform.cases.manage")
     case = _row(uid)
     if case["status"] in ENDED and status not in (None, "open"):
         raise OperationsError("conflict", f"That case is {case['status']}. Reopen it first.",
@@ -206,7 +215,7 @@ def update(actor: Principal, uid: str, *, status: str | None = None, priority: s
 
 
 def note(actor: Principal, uid: str, *, text: str) -> dict[str, Any]:
-    _require_tables()
+    _require_tables(actor, "platform.cases.manage")
     case = _row(uid)
     text = (text or "").strip()
     if len(text) < 3:
@@ -224,7 +233,7 @@ def resolve(actor: Principal, uid: str, *, summary: str, close: bool = False) ->
     """Finish with a case. `close` is for one that needs no answer — a
     duplicate, or somebody who stopped replying — so the two are told apart in
     the record rather than both reading as solved."""
-    _require_tables()
+    _require_tables(actor, "platform.cases.manage")
     case = _row(uid)
     if case["status"] in ENDED:
         raise OperationsError("conflict", f"That case is already {case['status']}.", status=409)

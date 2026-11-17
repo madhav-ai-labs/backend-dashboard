@@ -68,7 +68,16 @@ def reference(row: dict[str, Any]) -> str:
     return f"INC-{year}-{int(row['id']):04d}"
 
 
-def _require_tables() -> None:
+def _require_tables(actor=None, capability: str | None = None) -> None:
+    """Refuse on permission before saying anything about the deployment.
+
+    The capability goes first deliberately: a 501 naming an unapplied schema
+    file is information about this deployment, and somebody with no permission
+    to act should not be told it. `sensitive.perform` applies the same order
+    internally; this keeps it when a handler has to answer before reaching it.
+    """
+    if actor is not None and capability:
+        sensitive.gate(actor, capability)
     if not available():
         raise OperationsError(
             "not_configured",
@@ -100,7 +109,7 @@ def open(actor: Principal, *, title: str, severity: str = "sev3", summary: str |
     is nothing and the cost of not raising one is the whole review, so there is
     no approval, no step-up and no required reason beyond the title.
     """
-    _require_tables()
+    _require_tables(actor, "platform.incidents.manage")
     title = (title or "").strip()
     if len(title) < 8:
         raise OperationsError("invalid", "Give the incident a title somebody else would recognise.")
@@ -146,7 +155,7 @@ def update(actor: Principal, uid: str, *, severity: str | None = None, status: s
     closing summary and setting a terminal status without one would leave the
     review with nothing to read.
     """
-    _require_tables()
+    _require_tables(actor, "platform.incidents.manage")
     incident = _row(uid)
     if incident["status"] == "resolved":
         raise OperationsError("conflict", "That incident is resolved. Raise a new one.", status=409)
@@ -213,7 +222,7 @@ def update(actor: Principal, uid: str, *, severity: str | None = None, status: s
 def note(actor: Principal, uid: str, *, text: str) -> dict[str, Any]:
     """Add a line to the timeline. The thing that gets done most, so it is the
     cheapest thing to do: one capability check and one append."""
-    _require_tables()
+    _require_tables(actor, "platform.incidents.manage")
     incident = _row(uid)
     text = (text or "").strip()
     if len(text) < 3:
@@ -228,7 +237,7 @@ def note(actor: Principal, uid: str, *, text: str) -> dict[str, Any]:
 
 def resolve(actor: Principal, uid: str, *, summary: str, reason: str = "") -> dict[str, Any]:
     """Close an incident, with the summary the review is written from."""
-    _require_tables()
+    _require_tables(actor, "platform.incidents.manage")
     incident = _row(uid)
     if incident["status"] == "resolved":
         raise OperationsError("conflict", "That incident is already resolved.", status=409)

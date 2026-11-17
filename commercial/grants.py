@@ -105,6 +105,10 @@ def live_for(organization_id: int) -> dict[str, Any] | None:
 def grant(actor: Principal, org_uid: str, *, plan_code: str, days: int, reason: str,
           password: str | None = None, totp: str | None = None) -> dict[str, Any]:
     """Put a workspace on a plan it is not paying for, until a date."""
+    # Permission first, then the deployment: a 501 naming an unapplied schema
+    # file is information about this deployment, and somebody with no permission
+    # to act should not be told it.
+    sensitive.gate(actor, "platform.grants.manage")
     if not available():
         raise GrantError(
             "not_configured",

@@ -84,6 +84,22 @@ def perform(actor: Principal, capability: str, *, action: str, payload: dict[str
         yield cur
 
 
+def gate(actor: Principal, capability: str) -> None:
+    """The capability check on its own, before anything else is said.
+
+    For a handler that has to tell the caller something about the deployment —
+    "that schema file is not applied", answered 501 — before it reaches
+    `perform`. Without this the refusal order inverts: somebody with no
+    permission learns which files are missing, which is the opposite of what
+    the ordering in `perform` is for.
+
+    Calling it and then `perform` checks the capability twice. That is a
+    dictionary lookup against a cached grant set, and the alternative is every
+    such handler getting the order right from memory.
+    """
+    guard.require_capability(capability, who=actor)
+
+
 def requirements(capability: str) -> dict[str, Any]:
     """What this capability demands, for a screen to ask for it up front.
 

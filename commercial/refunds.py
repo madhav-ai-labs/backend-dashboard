@@ -155,6 +155,10 @@ def remaining(provider_payment_id: str) -> dict[str, Any]:
 def request(actor: Principal, *, provider_payment_id: str, amount_paise: int,
             reason: str) -> dict[str, Any]:
     """Ask for money to be returned. Nothing moves until somebody else agrees."""
+    # Permission first, then the deployment: a 501 naming an unapplied schema
+    # file is information about this deployment, and somebody with no permission
+    # to act should not be told it.
+    sensitive.gate(actor, "platform.refund.request")
     if not available():
         raise RefundError(
             "not_configured",
