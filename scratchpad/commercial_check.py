@@ -50,6 +50,7 @@ os.environ.setdefault("HEALING_WORKER_ENABLED", "false")
 from authz_fixture import PASSWORD, Fixture, Suite  # noqa: E402
 
 from Backend.authz import entitlements, registry as R  # noqa: E402
+from Backend.authz.guard import AccessDenied  # noqa: E402
 from Backend.billing import fake_provider  # noqa: E402
 from Backend.billing.provider import ProviderError  # noqa: E402
 from Backend.commercial import grants, reads, refunds  # noqa: E402
@@ -399,7 +400,20 @@ def main() -> None:  # noqa: C901 - one suite, read top to bottom
         mine = refunds.request(requester, provider_payment_id=second["provider_payment_id"],
                                amount_paise=5_000,
                                reason="Asked on the wrong payment, withdrawing this one.")
+        # Two different people must be refused here, for two different reasons,
+        # and only the second proves the ownership rule. Someone who approves
+        # refunds does not hold `platform.refund.request` at all, so they are
+        # refused on permission before ownership is ever considered — which is
+        # the right order, and is why this used to pass while testing less than
+        # it looked like it did.
         err = Suite.raises(refunds.cancel, decider, mine["uid"],
+                           reason="Trying to withdraw somebody else's request.")
+        s.check("an approver cannot withdraw a request — they cannot raise one either",
+                isinstance(err, AccessDenied), f"{type(err).__name__}: {err}")
+        # A peer who *can* raise refunds still cannot withdraw this one, and
+        # that refusal comes from the row's own `requested_by`.
+        peer = staff(fx, approver, "platform.refund.request")
+        err = Suite.raises(refunds.cancel, peer, mine["uid"],
                            reason="Trying to withdraw somebody else's request.")
         s.check("somebody else cannot withdraw your request — that would be a decision",
                 isinstance(err, RefundError), f"{type(err).__name__}: {err}")

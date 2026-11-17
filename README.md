@@ -2276,11 +2276,178 @@ usage and model operations work regardless.
 `scratchpad/continuity_check.py` (81 checks) applies the file if it is not applied, runs, and drops
 the four tables and the function again.
 
-**Not yet built — the rest of the Command Center.** No privacy-request workflow, no communications
-templates, no automation engine, no integrations or API credentials, and no Command Center UI.
-`platform.ai.change` has no route. `organization_departments` has a table and still no writer. The
-registry lists each of those as `not_implemented` or `scaffold_only` with a reason, which is the
-point of it.
+## Trust and governance
+
+### `platform.audit.read` does not mean reading a customer's audit log
+
+This is the line `trust/` is built on. A firm's audit log records what its people did and to which
+matters — that is their work, and reaching it needs an approved support grant like everything else.
+There is **no route that returns a tenant's audit rows**, and `trust_check` asserts it by reading
+the source.
+
+What there is instead:
+
+- **Integrity, for everybody.** `verify_chain` recomputes a tenant's hash chain and answers whether
+  it holds, how many rows it checked, and the id of the first that did not. Nothing leaves the
+  database. That is the strongest statement a platform can make about a customer's audit log, and
+  it reads none of it.
+- **The platform's own chain** — the Madhav.ai context has no members, so everything in it is an
+  internal event by construction rather than by a filter somebody could get wrong.
+- **Staff actions about one account**, by event type: the record of what *we* did to somebody, not
+  a window onto what they did.
+
+**What the integrity check found.** Every chain belonging to a live workspace verifies. Two do not
+— both belong to organizations that no longer exist, where rows went with the organization. A chain
+with rows missing cannot verify, because removing a row *is* tampering; so `integrity()` counts
+`broken` (live) apart from `broken_orphaned`, and says why. A clean total would have hidden the
+distinction that matters.
+
+The tampered-row proof is not repeated here: `orchestration_trust_check` already tampers inside a
+rolled-back transaction and asserts `verify_chain` names that exact row. `trust_check` asserts that
+proof exists, and separately that the table itself refuses an edit.
+
+### Three named gaps, partly closed
+
+`compliance/CONTROL_REGISTER.md` lists twelve gaps. Three say the same thing:
+
+> **MON-001** alert on mass downloads · **MON-002** alert on abnormal cross-matter access attempts ·
+> **MON-010** alert on unusual AI-provider data volume — "The event is audited; nothing alerts on it."
+
+Every one of those events is already in `audit_events`. What was missing was anything that looked.
+`trust/security.py` looks: exports per account, refusals at an access boundary per account, external
+transfers per workspace, failed sign-ins — thresholds configurable, each finding naming the control
+it answers.
+
+**They do not page anybody**, and that half stays open — paging needs a channel that is not in these
+repositories. So those controls move from *nothing looks at it* to *something looks at it and writes
+it on a screen*, and every response carries that sentence. The register should say partly done, not
+Implemented.
+
+A finding is **not stored**. It is computed from the audit stream on every read, so it is always
+current with no second table to drift — and when one is worth acting on there are already two
+things that hold state: an incident, or a support case. Findings carry the actor, organization,
+action, reason code and count, and never the resource id, because a resource id names a matter.
+
+**One security action, and it only lifts.** `clear_lockout` lets somebody locked out by failed
+attempts try again. Imposing a restriction is `platform.users.suspend` or `.restrict`, which already
+exist — there is deliberately no second way to stop somebody signing in. Clearing a lockout does not
+touch a suspension, and the response says so rather than letting it read as restored.
+
+### A privacy request is an obligation, not a new machine
+
+The work that answers a data-subject request already exists and is tested: scoped exports, account
+export, deletion across every store with one recorded step per store. None of it is reimplemented.
+What was missing is the record that somebody *asked*, on a date, with a clock running — because a
+request handled perfectly and recorded nowhere cannot be shown to have been handled at all.
+
+So a step **names work done elsewhere**: `evidence_kind` and `evidence_uid` point at the export job
+or deletion request that did it, and the evidence stays where it is maintained.
+
+**The deadline is a setting, and says so.** `due_at` comes from `privacy.response_days`. This
+repository does not state how long the law allows — the risk register that would say is not on disk,
+and a statutory period invented in code is exactly the confident wrongness a compliance surface must
+not have. It is computed once at logging, so changing the setting later does not move the clock on a
+request already running.
+
+**Identity is its own column, its own status and its own check.** A request to erase somebody else's
+data is the obvious attack, so an unverified request cannot be fulfilled — refused with a sentence
+saying what that would mean.
+
+**A capability split the first run forced.** `platform.privacy.manage` was in the step-up *and*
+approval sets, which made logging that somebody asked require a second person — so the clock would
+run while two people arranged to agree about a filing. The weight moved rather than dropped:
+`platform.privacy.decide` now carries step-up and the second person, and covers closing a request,
+which is the only irreversible part. Everything before it is a record.
+
+### The evidence bundle reports its own weaknesses
+
+`POST /platform/trust/evidence` assembles the control register's counts, the data map, the processor
+list, chain integrity, the retention windows actually in force, and the privacy figures. It is
+evidence **of the system**: `contains_customer_data` is false and the suite checks that it is.
+
+It carries the register's own admission that it is *not a verified build* — the risk register it
+reads is not on disk, so the rows came from a cached extraction — rather than presenting 727
+controls as checked. Anything a bundle will not admit about itself is the first thing an auditor
+finds. Producing it needs `platform.audit.export`, which is a step-up action: taking evidence out is
+itself worth recording.
+
+### A verification bug worth naming
+
+The content check these stages lean on stripped docstrings with a regex over triple quotes — which
+in these modules also stripped **every SQL query**. The check that was meant to prove no query
+selects a customer's work was skipping the queries. It now uses `ast` to blank exactly the
+docstrings, and strips per module before joining, because concatenating first makes every module
+docstring but the first a plain expression. Both suites pass with the accurate check; the code was
+clean, the check just was not proving it.
+
+### Schema and verification
+
+**`schema/platform_privacy.sql`**, yours to apply, re-runnable: `privacy_requests`,
+`privacy_request_steps`, and the `privacy.response_days` setting. Until it is applied, privacy
+answers 501 and names the file — and the security and audit surfaces work regardless, because they
+read tables that already exist.
+
+`scratchpad/trust_check.py` (91 checks) plants real audit rows of each shape the detectors read,
+then proves none of it comes back out.
+
+**Not yet built — the rest of the Command Center.** No communications templates, no automation
+engine, no integrations or API credentials, and no Command Center UI. `platform.ai.change` has no
+route. `organization_departments` has a table and still no writer. The registry lists each of those
+as `not_implemented` or `scaffold_only` with a reason, which is the point of it.
+
+## Approvals — the second person's door
+
+    GET    /platform/approvals                  the inbox
+    GET    /platform/approvals/{uid}            one request, with what it would do
+    POST   /platform/approvals/{uid}/decide     approve or reject it
+    POST   /platform/approvals/{uid}/cancel     withdraw your own
+
+Eight capabilities require a second person before they take effect
+(`registry.PLATFORM_NEEDS_APPROVAL`): suspending an account, transferring ownership of a firm,
+changing an organization's lifecycle, closing a privacy request, verifying a backup, changing AI
+configuration, running an automation, and managing staff.
+
+**Nothing could answer them.** `governance/approvals.py` had raised, stored, hash-bound and matched
+those requests since the first stage of this work, and `approvals.decide()` had no route. Every one
+of the eight stopped at "awaiting approval" and stayed there — the machinery complete, the workflow
+a dead end. A periodic audit of the finished stages is what turned that up; no suite had noticed,
+because each tested its own half.
+
+**Deciding needs more than the power to decide.** The route checks two capabilities, not one: the
+approver must hold `platform.approvals.decide` *and* the capability the action itself needs.
+Without the second check a reviewing permission silently contains every permission it reviews, so a
+general approver could wave through a staff change or a refund they could not perform. The
+capability is read back from a row, so it is checked against the registry rather than trusted: a
+request naming something unrecognised is refused outright rather than decided, because the second
+gate would otherwise be meaningless.
+
+Where the underlying capability requires step-up, deciding requires step-up. Separation of duties
+is defeated if one stolen session can both raise a request and approve it from a second account;
+asking the approver to prove they are present is what stops that. A lighter action's approval does
+not ask.
+
+**Seeing is narrower than listing.** You can always see what you raised — following an action you
+started is not the same power as answering it. You see somebody else's only if you could decide it.
+
+### Append-only tables and erasing an account
+
+Seven append-only child tables carry `actor_id BIGINT REFERENCES app_users(id) ON DELETE SET NULL`.
+PostgreSQL implements SET NULL as an UPDATE against the referencing table, and each of those
+triggers refused *every* UPDATE — so the key could never fire, and an account that had ever written
+a line was undeletable. A constraint that cannot fire is a lie in the schema, and the shape it
+blocks is a privacy erasure.
+
+Each trigger now allows exactly one UPDATE: the key nulling the actor, with every other column
+identical, compared with `to_jsonb(NEW) - 'actor_id' = to_jsonb(OLD) - 'actor_id'` so a later ALTER
+cannot widen it. Rewriting a line is still refused, and removing one while its parent exists is
+still refused. This is the same family as the cascade bug — a trigger refusing every DELETE makes
+its own parent undeletable — which had already been shipped twice before it was noticed.
+
+Account erasure in the product empties `app_users` in place rather than deleting the row, so this
+never fired in a product path; it fired in fixtures, and it would have fired the day anything hard-
+deleted an account. `billing_refunds.requested_by` and `complimentary_grants.granted_by` stay
+`NOT NULL … ON DELETE RESTRICT` on purpose: they cannot be nulled, and a person who moved money is
+part of a financial record.
 
 ## Not built
 

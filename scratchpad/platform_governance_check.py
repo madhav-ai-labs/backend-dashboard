@@ -379,6 +379,113 @@ def main() -> None:
         execute("SET search_path TO public")
         execute(f"DROP SCHEMA IF EXISTS {BOX} CASCADE")
 
+    # -----------------------------------------------------------------------
+    # The route layer, which is what was missing until the audit found it.
+    #
+    # The database rules above are thorough and were never the gap: eight
+    # capabilities raised approval requests that no route could answer, so the
+    # separation of duties they enforce was a dead end rather than a workflow.
+    # These checks measure what the route adds on top of the engine, because
+    # the engine cannot see any of it: that an approver also holds the
+    # capability being approved, that an unrecognised capability cannot be
+    # decided at all, and that presence is proved where the action demands it.
+    # -----------------------------------------------------------------------
+    s.section("the second person's door checks more than the power to decide")
+
+    from Backend.governance import router as door
+
+    demanded: list[str] = []
+    stepped_up: list[str] = []
+    decided: list[str] = []
+    held: set[str] = set()
+
+    class Refused(Exception):
+        pass
+
+    def fake_require(capability, who=None):
+        demanded.append(capability)
+        if capability not in held:
+            raise Refused(capability)
+
+    original = (door.guard.require_capability, door.approvals.detail,
+                door.approvals.decide, door.stepup.require, door._current)
+    try:
+        door.guard.require_capability = fake_require                      # type: ignore[assignment]
+        door.stepup.require = lambda a, c, **kw: stepped_up.append(c)     # type: ignore[assignment]
+        door.approvals.decide = (                                         # type: ignore[assignment]
+            lambda a, uid, **kw: decided.append(uid) or {"uid": uid, "status": "approved"})
+        door._current = lambda: staffer("admin")                          # type: ignore[assignment]
+
+        def request_row(capability, requested_by=7):
+            return {"uid": "u-1", "capability": capability, "requested_by": requested_by,
+                    "action": "users.suspend", "payload": {}, "status": "requested"}
+
+        # 1. An approver who cannot perform the action cannot approve it.
+        door.approvals.detail = lambda uid: request_row("platform.users.suspend")
+        held = {"platform.approvals.decide"}
+        demanded.clear(); decided.clear()
+        try:
+            door.decide("u-1", door.Decision(approve=True, reason="Looks right to me."))
+            reached = True
+        except Refused:
+            reached = False
+        s.check("approving needs the reviewing capability and the action's own",
+                not reached and demanded == ["platform.approvals.decide",
+                                             "platform.users.suspend"],
+                str(demanded))
+        s.check("…and the decision never reached the engine", decided == [], str(decided))
+
+        # 2. Holding both is what lets it through.
+        held = {"platform.approvals.decide", "platform.users.suspend"}
+        demanded.clear(); decided.clear(); stepped_up.clear()
+        door.decide("u-1", door.Decision(approve=True, reason="Agreed, the account is abusive."))
+        s.check("holding both decides it", decided == ["u-1"], str(decided))
+        s.check("suspending asks the approver to prove they are present",
+                stepped_up == ["platform.users.suspend"], str(stepped_up))
+
+        # 3. A capability the registry does not know cannot be decided at all.
+        #    Without this the second gate is meaningless, because a row naming
+        #    nothing real would sail past a check for "a capability".
+        door.approvals.detail = lambda uid: request_row("platform.made.up")
+        held = {"platform.approvals.decide", "platform.made.up"}
+        demanded.clear(); decided.clear()
+        err = Suite.raises(door.decide, "u-1",
+                           door.Decision(approve=True, reason="Trying an unknown capability."))
+        s.check("a request naming an unknown capability is refused, not decided",
+                getattr(err, "status_code", None) == 409, f"{type(err).__name__}: {err}")
+        s.check("…and that refusal happened before the engine was called",
+                decided == [], str(decided))
+
+        # 4. An action that needs no step-up does not ask for one.
+        door.approvals.detail = lambda uid: request_row("platform.orgs.lifecycle")
+        held = {"platform.approvals.decide", "platform.orgs.lifecycle"}
+        stepped_up.clear(); decided.clear()
+        door.decide("u-1", door.Decision(approve=True, reason="The firm asked to be archived."))
+        needs = "platform.orgs.lifecycle" in R.PLATFORM_STEP_UP
+        s.check("step-up is asked for exactly when the capability demands it",
+                bool(stepped_up) == needs, f"stepped_up={stepped_up}, in step-up set={needs}")
+
+        # 5. Reading somebody else's request needs the power to act on it.
+        door.approvals.detail = lambda uid: request_row("platform.users.suspend",
+                                                        requested_by=999)
+        held = {"platform.admin.view"}
+        err = Suite.raises(door.one, "u-1")
+        s.check("a request you did not raise and cannot decide is not readable",
+                getattr(err, "status_code", None) == 403, f"{type(err).__name__}: {err}")
+
+        # 6. …and your own always is, because following an action you started
+        #    is not the same power as answering it.
+        mine = staffer("staff")
+        door._current = lambda: mine                                      # type: ignore[assignment]
+        door.approvals.detail = lambda uid: request_row("platform.users.suspend",
+                                                        requested_by=mine.user_id)
+        row = door.one("u-1")
+        s.check("your own request is readable without the power to decide it",
+                row["uid"] == "u-1")
+    finally:
+        (door.guard.require_capability, door.approvals.detail, door.approvals.decide,
+         door.stepup.require, door._current) = original
+
     s.finish()
 
 
