@@ -48,6 +48,7 @@ from typing import Any
 
 from Backend.authz import registry as authz_registry
 from Backend.db import db_cursor, fetch_all, fetch_one, table_exists
+from Backend.governance import sensitive
 
 log = logging.getLogger(__name__)
 
@@ -250,6 +251,11 @@ def _audit(cur, event: str, actor_id: int | None, key: str, metadata: dict[str, 
 
 def create(actor, *, key: str, name: str, description: str | None = None,
            kind: str = "rollout", capability_key: str | None = None) -> dict[str, Any]:
+    # The permission before anything is said about this deployment. A 501
+    # naming an unapplied schema file is a fact somebody with no permission has
+    # no business learning, and relying on the router to ask first is the
+    # fragility `sensitive.gate` exists to remove.
+    sensitive.gate(actor, "platform.flags.change")
     if not available():
         raise FlagError("not_configured", "Feature flags are not installed on this deployment.",
                         status=501)
@@ -284,6 +290,7 @@ def create(actor, *, key: str, name: str, description: str | None = None,
 
 
 def set_state(actor, key: str, *, state: str, reason: str) -> dict[str, Any]:
+    sensitive.gate(actor, "platform.flags.change")
     if not available():
         raise FlagError("not_configured", "Feature flags are not installed on this deployment.",
                         status=501)
@@ -351,6 +358,7 @@ def target(actor, key: str, *, scope: str, subject: int | str, enabled_for: bool
     the rule the whole repository follows, because a sweeper that never runs
     must not be able to extend anything.
     """
+    sensitive.gate(actor, "platform.flags.change")
     if not available():
         raise FlagError("not_configured", "Feature flags are not installed on this deployment.",
                         status=501)
@@ -392,6 +400,7 @@ def target(actor, key: str, *, scope: str, subject: int | str, enabled_for: bool
 
 
 def untarget(actor, key: str, *, scope: str, subject: int | str) -> dict[str, Any]:
+    sensitive.gate(actor, "platform.flags.change")
     if not available():
         raise FlagError("not_configured", "Feature flags are not installed on this deployment.",
                         status=501)

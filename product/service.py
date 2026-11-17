@@ -37,6 +37,7 @@ from typing import Any
 
 from Backend.authz import registry as authz_registry
 from Backend.db import as_jsonb, column_exists, db_cursor, fetch_all, table_exists
+from Backend.governance import sensitive
 from Backend.product import catalog
 
 log = logging.getLogger(__name__)
@@ -616,6 +617,9 @@ def set_state(actor, key: str, *, admin_state: str, reason: str) -> dict[str, An
     Refuses `disabled_by_policy` where nothing would enforce it. See the module
     docstring: the registry does not pretend to hold a switch it does not have.
     """
+    # The permission first: which schema files a deployment is missing is not
+    # something an unauthorized caller should learn from a 501.
+    sensitive.gate(actor, "platform.registry.manage")
     if not available():
         raise RegistryError("not_configured",
                             "The product registry tables are not installed on this deployment.",

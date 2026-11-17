@@ -224,6 +224,7 @@ def cancel(actor: Principal, uid: str, *, reason: str) -> dict[str, Any]:
     else withdrawing it would be a decision, and a decision is the other
     capability.
     """
+    sensitive.gate(actor, "platform.refund.request")
     if not available():
         raise RefundError("not_configured", "Refunds are not set up on this deployment.",
                           status=501)
