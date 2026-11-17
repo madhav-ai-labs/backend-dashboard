@@ -44,7 +44,7 @@ for _stream in (sys.stdout, sys.stderr):
     except Exception:  # noqa: BLE001
         pass
 
-from Backend.db import as_jsonb, db_cursor, fetch_all, fetch_one, to_jsonable  # noqa: E402
+from Backend.db import as_jsonb, db_cursor, fetch_all, fetch_one, table_exists, to_jsonable  # noqa: E402
 
 #: Every fixture email ends with this domain; `sweep` relies on it.
 DOMAIN = "authz-fixture.madhav.test"
@@ -1088,6 +1088,47 @@ def sign_contract(uid: str) -> dict:
         return {"uid": uid, "status": "contracted", "changed": cur.rowcount}
 
 
+def grant_platform(user_uid: str, granter_uid: str, *capabilities: str) -> dict:
+    """Give one staff account the named `platform.*` capabilities.
+
+    The Command Center's navigation is drawn from the granted set, so a browser
+    suite that wants to reach a section has to hold the grant — a platform role
+    alone carries none of the Command Center's capabilities, which is the point
+    of `PLATFORM_GRANTED_CAPABILITIES`.
+
+    `granter_uid` is a **different** account on purpose: `grant_no_self_grant`
+    is a same-row CHECK, so the database refuses a self-grant and no fixture
+    can pretend otherwise. Passing the same uid twice is a test that fails for
+    the right reason.
+    """
+    if not table_exists("platform_capability_grants"):
+        return {"granted": 0, "why": "platform_governance.sql is not applied"}
+    with db_cursor(commit=True) as cur:
+        cur.execute("SELECT id FROM app_users WHERE user_uid::text = %s", [user_uid])
+        user = cur.fetchone()
+        cur.execute("SELECT id FROM app_users WHERE user_uid::text = %s", [granter_uid])
+        granter = cur.fetchone()
+        if user is None or granter is None:
+            return {"granted": 0, "why": "no such account"}
+        granted = 0
+        for capability in capabilities:
+            cur.execute(
+                """
+                INSERT INTO platform_capability_grants
+                    (user_id, capability, source, reason, granted_by)
+                VALUES (%s, %s, 'direct', 'Granted by a browser suite fixture.', %s)
+                ON CONFLICT DO NOTHING
+                """,
+                [user["id"], capability, granter["id"]])
+            granted += cur.rowcount
+        # Every request reads the grant set through the authorization version,
+        # so it has to move or the next request serves the cached answer.
+        from Backend.authz.principal import bump_versions
+
+        bump_versions(cur, f"user:{int(user['id'])}")
+    return {"granted": granted, "capabilities": list(capabilities)}
+
+
 def seed_external() -> dict:
     """Three recipients for the external-viewer browser suite: a view-only
     document share, a view+comment draft share (revoked mid-suite), and a draft
@@ -1397,6 +1438,9 @@ if __name__ == "__main__":
         print(json.dumps(subscription_status(sys.argv[2])))
     elif command == "sign-contract":
         print(json.dumps(sign_contract(sys.argv[2])))
+    elif command == "grant-platform":
+        # grant-platform <user_uid> <granter_uid> <capability>...
+        print(json.dumps(grant_platform(sys.argv[2], sys.argv[3], *sys.argv[4:])))
     elif command == "seed-external":
         print(json.dumps(seed_external()))
     elif command == "revoke-share":
