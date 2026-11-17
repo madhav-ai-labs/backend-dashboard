@@ -44,14 +44,14 @@ Frontend visibility is never the authorization mechanism. The nav is shaped by
 route re-asks.
 
 
-60 capabilities. 51 need an explicit grant; 9 carry on a platform role alone. 15 need step-up, 10 need a second person. 24 have no enforcement site yet.
+61 capabilities. 52 need an explicit grant; 9 carry on a platform role alone. 15 need step-up, 10 need a second person. 20 have no enforcement site yet.
 
 | Spec permission | Canonical key | What it permits | Role | Grant | Scope | Step-up | Approval | Enforced at | Covered by |
 |---|---|---|---|---|---|---|---|---|---|
 |  | `platform.corpus.review` | approve/revert global corpus corrections | staff | role alone | platform | — | — | `healing/router.py:31` | authz_engine_check, platform_governance_check |
 | configuration.manage | `platform.settings.manage` | external share durations and limits | admin | role alone | platform | — | — | `product/router.py:265`, `sharing/service.py:492` | access_controls_check, authz_engine_check, platform_governance_check, registry_check |
 |  | `platform.share.extend` | extend an external share beyond its original expiry | staff | role alone | platform | — | — | `sharing/service.py:392`, `sharing/service.py:434`, `sharing/service.py:461`, `sharing/service.py:486` | platform_governance_check |
-| diagnostics.view | `platform.admin.view` | database/embedding/search diagnostics | staff | role alone | platform | — | — | `admin/router.py:22`, `operations/router.py:91`, `provisioning/router.py:335`, `provisioning/router.py:350` | platform_governance_check, support_access_check |
+| diagnostics.view | `platform.admin.view` | database/embedding/search diagnostics | staff | role alone | platform | — | — | `admin/router.py:22`, `operations/router.py:101`, `provisioning/router.py:335`, `provisioning/router.py:350` | platform_governance_check, support_access_check |
 | plan.catalogue.manage | `platform.commercial.manage` | the plan catalogue, contracts, subscriptions, reconciliation | admin | role alone | platform | — | — | `billing/router.py:177`, `billing/router.py:201`, `provisioning/router.py:118`, `provisioning/router.py:142`, `provisioning/router.py:182`, `provisioning/router.py:218`, `provisioning/router.py:253`, `provisioning/router.py:277` | platform_governance_check |
 | provisioning.run | `platform.provisioning.run` | create and resume provisioning runs | admin | role alone | platform | — | — | `provisioning/router.py:76`, `provisioning/service.py:54` | platform_governance_check |
 | diagnostic.access.request | `platform.support.request` | ask for scoped support access to a customer workspace | staff | role alone | platform | — | second person (own record) | `support/router.py:122`, `support/service.py:126`, `support/service.py:408`, `support/service.py:437` | commercial_check, platform_governance_check |
@@ -84,15 +84,15 @@ route re-asks.
 | billing.refund.initiate | `platform.refund.request` | request — refund | admin | grant required | platform, or one organization | — | second person (own record) | `commercial/refunds.py:177`, `commercial/router.py:184` | commercial_check, platform_governance_check |
 | billing.refund.approve | `platform.refund.approve` | never your own, like support.approve | admin | grant required | platform, or one organization | yes | — | `commercial/refunds.py:276`, `commercial/router.py:176` | commercial_check, platform_governance_check |
 | billing.complimentary.grant | `platform.grants.manage` | manage — grants | admin | grant required | platform, or one organization | yes | — | `commercial/grants.py:125`, `commercial/grants.py:192` | commercial_check |
-| incident.view | `platform.incidents.read` | read — incidents | staff | grant required | platform, or one organization | — | — | `operations/router.py:79`, `operations/router.py:167`, `operations/router.py:198` | operations_check |
+| incident.view | `platform.incidents.read` | read — incidents | staff | grant required | platform, or one organization | — | — | `operations/router.py:89`, `operations/router.py:177`, `operations/router.py:208` | operations_check |
 | incident.manage | `platform.incidents.manage` | manage — incidents | admin | grant required | platform, or one organization | — | — | `operations/incidents.py:110`, `operations/incidents.py:168`, `operations/incidents.py:221`, `operations/incidents.py:242` | operations_check |
-| job.view | `platform.jobs.read` | read — jobs | staff | grant required | platform, or one organization | — | — | `operations/router.py:107`, `operations/router.py:113`, `operations/router.py:130`, `operations/router.py:137` | operations_check |
+| job.view | `platform.jobs.read` | read — jobs | staff | grant required | platform, or one organization | — | — | `operations/router.py:117`, `operations/router.py:123`, `operations/router.py:140`, `operations/router.py:147` | operations_check |
 | job.retry | `platform.jobs.retry` | retry — jobs | admin | grant required | platform, or one organization | — | — | `operations/jobs.py:253` | operations_check |
-| support.case.view | `platform.cases.read` | support cases | staff | grant required | platform, or one organization | — | — | `operations/router.py:256`, `operations/router.py:292` | operations_check |
+| support.case.view | `platform.cases.read` | support cases | staff | grant required | platform, or one organization | — | — | `operations/router.py:266`, `operations/router.py:302` | operations_check |
 | support.case.manage | `platform.cases.manage` | manage — cases | admin | grant required | platform, or one organization | — | — | `operations/cases.py:109`, `operations/cases.py:166`, `operations/cases.py:214`, `operations/cases.py:236` | operations_check |
-| ai.configuration.view | `platform.ai.read` | read — ai | staff | grant required | platform, or one organization | — | — | **no route yet** | — |
-| ai.routing.change | `platform.ai.change` | models, routing policy, fallbacks | admin | grant required | platform, or one organization | yes | second person | **no route yet** | — |
-| usage.metering.view | `platform.usage.read` | read — usage | staff | grant required | platform, or one organization | — | — | **no route yet** | — |
+| ai.configuration.view | `platform.ai.read` | read — ai | staff | grant required | platform, or one organization | — | — | `operations/router.py:416` | — |
+| ai.routing.change | `platform.ai.change` | models, routing policy, fallbacks | admin | grant required | platform, or one organization | yes | second person | **no route yet** | continuity_check |
+| usage.metering.view | `platform.usage.read` | read — usage | staff | grant required | platform, or one organization | — | — | `operations/router.py:366`, `operations/router.py:373`, `operations/router.py:382`, `operations/router.py:395` | continuity_check |
 | privacy.request.view | `platform.privacy.read` | read — privacy | staff | grant required | platform, or one organization | — | — | **no route yet** | — |
 | privacy.request.fulfil | `platform.privacy.manage` | manage — privacy | admin | grant required | platform, or one organization | yes | second person | **no route yet** | — |
 | security.event.view | `platform.security.read` | read — security | staff | grant required | platform, or one organization | — | — | **no route yet** | — |
@@ -106,8 +106,9 @@ route re-asks.
 | automation.run | `platform.automation.run` | run — automation | admin | grant required | platform, or one organization | yes | second person | **no route yet** | — |
 | integration.view | `platform.integrations.read` | read — integrations | staff | grant required | platform, or one organization | — | — | **no route yet** | — |
 | integration.manage | `platform.integrations.manage` | manage — integrations | admin | grant required | platform, or one organization | yes | — | **no route yet** | — |
-| continuity.view | `platform.backups.read` | read — backups | staff | grant required | platform, or one organization | — | — | **no route yet** | — |
-| continuity.restore.verify | `platform.backups.verify` | verify — backups | admin | grant required | platform, or one organization | yes | second person | **no route yet** | — |
+| continuity.view | `platform.backups.read` | read — backups | staff | grant required | platform, or one organization | — | — | `operations/router.py:433` | — |
+| continuity.record | `platform.continuity.record` | record — continuity | admin | grant required | platform, or one organization | — | — | `operations/continuity.py:239`, `operations/continuity.py:293` | continuity_check |
+| continuity.restore.verify | `platform.backups.verify` | verify — backups | admin | grant required | platform, or one organization | yes | second person | `operations/continuity.py:335` | continuity_check |
 
 ## Capabilities with no enforcement site
 
@@ -119,9 +120,7 @@ The vocabulary is deliberately ahead of the surfaces. Each of these is declared,
 * `platform.staff.manage`
 * `platform.approvals.decide`
 * `platform.elevation.request`
-* `platform.ai.read`
 * `platform.ai.change`
-* `platform.usage.read`
 * `platform.privacy.read`
 * `platform.privacy.manage`
 * `platform.security.read`
@@ -135,5 +134,3 @@ The vocabulary is deliberately ahead of the surfaces. Each of these is declared,
 * `platform.automation.run`
 * `platform.integrations.read`
 * `platform.integrations.manage`
-* `platform.backups.read`
-* `platform.backups.verify`

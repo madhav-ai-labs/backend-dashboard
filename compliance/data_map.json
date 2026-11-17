@@ -1639,6 +1639,50 @@
    "client_confidential": false,
    "retention": "Kept with its case.",
    "deletion": "Append-only by trigger while the case exists, and removed with it."
+  },
+  {
+   "store": "service_objectives",
+   "kind": "table",
+   "owner": "this service (Backend/schema)",
+   "category": "operational",
+   "purpose": "A promise about the service: the metric, the target, the window and the sample floor below which it reports 'not enough data'. Only the three metrics this system can measure from its own job records may be named; the database refuses the rest.",
+   "personal_data": false,
+   "client_confidential": false,
+   "retention": "Kept. An objective is what a later reader compares the measurements against.",
+   "deletion": "Removed deliberately, and takes its measurements with it. Holds no customer data."
+  },
+  {
+   "store": "objective_measurements",
+   "kind": "table",
+   "owner": "this service (Backend/schema)",
+   "category": "operational",
+   "purpose": "What a measurement found, kept so a trend exists. A null value means there was not enough data to measure, which is a different answer from zero.",
+   "personal_data": false,
+   "client_confidential": false,
+   "retention": "Kept with its objective.",
+   "deletion": "Append-only by trigger while the objective exists, and removed with it."
+  },
+  {
+   "store": "backup_records",
+   "kind": "table",
+   "owner": "this service (Backend/schema)",
+   "category": "backup",
+   "purpose": "A register of copies taken: what was copied, when, whether it worked, roughly where it is, and whether a person entered the row or infrastructure reported it. Deliberately holds no path and no credential — nothing here should be enough to fetch a backup.",
+   "personal_data": true,
+   "client_confidential": false,
+   "retention": "Kept. Nothing in this service takes a backup, so the register is the only record that one exists.",
+   "deletion": "Removed deliberately. Holds no customer data."
+  },
+  {
+   "store": "restore_tests",
+   "kind": "table",
+   "owner": "this service (Backend/schema)",
+   "category": "backup",
+   "purpose": "A record that somebody restored a copy and what happened: the outcome, how long it took, and what was lost in words. The only honest basis for a recovery time, because a target with no restore behind it is a hope.",
+   "personal_data": true,
+   "client_confidential": false,
+   "retention": "Kept.",
+   "deletion": "Removed deliberately. Holds no customer data."
   }
  ]
 }

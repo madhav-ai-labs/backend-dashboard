@@ -719,12 +719,43 @@ CAPABILITIES: tuple[Capability, ...] = (
              "never shown as if they were.",
     ),
     Capability(
-        "platform.backups", "Backups and restore tests", "command_center",
-        "Recording backup runs, restore verifications and recovery objectives.",
-        declared="not_implemented",
+        "platform.continuity", "Objectives and the backup register", "command_center",
+        "Service objectives measured against real job records, and a register of backups and "
+        "restore tests.",
+        declared="scaffold_only",
+        evidence=(module("Backend.operations.continuity"), table("service_objectives"),
+                  table("backup_records")),
         domains=("legal", "education", "corporate", "ca"),
-        note="No backup infrastructure exists in this repository. Any figure shown for a "
-             "recovery point or a restore time would be invented, so none is.",
+        note="The objectives half is real: a promise can only be recorded over one of three "
+             "metrics this system measures from `orch_jobs`, and the database refuses the rest. "
+             "The backup half is a register, not infrastructure — nothing here takes a copy of "
+             "anything, so every row was entered by a person or reported through the API, and an "
+             "empty register answers 'not known' rather than zero.",
+    ),
+    Capability(
+        "platform.usage_metering", "Usage metering", "command_center",
+        "What the product was used for, across every tenant, and each workspace's usage against "
+        "the limits its plan states.",
+        evidence=(module("Backend.operations.metering"), table("orch_jobs")),
+        domains=("legal", "education"),
+        note="No usage table: the event stream is `orch_jobs`, which carries the organization, "
+             "operation, model, tokens, cost and timings of every expensive thing and keeps them "
+             "through the retention sweep. The counts are the enforcing code's own definitions, "
+             "so this cannot disagree with a refusal a customer received.",
+    ),
+    Capability(
+        "platform.ai_operations", "Model operations", "command_center",
+        "How the model layer is configured, the rules that route a prompt, and what the models "
+        "actually produced.",
+        declared="scaffold_only",
+        evidence=(module("Backend.operations.ai"), module("Backend.llm.governance")),
+        depends_on=("ai.generation",),
+        domains=("legal", "education"),
+        note="Read-only, and that is the honest state rather than an omission. The model layer "
+             "resolves its models, VRAM table, costs and fallback from deployment settings, so a "
+             "control that appeared to switch models would not. Making it changeable means putting "
+             "a database override in front of `get_settings()` on the generation path, which needs "
+             "its own stage and its own verification. `platform.ai.change` has no route.",
     ),
     Capability(
         "platform.infrastructure_metrics", "Infrastructure metrics", "infrastructure",

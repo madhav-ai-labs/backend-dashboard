@@ -92,6 +92,7 @@ SPEC_NAMES: dict[str, str] = {
     "platform.integrations.read": "integration.view",
     "platform.integrations.manage": "integration.manage",
     "platform.backups.read": "continuity.view",
+    "platform.continuity.record": "continuity.record",
     "platform.backups.verify": "continuity.restore.verify",
     "platform.support.request": "diagnostic.access.request",
     "platform.support.approve": "diagnostic.access.approve",
