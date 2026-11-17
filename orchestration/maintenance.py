@@ -253,6 +253,26 @@ def _complimentary_lapse() -> dict[str, Any]:
         return grants.lapse_due(cur)
 
 
+def _objective_measurements() -> dict[str, Any]:
+    """Record one measurement per service objective, so a trend exists.
+
+    Measuring on read is always current and can never answer "did we meet it
+    last month", which is the question an objective is written for. Each
+    measurement is an append; nothing is recomputed and nothing is overwritten,
+    so a missed pass is a gap in the trend and never a wrong figure.
+
+    Housekeeping: if it never runs, every objective still reads correctly when
+    looked at — it simply has no history behind it.
+    """
+    from Backend.db import db_cursor
+    from Backend.operations import continuity
+
+    if not continuity.available():
+        return {"skipped": "not_installed"}
+    with db_cursor(commit=True) as cur:
+        return continuity.measure_all(cur)
+
+
 STEPS: tuple[tuple[str, Callable[[], dict[str, Any]]], ...] = (
     ("deletions", _due_deletions),
     # After the items: an account's own content is removed by the walk above
@@ -265,6 +285,7 @@ STEPS: tuple[tuple[str, Callable[[], dict[str, Any]]], ...] = (
     ("governance", _governance_expiry),
     ("registry", _registry_converge),
     ("complimentary", _complimentary_lapse),
+    ("objectives", _objective_measurements),
     ("job_records", prune_job_records),
     ("search_events", prune_search_events),
     ("outbound_messages", prune_outbound_messages),

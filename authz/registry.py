@@ -258,6 +258,11 @@ _PLATFORM_COMMAND_CENTRE: tuple[str, ...] = (
 
     # -- Continuity --------------------------------------------------------
     "platform.backups.read",
+    # Writing down that a copy was taken, or what the service promises.
+    # Separate from `.verify` because recording a fact and attesting that a
+    # restore worked are different weights: one is bookkeeping and the other
+    # is the claim a recovery plan rests on.
+    "platform.continuity.record",
     "platform.backups.verify",
 )
 

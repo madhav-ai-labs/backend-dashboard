@@ -16,6 +16,15 @@
     POST   /platform/operations/incidents/{uid}/notes    a line on the timeline
     POST   /platform/operations/incidents/{uid}/resolve  with the closing summary
 
+    GET    /platform/operations/usage                   what the product was used for
+    GET    /platform/operations/usage/organizations     each workspace's usage
+    GET    /platform/operations/usage/capacity          the quota table
+    GET    /platform/operations/ai                      the model layer, and what it did
+    GET    /platform/operations/continuity              objectives, backups, restore tests
+    PUT    /platform/operations/continuity/objectives   record a measurable promise
+    POST   /platform/operations/continuity/backups      a copy was taken
+    POST   /platform/operations/continuity/restore-tests  and somebody restored it
+
     GET    /platform/operations/cases                   support cases
     POST   /platform/operations/cases                   record a request for help
     GET    /platform/operations/cases/{uid}              one, with its notes
@@ -52,7 +61,8 @@ from fastapi import APIRouter, HTTPException, Query
 from pydantic import Field
 
 from Backend.authz import guard
-from Backend.operations import cases, incidents, jobs, overview
+from Backend.operations import (ai, cases, continuity, incidents, jobs, metering,
+                                overview)
 from Backend.security.models import StrictModel
 
 router = APIRouter(prefix="/platform/operations", tags=["Platform operations"])
@@ -337,3 +347,169 @@ class CaseResolution(StrictModel):
 @router.post("/cases/{uid}/resolve")
 def resolve_case(uid: str, payload: CaseResolution):
     return cases.resolve(_current(), uid, summary=payload.summary, close=payload.close)
+
+
+# ---------------------------------------------------------------------------
+# Usage
+# ---------------------------------------------------------------------------
+
+@router.get("/usage")
+def usage_totals(days: int = Query(30, ge=1, le=365)):
+    """What the product was used for, across every tenant.
+
+    There is no usage table: the event stream is `orch_jobs`, which already
+    carries the organization, operation, model, tokens, cost and timings of
+    every expensive thing — and keeps them through the retention sweep, which
+    empties a job's payload and result and leaves the row "for counting". A
+    second one would be a second source of truth for how much a customer used.
+    """
+    guard.require_capability("platform.usage.read")
+    return metering.totals(days=days)
+
+
+@router.get("/usage/organizations")
+def usage_by_organization(days: int = Query(30, ge=1, le=365),
+                          limit: int = Query(50, ge=1, le=200)):
+    guard.require_capability("platform.usage.read")
+    return {"results": metering.by_organization(days=days, limit=limit)}
+
+
+@router.get("/usage/capacity")
+def usage_capacity():
+    """Operational capacity the platform tunes, which is not what a plan was
+    sold with. Both are shown, because confusing them is how a capacity problem
+    gets explained to a customer as a billing one."""
+    guard.require_capability("platform.usage.read")
+    return metering.capacity()
+
+
+@router.get("/usage/organizations/{org_uid}")
+def usage_for_organization(org_uid: str, days: int = Query(30, ge=1, le=365)):
+    """One workspace's usage, and what its plan allows.
+
+    Each limit says how it is counted, in the enforcing code's own words. If
+    this page counted AI runs over a rolling day while the enforcement counts
+    them since midnight UTC, it would show a figure that disagreed with the
+    refusal the customer had just received.
+    """
+    guard.require_capability("platform.usage.read")
+    found = metering.organization(org_uid, days=days)
+    if found is None:
+        raise HTTPException(status_code=404, detail={"code": "not_found",
+                                                     "message": "No such organization."})
+    return found
+
+
+# ---------------------------------------------------------------------------
+# The model layer
+# ---------------------------------------------------------------------------
+
+@router.get("/ai")
+def ai_state(days: int = Query(7, ge=1, le=90)):
+    """How the model layer is configured, and what it actually did.
+
+    `configuration.editable` is **false**, and the response says why: the model
+    layer reads deployment settings, so a control here that appeared to switch
+    models would not. `platform.ai.change` has no route for that reason, and
+    `authz/PERMISSIONS.md` reports it as having none.
+    """
+    guard.require_capability("platform.ai.read")
+    return {"configuration": ai.configuration(), "routing": ai.routing(),
+            "behaviour": ai.behaviour(days=days)}
+
+
+# ---------------------------------------------------------------------------
+# Continuity
+# ---------------------------------------------------------------------------
+
+@router.get("/continuity")
+def continuity_summary():
+    """What we promise, whether we met it, and what we have a copy of.
+
+    Nothing in this deployment takes a backup. With an empty register,
+    `backups.recorded` is false and every figure under it is null with a
+    sentence saying why — never zero, and never the target.
+    """
+    guard.require_capability("platform.backups.read")
+    return continuity.summary()
+
+
+class Objective(StrictModel):
+    name: str = Field(min_length=8, max_length=200)
+    #: Only what this system can measure from the job records it keeps. The
+    #: database carries the same list as a CHECK, so an unmeasurable promise is
+    #: refused even from psql.
+    metric: Literal["job_success_rate", "job_latency_p95_seconds", "queue_wait_p95_seconds"]
+    target: float = Field(ge=0)
+    comparison: Literal["at_least", "at_most"]
+    operation: str | None = Field(default=None, max_length=120)
+    window_days: int = Field(default=30, ge=1, le=90)
+    #: Below this many samples the objective reports "not enough data" rather
+    #: than a figure. A hundred per cent over three jobs is not a measurement.
+    minimum_samples: int = Field(default=20, ge=1, le=100000)
+    notes: str | None = Field(default=None, max_length=2000)
+    enabled: bool = True
+
+
+@router.put("/continuity/objectives")
+def set_objective(payload: Objective):
+    """Record a promise about the service — only one that can be checked."""
+    return continuity.set_objective(
+        _current(), name=payload.name, metric=payload.metric, target=payload.target,
+        comparison=payload.comparison, operation=payload.operation,
+        window_days=payload.window_days, minimum_samples=payload.minimum_samples,
+        notes=payload.notes, enabled=payload.enabled)
+
+
+class BackupRecord(StrictModel):
+    target: Literal["database", "storage", "other"]
+    status: Literal["succeeded", "failed", "partial"]
+    started_at: str = Field(min_length=10, max_length=40)
+    finished_at: str | None = Field(default=None, max_length=40)
+    size_bytes: int | None = Field(default=None, ge=0)
+    #: Where it is, in words. Deliberately not a path or a credential: this
+    #: register says a copy exists and roughly where to ask for it, and nothing
+    #: in it should ever be enough to fetch one.
+    location_note: str | None = Field(default=None, max_length=500)
+    notes: str | None = Field(default=None, max_length=2000)
+    #: Whether a person typed this in or infrastructure reported it. Kept
+    #: because the two are worth different amounts.
+    source: Literal["manual", "api"] = "manual"
+
+
+@router.post("/continuity/backups", status_code=201)
+def record_backup(payload: BackupRecord):
+    """Record that a copy was taken. This takes no copy."""
+    return continuity.record_backup(
+        _current(), target=payload.target, status=payload.status, started_at=payload.started_at,
+        finished_at=payload.finished_at, size_bytes=payload.size_bytes,
+        location_note=payload.location_note, notes=payload.notes, source=payload.source)
+
+
+class RestoreTest(StrictModel):
+    performed_at: str = Field(min_length=10, max_length=40)
+    outcome: Literal["succeeded", "failed", "partial"]
+    backup_uid: str | None = Field(default=None, max_length=64)
+    duration_minutes: int | None = Field(default=None, ge=0, le=100000)
+    #: What was lost, in words. Not a number: "the last eleven minutes of
+    #: writes" is a finding, and a column of minutes invites an average.
+    data_loss_note: str | None = Field(default=None, max_length=500)
+    restored_to: str | None = Field(default=None, max_length=200)
+    notes: str | None = Field(default=None, max_length=2000)
+    password: str | None = Field(default=None, max_length=512)
+    totp: str | None = Field(default=None, max_length=12)
+
+
+@router.post("/continuity/restore-tests", status_code=201)
+def record_restore(payload: RestoreTest):
+    """Record that somebody restored a copy, and what happened.
+
+    `platform.backups.verify`, which needs step-up and a second person: this is
+    the record a recovery claim rests on, and an unverified claim about recovery
+    is the most expensive kind of wrong.
+    """
+    return continuity.record_restore(
+        _current(), performed_at=payload.performed_at, outcome=payload.outcome,
+        backup_uid=payload.backup_uid, duration_minutes=payload.duration_minutes,
+        data_loss_note=payload.data_loss_note, restored_to=payload.restored_to,
+        notes=payload.notes, password=payload.password, totp=payload.totp)
