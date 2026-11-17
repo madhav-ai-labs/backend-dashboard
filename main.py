@@ -55,6 +55,9 @@ from Backend.directory import DirectoryError
 from Backend.directory.router import router as directory_router
 from Backend.governance.approvals import ApprovalError, ApprovalRequired
 from Backend.operations import OperationsError
+from Backend.trust import TrustError
+from Backend.governance.router import router as approvals_router
+from Backend.trust.router import router as trust_router
 from Backend.operations.router import router as operations_router
 from Backend.product.flags import FlagError
 from Backend.product.router import router as product_router, public_router as registry_router
@@ -233,6 +236,14 @@ app.include_router(commercial_router)
 # Operations: what is failing across every tenant, incidents and support
 # cases. Shapes only — never a payload, a result or an error's own words.
 app.include_router(operations_router)
+# Trust and governance: privacy obligations, the security signals the audit
+# stream was already recording, chain verification across every tenant, and the
+# compliance evidence bundle.
+app.include_router(trust_router)
+# Approvals: the second person's door. Eight capabilities raise a request that
+# nothing could answer until this router existed -- the engine was complete and
+# the workflow was a dead end.
+app.include_router(approvals_router)
 # Support access: staff-only, two-person, and refused every resource action.
 app.include_router(support_router)
 # Retention, deletion and legal hold: a data lifecycle of its own, never
@@ -424,6 +435,11 @@ async def grant_error(_: Request, err: GrantError):
 
 @app.exception_handler(OperationsError)
 async def operations_error(_: Request, err: OperationsError):
+    return _error(err.status, err.code, err.message)
+
+
+@app.exception_handler(TrustError)
+async def trust_error(_: Request, err: TrustError):
     return _error(err.status, err.code, err.message)
 
 
