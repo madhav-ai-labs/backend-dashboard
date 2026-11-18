@@ -82,6 +82,15 @@ CREATE TABLE IF NOT EXISTS privacy_requests (
     created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
 
+    -- One of the two must be set, and this constraint is coupled to
+    -- `subject_user_id`'s ON DELETE SET NULL in a way worth stating plainly:
+    -- if a request is logged with only an account id, erasing that account
+    -- nulls it, leaves neither column set, and the delete is **refused**. The
+    -- record of an erasure request would be the thing preventing the erasure.
+    --
+    -- `trust/privacy.py::log` therefore always snapshots the address when it
+    -- resolves an account, so the row survives the account. Do not remove that
+    -- snapshot without also relaxing this.
     CONSTRAINT privacy_has_a_subject
         CHECK (subject_user_id IS NOT NULL OR subject_email IS NOT NULL),
     CONSTRAINT privacy_closed_is_timed
