@@ -237,7 +237,16 @@ _PLATFORM_COMMAND_CENTRE: tuple[str, ...] = (
 
     # -- Trust and governance ----------------------------------------------
     "platform.privacy.read",
+    # Routine casework on a data-subject request: logging that somebody asked,
+    # recording who they were shown to be, and noting what was done. All of it
+    # has to be fast — the response clock starts when the person asks, and a
+    # request nobody can log is a request nobody can answer.
     "platform.privacy.manage",
+    # Closing one: fulfilled, refused or withdrawn. This is where the weight
+    # is, so this is what carries the step-up and the second person. Fulfilling
+    # an erasure is irreversible and refusing one is a decision somebody may
+    # have to defend; everything before it is a record.
+    "platform.privacy.decide",
     "platform.security.read",
     "platform.security.restrict",
     "platform.audit.read",
@@ -246,6 +255,12 @@ _PLATFORM_COMMAND_CENTRE: tuple[str, ...] = (
     # -- Communications ----------------------------------------------------
     "platform.comms.read",
     "platform.comms.send",
+    # Messaging a workspace and messaging every customer are different acts,
+    # so they are different capabilities. A targeted announcement should stay
+    # easy; one that goes out above `comms.approval_recipient_threshold`
+    # recipients is irreversible and is read as the company speaking, and this
+    # is the key that carries step-up and a second person for it.
+    "platform.comms.broadcast",
 
     # -- Automation --------------------------------------------------------
     "platform.automation.read",
@@ -339,9 +354,9 @@ PLATFORM_STEP_UP: frozenset[str] = frozenset({
     "platform.users.suspend", "platform.users.restrict", "platform.users.revoke_sessions",
     "platform.orgs.transfer_ownership", "platform.orgs.lifecycle",
     "platform.staff.manage", "platform.refund.approve", "platform.grants.manage",
-    "platform.ai.change", "platform.security.restrict", "platform.privacy.manage",
+    "platform.ai.change", "platform.security.restrict", "platform.privacy.decide",
     "platform.audit.export", "platform.backups.verify", "platform.integrations.manage",
-    "platform.automation.run",
+    "platform.automation.run", "platform.comms.broadcast",
 })
 
 #: Actions a second, different person must approve through
@@ -370,8 +385,20 @@ PLATFORM_NEEDS_APPROVAL: frozenset[str] = frozenset({
     # suspend the person's entire account, which is the wrong tool.
     "platform.users.suspend",
     "platform.orgs.transfer_ownership", "platform.orgs.lifecycle", "platform.staff.manage",
-    "platform.privacy.manage", "platform.ai.change",
+    # `platform.privacy.manage` is deliberately not here, and
+    # `platform.privacy.decide` is. Logging that somebody asked, verifying who
+    # they are and recording a step are casework against a running clock;
+    # requiring a second person for each would mean the clock ran while two
+    # people arranged to agree about a filing. Closing the request is the
+    # irreversible half, and that is what two people decide.
+    "platform.privacy.decide", "platform.ai.change",
     "platform.backups.verify", "platform.automation.run",
+    # `platform.comms.send` is deliberately not here, and
+    # `platform.comms.broadcast` is. A note to one workspace should not need two
+    # people; a message to every customer cannot be recalled and is read as the
+    # company speaking. The threshold between them is
+    # `comms.approval_recipient_threshold`, a setting rather than a constant.
+    "platform.comms.broadcast",
 })
 
 #: Capabilities that need a second, different person through a mechanism of
