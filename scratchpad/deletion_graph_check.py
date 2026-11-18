@@ -589,10 +589,10 @@ try:
     # running out) and `objectives` (one measurement per service objective, so
     # a trend exists). All four sit after the two that are ordered against each
     # other and touch neither.
-    s.check("the scheduled pass has all thirteen steps, items before the accounts that own them",
+    s.check("the scheduled pass has all fourteen steps, items before the accounts that own them",
             [name for name, _ in maintenance.STEPS]
             == ["deletions", "accounts", "unconfirmed_accounts", "login_throttle", "retention", "exports",
-                "governance", "registry", "complimentary", "objectives", "job_records",
+                "governance", "registry", "complimentary", "objectives", "privacy", "job_records",
                 "search_events", "outbound_messages"])
 except Exception as exc:  # noqa: BLE001
     import traceback

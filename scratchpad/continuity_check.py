@@ -67,9 +67,27 @@ def _code_only(source: str) -> str:
     anywhere would fail on the comment that explains why the column is left
     alone, which would make the check an argument against documenting the rule.
     """
-    without_docstrings = re.sub('"""(?:.|\n)*?"""', "", source)
-    kept = [line for line in without_docstrings.splitlines()
-            if not line.lstrip().startswith("#")]
+    import ast
+
+    lines = source.splitlines()
+    blank: set[int] = set()
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:  # pragma: no cover - a file that does not parse fails elsewhere
+        tree = None
+    if tree is not None:
+        for node in ast.walk(tree):
+            if not isinstance(node, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef,
+                                     ast.ClassDef)):
+                continue
+            body = getattr(node, "body", None)
+            if not body or not isinstance(body[0], ast.Expr):
+                continue
+            first = body[0].value
+            if isinstance(first, ast.Constant) and isinstance(first.value, str):
+                blank.update(range(first.lineno - 1, (first.end_lineno or first.lineno)))
+    kept = [line for index, line in enumerate(lines)
+            if index not in blank and not line.lstrip().startswith("#")]
     return "\n".join(kept)
 
 
@@ -155,7 +173,12 @@ def main() -> None:  # noqa: C901 - one suite, read top to bottom
         # would teach everyone to stop writing them.
         FORBIDDEN = ("j.payload", "j.result", "j.error_detail", ".case_uid", "source_documents",
                      "source_chunks", "source_paragraphs")
-        named = [c for c in FORBIDDEN if c in _code_only(joined)]
+        # Stripped per module, then joined: concatenating first makes every
+        # module docstring but the first a plain expression, which `ast`
+        # correctly does not treat as a docstring — and the check then
+        # fails on the sentence explaining the rule.
+        code = "\n".join(_code_only(src) for src in sources.values())
+        named = [c for c in FORBIDDEN if c in code]
         s.check("and none of them selects a job's or a result's own content",
                 not named, str(named))
         s.check("…and ai.py does say in prose that it leaves those alone",
