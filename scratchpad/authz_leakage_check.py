@@ -125,7 +125,8 @@ try:
     # mounted under /platform, and every module in those routers' packages, is
     # scanned.
     PLATFORM_PACKAGES = ("provisioning", "support", "product", "governance", "security",
-                         "directory", "commercial", "operations", "trust")
+                         "directory", "commercial", "operations", "trust", "comms",
+                         "automation")
     platform_routers = set()
     for path in BACKEND.rglob("*.py"):
         rel = path.relative_to(BACKEND).as_posix()
@@ -133,11 +134,12 @@ try:
             continue
         if 'APIRouter(prefix="/platform' in path.read_text(encoding="utf-8", errors="replace"):
             platform_routers.add(rel)
-    s.check("the staff API is these eight routers, and a new one would have to be named here",
+    s.check("the staff API is these ten routers, and a new one would have to be named here",
             platform_routers == {"provisioning/router.py", "support/router.py",
                                  "product/router.py", "directory/router.py",
                                  "commercial/router.py", "operations/router.py",
-                                 "trust/router.py", "governance/router.py"},
+                                 "trust/router.py", "governance/router.py",
+                                 "comms/router.py", "automation/router.py"},
             sorted(platform_routers))
     # `support/service.py` is the one module here that may name a tenant table
     # at all, and only to resolve a matter's id and to count — the states-and-
