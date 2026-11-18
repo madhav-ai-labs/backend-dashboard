@@ -110,6 +110,34 @@ def notify(
         log.debug("notify() suppressed: %s", exc)
 
 
+def record(cur, *, organization_id: int, user_id: int, type_: str, title: str,
+           body: str = "", href: Optional[str] = None) -> int:
+    """Write a notification in the caller's transaction and return its id.
+
+    `notify()` above is best-effort by design, and that is right for a product
+    flow: an upload must not fail because the bell did not ring. It is wrong
+    for a staff action whose whole purpose is the record -- an announcement
+    that reports "sent" has to mean a row exists, and `notify()` returns None
+    whether it wrote one or swallowed an error.
+
+    So this is the same INSERT with the failure surfaced instead of logged, in
+    the caller's cursor so it commits with whatever is recording the delivery.
+    No dedupe and no deliverability check: an announcement names no entity, so
+    both are no-ops in `notify()` too, and skipping them keeps this honest
+    rather than quietly dropping a recipient.
+    """
+    if type_ not in TYPES:
+        raise ValueError(f"unknown notification type {type_!r}")
+    cur.execute(
+        """
+        INSERT INTO notifications (organization_id, user_id, type, title, body, href)
+        VALUES (%s, %s, %s, %s, %s, %s) RETURNING id
+        """,
+        [organization_id, user_id, type_, title, body or "", href],
+    )
+    return int(cur.fetchone()["id"])
+
+
 # -- Access -----------------------------------------------------------------
 
 _ENTITY_TYPES = {
