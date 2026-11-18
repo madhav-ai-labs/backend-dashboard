@@ -56,6 +56,10 @@ from Backend.directory.router import router as directory_router
 from Backend.governance.approvals import ApprovalError, ApprovalRequired
 from Backend.operations import OperationsError
 from Backend.trust import TrustError
+from Backend.automation import AutomationError
+from Backend.automation.router import router as automation_router
+from Backend.comms import CommsError
+from Backend.comms.router import router as comms_router
 from Backend.governance.router import router as approvals_router
 from Backend.trust.router import router as trust_router
 from Backend.operations.router import router as operations_router
@@ -244,6 +248,11 @@ app.include_router(trust_router)
 # nothing could answer until this router existed -- the engine was complete and
 # the workflow was a dead end.
 app.include_router(approvals_router)
+# Communications: announcements to an audience chosen from platform facts, and
+# delivery evidence that stops exactly where SMTP's knowledge stops.
+app.include_router(comms_router)
+# Automation: the fourteen maintenance steps, which ran and recorded nothing.
+app.include_router(automation_router)
 # Support access: staff-only, two-person, and refused every resource action.
 app.include_router(support_router)
 # Retention, deletion and legal hold: a data lifecycle of its own, never
@@ -440,6 +449,16 @@ async def operations_error(_: Request, err: OperationsError):
 
 @app.exception_handler(TrustError)
 async def trust_error(_: Request, err: TrustError):
+    return _error(err.status, err.code, err.message)
+
+
+@app.exception_handler(CommsError)
+async def comms_error(_: Request, err: CommsError):
+    return _error(err.status, err.code, err.message)
+
+
+@app.exception_handler(AutomationError)
+async def automation_error(_: Request, err: AutomationError):
     return _error(err.status, err.code, err.message)
 
 
