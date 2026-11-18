@@ -273,6 +273,22 @@ def _objective_measurements() -> dict[str, Any]:
         return continuity.measure_all(cur)
 
 
+def _privacy_deadlines() -> dict[str, Any]:
+    """Tell the staff about privacy requests approaching their deadline.
+
+    Housekeeping only. Lateness is computed from `due_at` on every read, so a
+    request is overdue whether or not anybody was told — this pass only makes
+    the operational inbox say so.
+    """
+    from Backend.db import db_cursor
+    from Backend.trust import privacy
+
+    if not privacy.available():
+        return {"skipped": "not_installed"}
+    with db_cursor(commit=True) as cur:
+        return {"due_within_three_days": privacy.due_soon(cur)}
+
+
 STEPS: tuple[tuple[str, Callable[[], dict[str, Any]]], ...] = (
     ("deletions", _due_deletions),
     # After the items: an account's own content is removed by the walk above
@@ -286,6 +302,7 @@ STEPS: tuple[tuple[str, Callable[[], dict[str, Any]]], ...] = (
     ("registry", _registry_converge),
     ("complimentary", _complimentary_lapse),
     ("objectives", _objective_measurements),
+    ("privacy", _privacy_deadlines),
     ("job_records", prune_job_records),
     ("search_events", prune_search_events),
     ("outbound_messages", prune_outbound_messages),
@@ -293,7 +310,23 @@ STEPS: tuple[tuple[str, Callable[[], dict[str, Any]]], ...] = (
 
 
 def run_once() -> dict[str, Any]:
-    """One pass. Returns what each step did, or `{"skipped": "locked"}`."""
+    """One pass. Returns what each step did, or `{"skipped": "locked"}`.
+
+    Each step's outcome is also written to `automation_runs`, so "did the
+    retention sweep run last night" has an answer. That recording is
+    best-effort and happens after the work: the steps have already committed
+    by then, and losing the record of a pass is strictly better than undoing
+    it. Before this existed the summary went to whoever called `run_once` and
+    nowhere else, and a step that threw reached a log file and no screen.
+
+    A step somebody has disabled is skipped and recorded as `disabled`, which
+    is what makes that control real rather than a stored preference.
+    """
+    import time
+    import uuid
+
+    from Backend.automation import service as automation
+
     with db_cursor(commit=True) as lock:
         # Transaction-scoped, so it is released however this block ends —
         # including a crash, which a session lock on a pooled connection would
@@ -301,11 +334,30 @@ def run_once() -> dict[str, Any]:
         lock.execute("SELECT pg_try_advisory_xact_lock(hashtext(%s)) AS held", [LOCK_KEY])
         if not lock.fetchone()["held"]:
             return {"skipped": "locked"}
+
+        disabled = automation.disabled_steps()
+        pass_uid = str(uuid.uuid4())
         summary: dict[str, Any] = {}
+        recorded: list[dict[str, Any]] = []
+
         for name, step in STEPS:
+            if name in disabled:
+                summary[name] = {"skipped": "disabled"}
+                recorded.append({"step": name, "outcome": "disabled", "summary": None,
+                                 "duration_ms": 0})
+                continue
+            started = time.monotonic()
             try:
                 summary[name] = step()
+                outcome, error_type = "ok", None
             except Exception as exc:
                 log.error("maintenance step %s failed: %s: %s", name, type(exc).__name__, exc, exc_info=exc)
                 summary[name] = {"error": type(exc).__name__}
+                outcome, error_type = "error", type(exc).__name__
+            recorded.append({"step": name, "outcome": outcome,
+                             "summary": summary[name] if outcome == "ok" else None,
+                             "error_type": error_type,
+                             "duration_ms": int((time.monotonic() - started) * 1000)})
+
+        automation.record_pass(pass_uid, recorded)
         return summary
