@@ -24,6 +24,7 @@ left blank rather than invented.
 """
 from __future__ import annotations
 
+import ast
 import re
 import sys
 from pathlib import Path
@@ -79,7 +80,8 @@ SPEC_NAMES: dict[str, str] = {
     "platform.ai.change": "ai.routing.change",
     "platform.usage.read": "usage.metering.view",
     "platform.privacy.read": "privacy.request.view",
-    "platform.privacy.manage": "privacy.request.fulfil",
+    "platform.privacy.manage": "privacy.request.work",
+    "platform.privacy.decide": "privacy.request.fulfil",
     "platform.security.read": "security.event.view",
     "platform.security.restrict": "security.restrict",
     "platform.audit.read": "audit.view",
@@ -124,34 +126,70 @@ def descriptions() -> dict[str, str]:
     return found
 
 
-def sites(key: str) -> list[str]:
-    """Every place the engine is asked about this capability.
+#: The calls that ask the engine about a capability. Any of them is real
+#: enforcement, and a key reached through any of them is not "unrouted".
+#:
+#: `_require` is the per-package helper that several services use to check the
+#: permission *before* saying anything about the deployment — the refusal-order
+#: rule. It gates through `sensitive.gate`, so it belongs here.
+GATES = frozenset({
+    "require_capability",   # a route gating itself
+    "perform",              # the one door: capability, then approval, then step-up
+    "gate",                 # the capability check alone, before a 501 names a file
+    "_require",             # a package's own wrapper around `gate`
+})
 
-    Two shapes, because there are two ways to ask and both are real
-    enforcement:
 
-    * `guard.require_capability("key")` — a route gating itself;
-    * `sensitive.perform(actor, "key", …)` — the one door in
-      `governance/sensitive.py`, which asks the engine and then applies
-      whatever step-up or approval the registry says that capability needs.
+def _gate_calls(tree: ast.AST) -> list[tuple[str, int]]:
+    """Every gate call in a module, as (capability, line).
 
-    Searching only for the first understated enforcement once the Command
-    Center's actions moved behind the second, which is the opposite of the
-    mistake this file exists to prevent but a mistake all the same.
+    Parsed rather than grepped. Line-based needles missed two real shapes —
+    a call broken across lines, and a package's `_require(actor, "key")`
+    wrapper — and reported four enforced capabilities as having no enforcement
+    site at all. Understating enforcement in the document that *is* the
+    enforcement map is the exact mistake this file exists to prevent.
     """
-    needles = (f'require_capability("{key}"', f'perform(actor, "{key}"')
-    out: list[str] = []
+    found: list[tuple[str, int]] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", "")
+        if name not in GATES:
+            continue
+        for argument in node.args:
+            if isinstance(argument, ast.Constant) and isinstance(argument.value, str):
+                found.append((argument.value, node.lineno))
+    return found
+
+
+def _all_gate_calls() -> dict[str, list[str]]:
+    """Capability -> where it is enforced, across the whole backend."""
+    out: dict[str, list[str]] = {}
     for path in sorted(BACKEND.rglob("*.py")):
         rel = path.relative_to(BACKEND).as_posix()
-        # `governance/sensitive.py` is the door itself, not a caller. Its
-        # docstring shows the call with a real capability in it, which is worth
-        # keeping and is not an enforcement site.
-        if rel.startswith((".venv/", "scratchpad/", "scripts/")) or rel == "governance/sensitive.py":
+        # `governance/sensitive.py` is the door itself, not a caller.
+        if rel.startswith((".venv/", "scratchpad/", "scripts/")) \
+                or rel == "governance/sensitive.py":
             continue
-        for number, line in enumerate(path.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
-            if any(needle in line for needle in needles):
-                out.append(f"{rel}:{number}")
+        try:
+            tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"))
+        except SyntaxError:
+            continue
+        for capability, line in _gate_calls(tree):
+            out.setdefault(capability, []).append(f"{rel}:{line}")
     return out
+
+
+_SITES: dict[str, list[str]] | None = None
+
+
+def sites(key: str) -> list[str]:
+    """Every place the engine is asked about this capability."""
+    global _SITES
+    if _SITES is None:
+        _SITES = _all_gate_calls()
+    return sorted(_SITES.get(key, []))
 
 
 def suites(key: str) -> list[str]:
