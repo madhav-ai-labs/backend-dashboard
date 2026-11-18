@@ -2390,10 +2390,10 @@ read tables that already exist.
 `scratchpad/trust_check.py` (91 checks) plants real audit rows of each shape the detectors read,
 then proves none of it comes back out.
 
-**Not yet built — the rest of the Command Center.** No communications templates, no automation
-engine, no integrations or API credentials, and no Command Center UI. `platform.ai.change` has no
-route. `organization_departments` has a table and still no writer. The registry lists each of those
-as `not_implemented` or `scaffold_only` with a reason, which is the point of it.
+**Not yet built — the rest of the Command Center.** No integrations or API credentials, and no
+Command Center UI. `platform.ai.change` has no route. `organization_departments` has a table and
+still no writer. The registry lists each of those as `not_implemented` or `scaffold_only` with a
+reason, which is the point of it.
 
 ## Approvals — the second person's door
 
@@ -2448,6 +2448,150 @@ never fired in a product path; it fired in fixtures, and it would have fired the
 deleted an account. `billing_refunds.requested_by` and `complimentary_grants.granted_by` stay
 `NOT NULL … ON DELETE RESTRICT` on purpose: they cannot be nulled, and a person who moved money is
 part of a financial record.
+
+## Communications
+
+    GET    /platform/comms                               what is drafted, scheduled and sent
+    GET    /platform/comms/announcements                  the list
+    POST   /platform/comms/announcements                  draft one
+    POST   /platform/comms/announcements/preview          how many people an audience is
+    GET    /platform/comms/announcements/{uid}            one, with its delivery evidence
+    POST   /platform/comms/announcements/{uid}/send       resolve, record, deliver
+    POST   /platform/comms/announcements/{uid}/cancel     before it goes out
+
+    GET    /platform/comms/templates                      staff-authored text, versioned
+    POST   /platform/comms/templates                      a new one
+    GET    /platform/comms/templates/transactional        the text that is not editable
+    GET    /platform/comms/templates/{key}                one, with every version
+    POST   /platform/comms/templates/{key}/versions       revise it
+    POST   /platform/comms/templates/{key}/retire         stop offering it
+
+### Delivery evidence stops where SMTP's knowledge stops
+
+`messaging/outbox.py` sends over SMTP with no provider callbacks, and
+`outbound_messages.status` is `CHECK (status IN ('queued','sent','failed'))` — the database
+already refuses to hold anything else. So an announcement reports, per recipient: **queued**
+(written down), **sent** (the in-app row was written, or the mail server accepted it), **failed**
+(with the reason the attempt gave).
+
+It cannot report `delivered`, `bounced`, `complained`, `opened` or `clicked`. There is **no column
+for any of them**, because a column that could only hold a guess is worse than no column —
+somebody eventually reads it as a number. Every reply carries `states_reported` and
+`not_knowable`, and the unavailable ones are reported as unavailable rather than as zero.
+`comms_check` strips the schema file's comments and then proves no column or state carries those
+words.
+
+The email channel's figures are read back from `outbound_messages` rather than from this system's
+own guess about what it queued, because that row is what the sender actually moved.
+
+### The audience comes from platform facts
+
+An organization, a sector, an organization type, a role or a plan — each a fact that lives beside
+the tenant. There is no way to select recipients by what a firm has in its matters, and
+`authz_leakage_check` holds this router to it with the rest of `/platform`. The `platform`
+organization is in nobody's audience, and every audience query takes only active members of
+active accounts.
+
+A person in two matching workspaces is **one** recipient: the message is to the person.
+
+### A broad audience is a different capability, not a condition
+
+Messaging one workspace and messaging every customer are different acts. Above
+`comms.approval_recipient_threshold` recipients (250 by default) a send needs
+`platform.comms.broadcast` instead of `platform.comms.send`, and that key carries step-up and a
+second person in `authz/registry.py` like every other heavy action.
+
+**This was first written as a conditional call to `approvals.guard`, and it did nothing.** `guard`
+returns "not required" unless the *capability* is in `PLATFORM_NEEDS_APPROVAL`, and
+`platform.comms.send` is not — so the safeguard was described in three docstrings and enforced in
+none. `comms_check` caught it by lowering the threshold and watching a broadcast go out to
+everybody. Putting the weight on a capability means the registry decides, where a reader can see
+it.
+
+### Only announcement text is editable
+
+An invitation, a verification code and a security notice are composed in code
+(`notifications/security.py::KINDS`, `notifications/operator.py::KINDS`), and
+`GET /platform/comms/templates/transactional` shows that text marked `editable: false`. The body
+of a security notice is part of a security guarantee and the wording of an invitation is part of a
+sign-in flow; neither belongs behind a text box. Showing it means "what does the invitation
+actually say" is answerable without reading the source.
+
+Placeholders are the fixed list in `comms/templates.py::PLACEHOLDERS` and nothing else. A version
+is refused at save time if it names anything outside it, and filling one is name substitution —
+nothing is evaluated, so a template cannot become a small language. The same check catches the
+ordinary mistake: a typo in `{organisation_name}` would otherwise go out as literal braces.
+
+In-app delivery goes through a new `notifications/service.py::record` — the same INSERT as
+`notify()` with the failure surfaced instead of swallowed, in the caller's cursor. `notify()` is
+best-effort by design, which is right for a product flow and wrong for a staff action whose whole
+purpose is the record: it returns `None` whether it wrote a row or hid an error.
+
+**`schema/platform_comms.sql`**, yours to apply, re-runnable: `announcements`,
+`announcement_recipients`, `message_templates`, `message_template_versions`, and the
+`comms.approval_recipient_threshold` setting. `scratchpad/comms_check.py` (96 checks).
+
+## Automation — the clock, made visible
+
+    GET    /platform/automation                      every step, when it last ran, what is wrong
+    GET    /platform/automation/runs                  the history, filterable
+    GET    /platform/automation/passes                one line per tick: did the clock run
+    POST   /platform/automation/steps/{step}/enabled  turn one off, or back on
+    POST   /platform/automation/steps/{step}/run      run one now
+
+### What was missing was the record, not an engine
+
+`orchestration/maintenance.py` has run its named steps under an advisory lock for as long as this
+system has had a clock, and `run_once()` **persisted nothing**. The summary went to whoever called
+it; a step that threw was logged and swallowed. So nobody could answer "did the retention sweep
+run last night", "has the privacy step ever failed", or "what did it do" — and for the steps whose
+failure leaves customer content past its retention window, or export archives on disk past their
+download window, that is the gap worth closing.
+
+`run_once()` now writes one row per step to `automation_runs`, best-effort and after the work: the
+steps have already committed by then, and losing the record of a pass is strictly better than
+undoing it.
+
+### There is no rule language, and there will not be one
+
+An automation is a function in `maintenance.STEPS`, declared in Python and reviewed like any other
+code. Nothing here defines a step, changes a schedule, or composes a condition with an action. A
+rule engine authored through an admin screen is arbitrary code execution with a nicer name.
+
+So `automation/catalog.py` *describes* the steps — what each does, and what it means if it stops —
+and `check()` fails the suite if it drifts from `STEPS` in either direction, so a step added to the
+clock cannot appear on a screen as a bare name.
+
+### The one control is real, and it points the dangerous way
+
+A step can be turned off, by somebody who has to say why, and `run_once()` reads that on every
+pass — a disabled step is skipped and recorded as `disabled`, not marked and run anyway. Turning
+off `retention` or `exports` stops a promise being kept with nothing failing to draw attention, so
+disabling is audited, the reason has a floor, and `overview()` reports a disabled step as needing
+attention rather than as a tidy "off".
+
+Running a step by hand carries step-up **and** a second person. Running `deletions` or `exports`
+early destroys things on purpose, and at the moment somebody asks, the capability cannot tell a
+destructive step from a read-only one — so every step is treated as the destructive case. A
+failure records the exception's **type** and never its text, because a message can carry whatever
+was being processed and this is read on a screen.
+
+A step with no recorded run reads as `never`, not as healthy: these tables may have been applied
+after the clock last ticked, and "no news" must not read as "fine".
+
+### A note on testing against a live database
+
+`automation_runs` is written to by **every process running a clock**, including a development
+server sitting beside a test run. An earlier version of `automation_check` inserted a failure and
+asserted that the step read as `failing`; the server on `:8000` ran a pass in between and wrote a
+fresh `ok` row, and the check failed for a reason that was not a bug. The state logic is now a
+pure function, `service.classify`, asserted directly — and the integration check asks only that
+the view agrees with `classify` about whatever the table currently says.
+
+**`schema/platform_automation.sql`**, yours to apply, re-runnable: `automation_runs`,
+`automation_controls`, and the `automation.late_after_hours` setting. Until it is applied the clock
+runs exactly as before and records nothing, which is the behaviour it always had.
+`scratchpad/automation_check.py` (85 checks).
 
 ## Not built
 
