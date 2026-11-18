@@ -641,6 +641,83 @@ CAPABILITIES: tuple[Capability, ...] = (
              "without a grant.",
     ),
     Capability(
+        "platform.privacy_requests", "Privacy requests", "command_center",
+        "A data-subject request as a tracked obligation: who asked, on what date, with a clock "
+        "running, and what was done about it.",
+        evidence=(module("Backend.trust.privacy"), table("privacy_requests")),
+        domains=("legal", "education", "corporate", "ca"),
+        note="The work that answers a request already exists and is not repeated: scoped exports, "
+             "account export, and deletion across every store. What this adds is the record of the "
+             "obligation. The response deadline is a configured setting, not a statutory period — "
+             "this repository does not state what the law allows.",
+    ),
+    Capability(
+        "platform.announcements", "Announcements", "command_center",
+        "A message from Madhav.ai to an audience of customers, in-app and by email, with a "
+        "per-recipient record of what happened to it.",
+        evidence=(module("Backend.comms.announcements"), table("announcements"),
+                  table("announcement_recipients")),
+        domains=("legal", "education", "corporate", "ca"),
+        note="Delivery evidence stops where SMTP's knowledge stops: queued, sent and failed are "
+             "facts; delivered, bounced, complained, opened and clicked are not knowable from "
+             "this provider and are reported as unavailable rather than as zero. An audience is "
+             "chosen from platform facts — organization, sector, type, role, plan — never from "
+             "anything inside a workspace. Above a configured recipient threshold, sending needs "
+             "`platform.comms.broadcast`, which carries step-up and a second person.",
+    ),
+    Capability(
+        "platform.message_templates", "Message templates", "command_center",
+        "Reusable announcement text, every version kept — and the transactional text shown as a "
+        "read-only catalogue.",
+        evidence=(module("Backend.comms.templates"), table("message_templates"),
+                  table("message_template_versions")),
+        domains=("legal", "education", "corporate", "ca"),
+        note="Only announcement text is editable. An invitation, a verification code and a "
+             "security notice are composed in code, because the body of a security notice is part "
+             "of a security guarantee and the wording of an invitation is part of a sign-in flow. "
+             "Placeholders are a fixed list checked when a version is saved, and filling one is "
+             "name substitution — nothing is evaluated, so a template cannot become a language.",
+    ),
+    Capability(
+        "platform.automation_record", "Automation", "command_center",
+        "The fourteen maintenance steps the clock runs: when each last ran, what it returned, "
+        "what is late or failing, and one control to turn a step off.",
+        evidence=(module("Backend.automation.service"), table("automation_runs"),
+                  table("automation_controls")),
+        domains=("legal", "education", "corporate", "ca"),
+        note="There is no automation engine and there will not be one: a step is a function in "
+             "`orchestration/maintenance.py`, declared in code and reviewed like any other code. "
+             "No schedule expression, no condition language, no action language — a rule engine "
+             "authored from an admin screen is arbitrary code execution under another name. What "
+             "was actually missing was the record: `run_once()` returned its summary to the "
+             "caller and persisted nothing, so a step that failed reached a log file and no "
+             "screen.",
+    ),
+    Capability(
+        "platform.security_monitoring", "Security monitoring", "command_center",
+        "Detectors over the audit stream: mass exports, repeated refusals at an access boundary, "
+        "and unusual volumes sent to an external model.",
+        declared="scaffold_only",
+        evidence=(module("Backend.trust.security"), table("audit_events")),
+        domains=("legal", "education", "corporate", "ca"),
+        note="Three monitoring controls in the compliance register say the events are audited and "
+             "nothing looks at them. Something looks now — but nothing pages anybody, because a "
+             "paging channel is not in this repository. Those controls are partly closed, not "
+             "closed, and every response says so.",
+    ),
+    Capability(
+        "platform.audit_assurance", "Audit assurance", "command_center",
+        "Recomputing every tenant's hash chain, the platform's own event record, and the "
+        "compliance evidence bundle.",
+        evidence=(module("Backend.trust.audit"), module("Backend.trust.evidence"),
+                  table("audit_events")),
+        depends_on=("platform.audit_chain",),
+        domains=("legal", "education", "corporate", "ca"),
+        note="Verification reads no audit content out: it recomputes the hashes and answers "
+             "whether the chain holds. There is deliberately no route that returns a customer's "
+             "audit rows — reaching those needs an approved support grant.",
+    ),
+    Capability(
         "platform.operations", "Operations", "command_center",
         "What is failing across every tenant, incidents from noticing to resolved, and support "
         "cases.",
