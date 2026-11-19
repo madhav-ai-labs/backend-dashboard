@@ -2593,6 +2593,59 @@ the view agrees with `classify` about whatever the table currently says.
 runs exactly as before and records nothing, which is the behaviour it always had.
 `scratchpad/automation_check.py` (85 checks).
 
+## Acceptance evidence, and three tools that keep it true
+
+`ACCEPTANCE.md` is the register both Command Center specifications ask for: the surface in
+numbers, route traceability, section and view traceability, implemented versus scaffold-only,
+every suite with its check count, and the known gaps. **It is generated, never written** —
+`scripts/acceptance_evidence.py`, re-run after any change. A hand-written acceptance document
+records what somebody believed on the day they wrote it, and this is the document where drift is
+least likely to be noticed and most likely to matter.
+
+It asks `scripts/permission_map.py::sites` about enforcement rather than deriving it again. Its
+first version counted only route bodies and reported **36** capabilities as unrouted against the
+permission map's **8** — most actions gate in the service, through a package's `_require` or
+through `sensitive.perform`. Two documents disagreeing about enforcement is worse than either
+being coarse, so there is one implementation.
+
+`scripts/repo_recheck.py` looks across both repositories for what accumulates and breaks nothing:
+a module nothing imports, an export nothing uses, a stub that reads as built, a leftover marker, a
+table nothing reads, a gitignore entry for a document that is gone. **Its rules carry their
+exemptions**, because the first run reported 161 findings and most were the repository working
+correctly — `...` is the right body for a `Protocol` method, `print` is the output of a CLI tool,
+`.DS_Store` names a file absent from this machine on purpose, and the CaseSpace `lib/` seam is
+deliberately ahead of screens written in another session. A checker that cries wolf 150 times is
+one nobody runs.
+
+### `scratchpad/erasure_check.py` — an account can always be erased
+
+Thirty columns across the platform schema declare
+
+    actor_id BIGINT REFERENCES app_users(id) ON DELETE SET NULL
+
+and PostgreSQL implements SET NULL as an **UPDATE**. Anything refusing that update — an
+append-only trigger, a frozen column list, or a CHECK pairing the column with another — makes the
+key unable to fire and the account impossible to delete. The foreign key then states an intention
+the rest of the schema silently defeats.
+
+**Three real instances were found this way.** `billing_refunds.decided_by` and
+`complimentary_grants.revoked_by` each had a constraint written as `(col IS NULL) = (other IS
+NULL)`, so erasing anybody who had decided a refund or reversed a grant was impossible; both now
+key on the **timestamp**, because a decision is proved by when it happened and who made it is in
+the audit chain. The third is the one that matters most: a privacy *erasure* request logged against
+an account with no address snapshot left `privacy_has_a_subject` unsatisfiable, so **the record of
+the request was what prevented the erasure**. `trust/privacy.py::log` now always snapshots the
+address, and the schema says not to remove that.
+
+The suite is empirical, and that is the point. A static scan of the same shape reported six
+findings and every one was a correct observation about the schema and wrong about the behaviour: a
+frozen trigger naming specific columns is not a blanket refusal, and a CHECK can be satisfied by a
+snapshot the service always takes. Reasoning about this was wrong twice, so the suite applies the
+real files into a temporary schema, writes a row into each of the thirty, and deletes the account.
+Its rows are written out by hand — a generic builder failed on thirty tables' CHECK constraints
+and reported its own inability as a schema failure, which is worse than not checking. A declared
+column with no probe **fails** rather than passing by omission.
+
 ## Not built
 
 - **Integrations and service credentials.** The `integrations` and `api_access` allowances exist as
