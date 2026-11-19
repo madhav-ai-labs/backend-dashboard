@@ -88,11 +88,21 @@ CREATE TABLE IF NOT EXISTS billing_refunds (
 
     CONSTRAINT refund_no_self_decision
         CHECK (decided_by IS NULL OR decided_by <> requested_by),
+    -- A decision is proved by its **timestamp**, not by the decider's row
+    -- still existing. `decided_by` carries ON DELETE SET NULL, so an account
+    -- erased after deciding a refund nulls it — and a constraint written as
+    -- `(decided_by IS NULL) = (decided_at IS NULL)` made that erasure
+    -- impossible, which is the cascade trap of the earlier audit arriving
+    -- through a CHECK instead of a trigger.
+    --
+    -- So: a decider implies a timestamp, and a timestamp without a decider is
+    -- allowed and means "decided by an account since erased". Who decided is
+    -- also in the audit chain, which is never deleted.
     CONSTRAINT refund_decision_complete
-        CHECK ((decided_by IS NULL) = (decided_at IS NULL)),
+        CHECK (decided_by IS NULL OR decided_at IS NOT NULL),
     CONSTRAINT refund_decided_before_approval
         CHECK (status NOT IN ('approved', 'processing', 'refunded', 'failed')
-               OR decided_by IS NOT NULL),
+               OR decided_at IS NOT NULL),
     CONSTRAINT refund_terminal_is_timed
         CHECK (status NOT IN ('refunded', 'failed') OR completed_at IS NOT NULL),
     CONSTRAINT refund_reason_said
@@ -265,7 +275,13 @@ CREATE TABLE IF NOT EXISTS complimentary_grants (
         CHECK (expires_at > granted_at AND expires_at <= granted_at + INTERVAL '365 days'),
     -- It ended once, one way.
     CONSTRAINT grant_ended_once CHECK (lapsed_at IS NULL OR revoked_at IS NULL),
-    CONSTRAINT grant_revoke_complete CHECK ((revoked_by IS NULL) = (revoked_at IS NULL))
+    -- Same shape as `refund_decision_complete`, and for the same reason: a
+    -- revocation is proved by its timestamp, and `revoked_by` carries
+    -- ON DELETE SET NULL. Written as an equality it made the reverser's
+    -- account impossible to erase. A reverser implies a timestamp; a timestamp
+    -- with no reverser means the account was erased afterwards, and who it was
+    -- is in the audit chain.
+    CONSTRAINT grant_revoke_complete CHECK (revoked_by IS NULL OR revoked_at IS NOT NULL)
 );
 CREATE UNIQUE INDEX IF NOT EXISTS complimentary_grants_uid_idx ON complimentary_grants (grant_uid);
 -- One live grant per organization. Two overlapping grants would each claim to
