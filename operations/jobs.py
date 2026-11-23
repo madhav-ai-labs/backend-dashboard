@@ -232,9 +232,19 @@ def retry(actor: Principal, job_uid: str, *, reason: str, force: bool = False) -
     the TenantContext carries no user because no person in that firm asked for
     this.
     """
+    # The capability first, before any lookup or any word about this
+    # deployment. `perform` below checks it again, which is a dictionary
+    # lookup against a cached grant set; without this line a caller with no
+    # permission learned whether a uid existed, what an account's status
+    # was, or which schema file is unapplied.
+    # The deferred imports stay deferred (they pull in the orchestration
+    # graph), so the gate goes immediately after them rather than above — the
+    # first *statement* that can refuse, and still before any lookup.
     from Backend.governance import sensitive
     from Backend.orchestration import control_plane, recovery
     from Backend.orchestration.contracts import TenantContext
+
+    sensitive.gate(actor, "platform.jobs.retry")
 
     job = fetch_one(
         "SELECT j.id, j.organization_id, j.status, j.operation, j.error_code, "

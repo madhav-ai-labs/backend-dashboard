@@ -181,6 +181,12 @@ def revoke(actor: Principal, uid: str, *, reason: str, password: str | None = No
     Same capability as granting: it only ever takes free access away, and the
     person who gave it is the right person to be able to end it.
     """
+    # The capability first, before any lookup or any word about this
+    # deployment. `perform` below checks it again, which is a dictionary
+    # lookup against a cached grant set; without this line a caller with no
+    # permission learned whether a uid existed, what an account's status
+    # was, or which schema file is unapplied.
+    sensitive.gate(actor, "platform.grants.manage")
     if not available():
         raise GrantError("not_configured", "Complimentary grants are not set up on this "
                                            "deployment.", status=501)

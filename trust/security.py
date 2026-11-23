@@ -262,6 +262,12 @@ def clear_lockout(actor: Principal, user_uid: str, *, reason: str,
     suspended, because clearing a lockout must not become a quiet way to undo
     that.
     """
+    # The capability first, before any lookup or any word about this
+    # deployment. `perform` below checks it again, which is a dictionary
+    # lookup against a cached grant set; without this line a caller with no
+    # permission learned whether a uid existed, what an account's status
+    # was, or which schema file is unapplied.
+    sensitive.gate(actor, "platform.security.restrict")
     account = fetch_one(
         "SELECT id, user_uid::text AS uid, email, status FROM app_users WHERE user_uid::text = %s",
         [user_uid])

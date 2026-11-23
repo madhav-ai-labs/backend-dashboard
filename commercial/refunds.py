@@ -258,6 +258,12 @@ def decide(actor: Principal, uid: str, *, approve: bool, reason: str,
     transaction — holding a database transaction open across a network call to a
     payment provider would hold locks for as long as their worst response time.
     """
+    # The capability first, before any lookup or any word about this
+    # deployment. `perform` below checks it again, which is a dictionary
+    # lookup against a cached grant set; without this line a caller with no
+    # permission learned whether a uid existed, what an account's status
+    # was, or which schema file is unapplied.
+    sensitive.gate(actor, "platform.refund.approve")
     if not available():
         raise RefundError("not_configured", "Refunds are not set up on this deployment.",
                           status=501)
