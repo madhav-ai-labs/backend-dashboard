@@ -17,8 +17,9 @@ merely recording an intention:
   cookie.
 * **Restricting a membership** writes `organization_members.status` (and
   optionally `ends_at`), which the same function already refuses
-  (`MEMBERSHIP_INACTIVE`) — and `_membership_valid` reads the dates, so a
-  restriction that was given an end date lifts itself.
+  (`MEMBERSHIP_INACTIVE`). It does **not** lift itself when `ends_at` passes:
+  `_membership_valid` tests `status != 'active'` before it looks at any date,
+  so `until` records the intended end and `release` is what acts on it.
 * **Revoking sessions** is `auth/sessions.py::revoke_all`, the same call the
   account's own owner makes from Settings.
 * **Inviting** is `authz/admin.py::create_invitation`: one implementation, so
@@ -257,6 +258,12 @@ def suspend(actor: Principal, user_uid: str, *, reason: str,
     Needs step-up and a second person's approval, both declared in
     `authz/registry.py` and applied by `governance/sensitive.py`.
     """
+    # The capability first, before any lookup or any word about this
+    # deployment. `perform` below checks it again, which is a dictionary
+    # lookup against a cached grant set; without this line a caller with no
+    # permission learned whether a uid existed, what an account's status
+    # was, or which schema file is unapplied.
+    sensitive.gate(actor, "platform.users.suspend")
     account = _account(user_uid)
     if account["status"] == "suspended":
         raise DirectoryError("conflict", "That account is already suspended.", status=409)
@@ -307,6 +314,12 @@ def reactivate(actor: Principal, user_uid: str, *, reason: str) -> dict[str, Any
     owner through the account-closure grace period, not from here: this must
     not become a second, quieter way to undo a deletion.
     """
+    # The capability first, before any lookup or any word about this
+    # deployment. `perform` below checks it again, which is a dictionary
+    # lookup against a cached grant set; without this line a caller with no
+    # permission learned whether a uid existed, what an account's status
+    # was, or which schema file is unapplied.
+    sensitive.gate(actor, "platform.users.reactivate")
     account = _account(user_uid)
     if account["status"] == "active":
         raise DirectoryError("conflict", "That account is already active.", status=409)
@@ -341,6 +354,12 @@ def revoke_sessions(actor: Principal, user_uid: str, *, reason: str,
     The account itself is untouched: the person can sign in again immediately.
     This is what to do about a device, not about a person.
     """
+    # The capability first, before any lookup or any word about this
+    # deployment. `perform` below checks it again, which is a dictionary
+    # lookup against a cached grant set; without this line a caller with no
+    # permission learned whether a uid existed, what an account's status
+    # was, or which schema file is unapplied.
+    sensitive.gate(actor, "platform.users.revoke_sessions")
     account = _account(user_uid)
     with sensitive.perform(actor, "platform.users.revoke_sessions", action="users.revoke_sessions",
                            payload={"user_uid": account["uid"], "action": "revoke_sessions"},
@@ -370,6 +389,12 @@ CORRECTABLE = ("full_name", "phone")
 
 def update_profile(actor: Principal, user_uid: str, *, changes: dict[str, Any],
                    reason: str) -> dict[str, Any]:
+    # The capability first, before any lookup or any word about this
+    # deployment. `perform` below checks it again, which is a dictionary
+    # lookup against a cached grant set; without this line a caller with no
+    # permission learned whether a uid existed, what an account's status
+    # was, or which schema file is unapplied.
+    sensitive.gate(actor, "platform.users.update")
     account = _account(user_uid)
     patch = {k: (str(v).strip() or None) if v is not None else None
              for k, v in changes.items() if k in CORRECTABLE}
@@ -414,10 +439,27 @@ def restrict(actor: Principal, user_uid: str, organization_uid: str, *, reason: 
     freed a seat would let the firm fill it and then be unable to bring the
     person back. Releasing a seat is a separate decision, and the firm's.
 
-    `until` sets `organization_members.ends_at`, which `_membership_valid`
-    already reads on every request. So a time-bound restriction lifts itself,
-    and does not depend on anything running.
+    `until` records the date it is *meant* to end, and **it does not end
+    itself.**
+
+    This said the opposite, and the opposite is not true: `restrict` sets
+    `status = 'suspended'` as well as `ends_at`, and `_membership_valid`
+    (`authz/principal.py`) tests `status != 'active'` before it looks at any
+    date. So when `until` passes, the membership is still suspended — and now
+    also reads as ended — and only `release` restores it. Somebody told "until
+    Friday" stayed locked out.
+
+    Nothing was wrong about `ends_at` being read without a sweeper; what was
+    wrong was concluding that a *suspended* membership would come back. Until a
+    clock step releases expired restrictions, `until` is the intended date and
+    `release` is what acts on it.
     """
+    # The capability first, before any lookup or any word about this
+    # deployment. `perform` below checks it again, which is a dictionary
+    # lookup against a cached grant set; without this line a caller with no
+    # permission learned whether a uid existed, what an account's status
+    # was, or which schema file is unapplied.
+    sensitive.gate(actor, "platform.users.restrict")
     account = _account(user_uid)
     org = _org(organization_uid)
     membership = fetch_one(
@@ -479,6 +521,12 @@ def release(actor: Principal, user_uid: str, organization_uid: str, *,
     check runs, and the call is refused when the firm has none free, which is
     the same rule the organization's own administrators meet.
     """
+    # The capability first, before any lookup or any word about this
+    # deployment. `perform` below checks it again, which is a dictionary
+    # lookup against a cached grant set; without this line a caller with no
+    # permission learned whether a uid existed, what an account's status
+    # was, or which schema file is unapplied.
+    sensitive.gate(actor, "platform.users.reactivate")
     account = _account(user_uid)
     org = _org(organization_uid)
     membership = fetch_one(
@@ -532,7 +580,21 @@ def invite(actor: Principal, organization_uid: str, *, email: str, role_key: str
 
     Staff do this when a firm's own administrators cannot: during setup, or
     when the last owner has lost access.
+
+    **An invitation cannot carry the owner role.** This runs under
+    `platform.users.invite`, which has neither step-up nor a second person,
+    so inviting an owner would be a one-request route to ownership of a
+    customer firm — past the two-person gate on
+    `platform.orgs.transfer_ownership`. The same guard is on
+    `orgs.set_member_role` for the same reason.
     """
+    sensitive.gate(actor, "platform.users.invite")
+    if role_key == "owner":
+        raise DirectoryError(
+            "use_transfer_ownership",
+            "An invitation cannot make somebody an owner. Invite them with another role, then "
+            "use Transfer ownership, which needs step-up and a second person.",
+            status=409)
     org = _org(organization_uid)
     role = org_admin.role_by_key(int(org["id"]), role_key)
     payload = {"organization_uid": org["uid"], "email": (email or "").strip().lower(),
@@ -552,9 +614,19 @@ def invite(actor: Principal, organization_uid: str, *, email: str, role_key: str
     # It is called after the gates and outside them on purpose: a staff audit
     # row written inside the block above would record an invitation that the
     # seat limit then refused to create.
-    return {"organization_uid": org["uid"],
-            **org_admin.create_invitation(int(org["id"]), email=email, role=role, title=title,
-                                          actor=actor, organization_name=org["name"])}
+    created = dict(org_admin.create_invitation(
+        int(org["id"]), email=email, role=role, title=title, actor=actor,
+        organization_name=org["name"]))
+    # The acceptance link carries the live token, and a member of staff has no
+    # business holding it: the invitation email already does. Leaving it in
+    # this response handed whoever sent the invitation a token they could
+    # accept themselves for an address they control — a way into a customer
+    # firm with a role attached. The organization's own administrators still
+    # see it on their side, where the person inviting is a member.
+    created.pop("link", None)
+    return {"organization_uid": org["uid"], **created,
+            "link_note": "The acceptance link was emailed to the invitee and is deliberately "
+                         "not returned here."}
 
 
 def _platform_org() -> int | None:

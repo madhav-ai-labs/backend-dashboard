@@ -221,6 +221,12 @@ def detail(org_uid: str) -> dict[str, Any]:
 def update(actor: Principal, org_uid: str, *, name: str | None = None,
            profile: dict[str, Any] | None = None, reason: str) -> dict[str, Any]:
     """Correct an organization's name, and record what kind of organization it is."""
+    # The capability first, before any lookup or any word about this
+    # deployment. `perform` below checks it again, which is a dictionary
+    # lookup against a cached grant set; without this line a caller with no
+    # permission learned whether a uid existed, what an account's status
+    # was, or which schema file is unapplied.
+    sensitive.gate(actor, "platform.orgs.update")
     org = _org(org_uid)
     patch = {k: v for k, v in (profile or {}).items() if k in PROFILE_FIELDS}
     if name is not None:
@@ -282,6 +288,12 @@ def set_seats(actor: Principal, org_uid: str, *, limit: int | None, reason: str)
     already there is allowed and **evicts nobody** — it stops new seats being
     filled, and the overage is reported so a screen can say so.
     """
+    # The capability first, before any lookup or any word about this
+    # deployment. `perform` below checks it again, which is a dictionary
+    # lookup against a cached grant set; without this line a caller with no
+    # permission learned whether a uid existed, what an account's status
+    # was, or which schema file is unapplied.
+    sensitive.gate(actor, "platform.orgs.manage_seats")
     org = _org(org_uid)
     if limit is not None and not 0 <= int(limit) <= 100000:
         raise DirectoryError("invalid", "A seat limit is between 0 and 100000, or unlimited.")
@@ -311,7 +323,22 @@ def set_member_role(actor: Principal, org_uid: str, user_uid: str, *, role_key: 
 
     Refuses to take the last active owner's role away: an organization with no
     owner cannot administer itself, and nothing inside it could put that right.
+
+    **And refuses to make somebody an owner at all.** This runs under
+    `platform.orgs.manage_members`, which carries neither step-up nor a second
+    person, while `platform.orgs.transfer_ownership` carries both. Without the
+    guard below, one administrator could hand themselves — or anyone — ownership
+    of a customer firm with a single request, and the two-person gate on
+    transferring ownership would be decoration. Granting ownership is the same
+    act whichever route reaches it, so it goes through the heavier one.
     """
+    sensitive.gate(actor, "platform.orgs.manage_members")
+    if role_key == "owner":
+        raise DirectoryError(
+            "use_transfer_ownership",
+            "Making somebody an owner goes through Transfer ownership, which needs step-up and "
+            "a second person. Changing any other role does not.",
+            status=409)
     org = _org(org_uid)
     org_id = int(org["id"])
     role = org_admin.role_by_key(org_id, role_key)
@@ -335,6 +362,13 @@ def set_member_role(actor: Principal, org_uid: str, user_uid: str, *, role_key: 
                            organization_id=org_id, target_type="membership",
                            target_id=f"{org['uid']}/{user_uid}") as cur:
         if member["role_key"] == "owner":
+            # The same lock `transfer_ownership` takes, for the same reason.
+            # Counting owners without it means two concurrent demotions of a
+            # firm's two owners each read 2 under READ COMMITTED, both pass the
+            # check, and both commit — leaving a workspace with no owner, which
+            # nothing inside it can put right. Transaction-scoped.
+            cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))",
+                        [f"ownership:org:{org_id}"])
             cur.execute(
                 """
                 SELECT count(*) AS n FROM organization_members m
@@ -377,6 +411,12 @@ def transfer_ownership(actor: Principal, org_uid: str, *, successor_uid: str, re
     Which is why a Personal workspace cannot be transferred at all: it is not a
     workspace with an administrator, it is somebody's own.
     """
+    # The capability first, before any lookup or any word about this
+    # deployment. `perform` below checks it again, which is a dictionary
+    # lookup against a cached grant set; without this line a caller with no
+    # permission learned whether a uid existed, what an account's status
+    # was, or which schema file is unapplied.
+    sensitive.gate(actor, "platform.orgs.transfer_ownership")
     org = _org(org_uid)
     org_id = int(org["id"])
     if org["org_type"] == "individual":
@@ -455,6 +495,12 @@ def set_lifecycle(actor: Principal, org_uid: str, *, target: str, reason: str,
     organization already refuses every request, and revoking would also throw
     the person out of their own Personal workspace.
     """
+    # The capability first, before any lookup or any word about this
+    # deployment. `perform` below checks it again, which is a dictionary
+    # lookup against a cached grant set; without this line a caller with no
+    # permission learned whether a uid existed, what an account's status
+    # was, or which schema file is unapplied.
+    sensitive.gate(actor, "platform.orgs.lifecycle")
     org = _org(org_uid)
     org_id = int(org["id"])
     if org["org_type"] == "individual":
@@ -515,6 +561,12 @@ def claim_domain(actor: Principal, org_uid: str, *, domain: str, reason: str) ->
     which of them is right is a question for a person, not a constraint
     violation at insert time.
     """
+    # The capability first, before any lookup or any word about this
+    # deployment. `perform` below checks it again, which is a dictionary
+    # lookup against a cached grant set; without this line a caller with no
+    # permission learned whether a uid existed, what an account's status
+    # was, or which schema file is unapplied.
+    sensitive.gate(actor, "platform.orgs.update")
     org = _org(org_uid)
     if not profiles_available():
         raise DirectoryError("not_configured",
@@ -558,6 +610,12 @@ def verify_domain(actor: Principal, org_uid: str, *, domain: str, method: str,
     of band is a person's word. Nothing here performs the check — this records
     that it was performed.
     """
+    # The capability first, before any lookup or any word about this
+    # deployment. `perform` below checks it again, which is a dictionary
+    # lookup against a cached grant set; without this line a caller with no
+    # permission learned whether a uid existed, what an account's status
+    # was, or which schema file is unapplied.
+    sensitive.gate(actor, "platform.orgs.update")
     org = _org(org_uid)
     if not profiles_available():
         raise DirectoryError("not_configured",

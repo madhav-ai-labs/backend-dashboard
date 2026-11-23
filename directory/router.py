@@ -167,9 +167,12 @@ def revoke_person_sessions(user_uid: str, payload: Confirmed):
 
 
 class Restriction(Confirmed):
-    #: When the restriction lifts itself. Written to
-    #: `organization_members.ends_at`, which the engine already reads on every
-    #: request — so this needs nothing to run for it to take effect or end.
+    #: The date the restriction is *meant* to end. Written to
+    #: `organization_members.ends_at`.
+    #:
+    #: It does **not** end itself: `restrict` also sets `status = 'suspended'`,
+    #: and `_membership_valid` tests the status before any date, so only
+    #: `release` restores the membership. See `people.restrict`.
     until: str | None = Field(default=None, max_length=40)
 
 
