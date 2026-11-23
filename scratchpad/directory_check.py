@@ -404,8 +404,19 @@ def main() -> None:  # noqa: C901 - one suite, read top to bottom
         s.check("the invitation exists", bool(invited.get("uid")))
         row = fetch_one("SELECT token_hash, status FROM org_invitations WHERE invitation_uid::text = %s",
                         [invited["uid"]])
-        s.check("the token itself is not stored",
-                row["token_hash"] not in invited["link"] and len(row["token_hash"]) == 64)
+        s.check("the token itself is not stored", len(row["token_hash"]) == 64)
+        # Stronger than the assertion this replaces, which read the acceptance
+        # link out of the staff response to prove the stored value was only a
+        # hash. The link should not be in that response at all: whoever sent
+        # the invitation could accept it for an address they control and walk
+        # into a customer firm with a role attached. The invitee's email
+        # carries it; staff get a note saying so.
+        s.check("the acceptance link is not handed back to staff",
+                "link" not in invited, sorted(invited))
+        s.check("…and the response says where it went",
+                "emailed" in str(invited.get("link_note", "")))
+        s.check("no value in the staff response contains the stored hash",
+                all(row["token_hash"] not in str(v) for v in invited.values()))
         s.check("it holds a seat while it is pending", seats.summary(firm.id)["pending"] == 1)
         s.check("the invitee is emailed a link they set their own password behind",
                 bool(fx.outbox(f"new.{fx.run}@authz-fixture.madhav.test", "org_invitation")))

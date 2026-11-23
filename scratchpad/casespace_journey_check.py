@@ -113,13 +113,38 @@ def external(settings_, system_prompt, user_prompt, *, preset, max_tokens):  # n
 
 
 def drain(org) -> list[tuple[str, str]]:
+    """Run this firm's jobs here until the pipelines have nothing left.
+
+    The loop waits for work that has not been queued **yet**.
+
+    A pipeline's successor is inserted as `created` and only becomes `queued`
+    once its predecessor commits (measured: an upload makes `documents.extract`
+    queued and `documents.timeline`, `documents.issues`, `documents.finalise`
+    and `casespace.scan_document` created). Selecting only `queued` and
+    breaking on the first empty result therefore ended the drain while four
+    concurrent pipelines still had work in `created` — so the people, the
+    timeline and the contradiction were asserted against a matter nothing had
+    finished reading. That is why this suite failed differently on each run.
+
+    Claiming a `created` job directly would run it out of order, so instead the
+    loop gives the pipeline a moment to queue it and only stops when nothing is
+    left in a non-terminal state.
+    """
+    import time
+
     ran: set[int] = set()
     out = []
-    for _ in range(60):
+    for _ in range(120):
         rows = [r for r in fetch_all("SELECT id, operation FROM orch_jobs WHERE organization_id = %s "
                                      "AND status = 'queued' ORDER BY id", [org.id]) if r["id"] not in ran]
         if not rows:
-            break
+            pending = fetch_all(
+                "SELECT count(*) AS n FROM orch_jobs WHERE organization_id = %s "
+                "AND status IN ('created', 'queued', 'retrying', 'running')", [org.id])[0]["n"]
+            if not pending:
+                break
+            time.sleep(0.25)   # a successor is still being queued by its predecessor
+            continue
         for row in rows:
             ran.add(row["id"])
             reset_breakers()
@@ -179,8 +204,30 @@ try:
     s.section("the papers are uploaded and read")
     docs = {name: upload(A, M, name, text, kind) for name, (kind, text) in PAPERS.items()}
     ended = drain(firm)
-    s.check("every upload was processed, scanned and read", ended and all(how == "succeeded" for _, how in ended),
-            [e for e in ended if e[1] != "succeeded"])
+    # What matters is where the work ended up, not which loop ran it.
+    #
+    # This used to require every `drain` result to read "succeeded", and it was
+    # flaky for a reason that is not a defect: four papers are uploaded at once,
+    # so four pipelines run together, and finishing one pipeline's job can
+    # advance another and complete a job this loop had already selected as
+    # queued. `store.claim` then refuses it — correctly, it is no longer
+    # queued — and the drain reports `not_claimed` for work that is **already
+    # done**. With one document (measured) nothing overlaps and every result
+    # reads "succeeded"; with four, between two and five of them did not, and
+    # the suite failed while the product had done everything asked of it.
+    #
+    # So: assert the outcome. Every extraction succeeded, and nothing failed.
+    # A job that genuinely fails still fails this check, which is the point.
+    final = fetch_all("SELECT operation, status FROM orch_jobs WHERE organization_id = %s",
+                      [firm.id])
+    extracts = [r for r in final if r["operation"] == "documents.extract"]
+    broken = [(r["operation"], r["status"]) for r in final
+              if r["status"] in ("failed", "dead", "cancelled")]
+    unread = [(r["operation"], r["status"]) for r in extracts if r["status"] != "succeeded"]
+    s.check("every upload was processed, scanned and read",
+            bool(ended) and len(extracts) == len(PAPERS) and not unread and not broken,
+            {"extracts": len(extracts), "expected": len(PAPERS),
+             "not succeeded": unread, "failed": broken})
     ctx = A.get(f"{base}/context").json()
     s.check("the CaseSpace now has candidate details, each marked as read by Madhav and sourced to its page",
             field(ctx, "fir_number")["value"]["value"] == "118/2026"

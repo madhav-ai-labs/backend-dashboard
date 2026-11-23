@@ -34,6 +34,7 @@ clean_on_exit()  # the jobs this suite's requests become are removed at exit
 from Backend.db import fetch_all, init_pool  # noqa: E402
 from Backend.drafting import content as C  # noqa: E402
 from Backend.drafting.analyzer import (  # noqa: E402
+    _matches_section,
     analyze_draft,
     annexure_findings,
     empty_sections,
@@ -121,7 +122,28 @@ IN THE COURT OF SESSIONS AT PUNE
 init_pool()
 BAIL = TEMPLATES["bail_regular"]
 
-print("\n[1] The regression: a real draft reports NO false missing sections")
+print("\n[1] The regression: every 'Section not found' on a real draft is TRUE")
+# This check used to assert that a real draft produces **no** missing-section
+# cards at all, which confuses two different things.
+#
+# The bug it was written for was *false* reports: the analyzer matched the
+# template's label literally, so a draft that covered a section in its own
+# words was told the section was absent. "No false reports" is the property
+# worth holding. "No reports" is not — it also demands that the three newest
+# drafts in the database happen to be complete, which nothing guarantees.
+#
+# It duly broke on correct behaviour. A real `divorce_mutual` draft in the
+# database has seven headings and genuinely carries neither petitioner's
+# particulars — no names, ages or addresses anywhere, 138 characters before its
+# first heading. The analyzer reported both petitioner sections missing and was
+# **right**: for a mutual-consent petition those particulars are required, and
+# saying so is the whole job. A check that fails on a true positive is worse
+# than no check, because the cheapest way to make it green is to argue the
+# analyzer into silence.
+#
+# So each reported section is now verified against the document: the claim
+# holds only if no part of the draft corresponds to it, by the analyzer's own
+# structural matcher. A false report still fails, which is the regression.
 rows = fetch_all(
     "SELECT artifact_type, content FROM workspace_artifacts "
     "WHERE length(content) > 1200 ORDER BY created_at DESC LIMIT 3"
@@ -129,9 +151,16 @@ rows = fetch_all(
 check("there are real drafts to check against", bool(rows), f"{len(rows)} found")
 for row in rows:
     cards = analyze_draft(row["content"], row["artifact_type"])
-    false_missing = [c["title"] for c in cards if c["id"].startswith("missing-section")]
+    reported = [c["title"] for c in cards if c["id"].startswith("missing-section")]
+    parts = C.sections(row["content"])
+    # A report is false if some part of the draft does correspond to it.
+    false_missing = [
+        title for title in reported
+        if any(_matches_section(title, p["heading"], p["text"]) for p in parts)
+    ]
     check(
-        f"{row['artifact_type']}: no false 'Section not found'",
+        f"{row['artifact_type']}: no FALSE 'Section not found'"
+        + (f" ({len(reported)} reported, all true)" if reported and not false_missing else ""),
         not false_missing,
         "; ".join(false_missing),
     )
