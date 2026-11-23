@@ -404,14 +404,30 @@ def run_now(actor: Principal, step: str, *, reason: str, impact: str = "",
     if function is None:  # pragma: no cover - catalog.check() fails first
         raise AutomationError("not_found", "That step is not on the clock.", status=404)
 
+    # Under the clock's own lock, not beside it.
+    #
+    # `run_once` holds `madhav:maintenance` for a whole pass so two passes never
+    # overlap. Calling a step directly took no lock at all, so a manual run of
+    # `deletions`, `accounts` or `exports` could run *concurrently with a
+    # scheduled pass running the same step* — two walks removing the same rows,
+    # against the single-flight guarantee the clock advertises. Transaction-
+    # scoped, so it is released however this ends, including a crash.
     pass_uid = str(uuid.uuid4())
     started = time.monotonic()
-    try:
-        summary = function()
-        outcome, error_type = "ok", None
-    except Exception as exc:  # noqa: BLE001 - recorded, then re-raised shape
-        summary, outcome, error_type = None, "error", type(exc).__name__
-        log.error("manual run of %s failed: %s", step, type(exc).__name__, exc_info=exc)
+    with db_cursor(commit=True) as lock:
+        lock.execute("SELECT pg_try_advisory_xact_lock(hashtext(%s)) AS held",
+                     [maintenance.LOCK_KEY])
+        if not lock.fetchone()["held"]:
+            raise AutomationError(
+                "clock_busy",
+                "A maintenance pass is running right now. This step would overlap it, so it "
+                "has not been started — try again in a moment.", status=409)
+        try:
+            summary = function()
+            outcome, error_type = "ok", None
+        except Exception as exc:  # noqa: BLE001 - recorded, then re-raised shape
+            summary, outcome, error_type = None, "error", type(exc).__name__
+            log.error("manual run of %s failed: %s", step, type(exc).__name__, exc_info=exc)
     duration_ms = int((time.monotonic() - started) * 1000)
 
     record_pass(pass_uid, [{

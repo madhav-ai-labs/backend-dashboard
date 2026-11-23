@@ -462,9 +462,15 @@ def _deliver(head: dict[str, Any]) -> dict[str, Any]:
                         cur, organization_id=int(row["organization_id"]),
                         user_id=int(row["user_id"]), type_="system",
                         title=head["title"], body=head["body"])
+                    # `AND state = 'queued'` is a compare-and-set. The pending
+                    # query selects without `FOR UPDATE SKIP LOCKED`, so two
+                    # concurrent sends of the same announcement could both
+                    # reach this row; the unique index stops a duplicate
+                    # recipient row but not a duplicate notification.
                     cur.execute(
                         "UPDATE announcement_recipients SET state = 'sent', settled_at = NOW(), "
-                        "notification_id = %s WHERE id = %s", [notification_id, row["id"]])
+                        "notification_id = %s WHERE id = %s AND state = 'queued'",
+                        [notification_id, row["id"]])
                 else:
                     if not (row["email"] or "").strip():
                         raise AnnouncementError("no_address", "no email address was recorded")
@@ -472,11 +478,30 @@ def _deliver(head: dict[str, Any]) -> dict[str, Any]:
                         cur, recipient=row["email"], kind="announcement",
                         subject=head["title"], body=head["body"],
                         organization_id=row["organization_id"])
-                    # Queued, not sent: `outbox.deliver_pending` moves it, and
-                    # `evidence()` reads that row's real status rather than
-                    # assuming this one.
+                    # The recipient row settles here, and the mail row carries
+                    # the delivery truth from now on.
+                    #
+                    # This used to write only `message_uid` and leave the state
+                    # `queued`, reasoning that `evidence()` reads the mail row's
+                    # real status instead — which it does. What that missed is
+                    # that `_deliver`'s own pending query keys on **this**
+                    # table's state, so the row stayed selectable: the
+                    # announcement never left `sending`, and calling `send`
+                    # again queued a second email to every recipient. Every
+                    # repeat re-mailed everybody, against the documented
+                    # guarantee that it writes to nobody twice — and the suite
+                    # could not catch it, because it only exercises the email
+                    # channel where SMTP is configured.
+                    #
+                    # `sent` here means handed to the outbox, and nothing is
+                    # overclaimed by it: `evidence()` prefers the mail row's
+                    # status (`COALESCE(m.status, r.state)`), so the screen
+                    # still shows queued, sent or failed as the sender found
+                    # it. The compare-and-set makes two concurrent sends of the
+                    # same announcement settle a row once.
                     cur.execute(
-                        "UPDATE announcement_recipients SET message_uid = %s WHERE id = %s",
+                        "UPDATE announcement_recipients SET state = 'sent', settled_at = NOW(), "
+                        "message_uid = %s WHERE id = %s AND state = 'queued'",
                         [str(message_uid) if message_uid else None, row["id"]])
             sent += 1
         except Exception as exc:  # noqa: BLE001 - one recipient must not stop the rest

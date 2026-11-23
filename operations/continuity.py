@@ -342,7 +342,22 @@ def record_restore(actor: Principal, *, performed_at: str, outcome: str,
             "useful record here and the least useful without its findings.")
 
     with sensitive.perform(actor, "platform.backups.verify", action="continuity.record_restore",
-                           payload={"performed_at": performed_at, "outcome": outcome},
+                           # Every decided fact, not two of them.
+                           #
+                           # The payload was `{performed_at, outcome}`, so an
+                           # approver agreed to "a restore test succeeded on
+                           # this date" and the requester could then submit any
+                           # backup uid, any duration, any data-loss note and
+                           # any findings against that same approval — the
+                           # payload hash still matched. This is the recovery
+                           # claim the capability exists to protect, and
+                           # `sensitive.py` says the payload must be the
+                           # decided facts of the action.
+                           payload={"performed_at": performed_at, "outcome": outcome,
+                                    "backup_uid": backup_uid,
+                                    "duration_minutes": duration_minutes,
+                                    "data_loss_note": data_loss_note,
+                                    "notes": notes, "restored_to": restored_to},
                            reason=f"Restore test recorded: {outcome}",
                            impact="Records the result of a restore test. Restores nothing.",
                            target_type="restore_test", target_id=performed_at[:40],
