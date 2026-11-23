@@ -9,7 +9,7 @@
 
 ## 1. The surface, in numbers
 
-* **140** routes under `/platform`
+* **144** routes under `/platform`
 * **63** platform capabilities; **54** need an explicit grant, **9** carry on a platform role alone
 * **16** need step-up, **9** need a second person through the approvals engine, **2** pair themselves
 * **8** Command Center sections, **30** views
@@ -138,7 +138,6 @@ capability against every place the engine is asked about it.
 | DELETE | `/platform/flags/{key}/targets` | `platform.flags.change` | `product/router.py` |
 | GET | `/platform/settings/history` | `platform.settings.read` | `product/router.py` |
 | POST | `/platform/settings/rollback` | `platform.settings.manage` | `product/router.py` |
-| GET | `/platform/registry/offered` | — | `product/router.py` |
 | GET | `/platform/provisioning/runs` | — | `provisioning/router.py` |
 | POST | `/platform/provisioning/runs` | — | `provisioning/router.py` |
 | GET | `/platform/provisioning/runs/{uid}` | — | `provisioning/router.py` |
@@ -152,6 +151,11 @@ capability against every place the engine is asked about it.
 | POST | `/platform/plans/{plan_code}/versions` | `platform.commercial.manage` | `provisioning/router.py` |
 | GET | `/platform/diagnostics/organizations` | `platform.admin.view` | `provisioning/router.py` |
 | GET | `/platform/diagnostics/organizations/{org_uid}` | `platform.admin.view` | `provisioning/router.py` |
+| GET | `/platform/share-settings` | — | `sharing/router.py` |
+| PATCH | `/platform/share-settings` | — | `sharing/router.py` |
+| GET | `/platform/external-identities` | — | `sharing/router.py` |
+| POST | `/platform/shares/{share_uid}/extend` | — | `sharing/router.py` |
+| POST | `/platform/external-identities/trial` | — | `sharing/router.py` |
 | POST | `/platform/support/grants` | — | `support/router.py` |
 | GET | `/platform/support/grants` | — | `support/router.py` |
 | GET | `/platform/support/grants/{uid}` | — | `support/router.py` |
@@ -200,19 +204,19 @@ as having none, so this is parsed rather than grepped.
 | `platform.support.approve` | — | — | `support/service.py:197`, `support/service.py:237`, `support/service.py:254`, `support/service.py:274` |
 | `platform.retention.manage` | — | — | **no route yet** |
 | `platform.users.read` | — | — | `directory/router.py:120`, `directory/router.py:127`, `directory/router.py:89` |
-| `platform.users.invite` | — | — | `directory/people.py:540` |
-| `platform.users.update` | — | — | `directory/people.py:383` |
-| `platform.users.restrict` | yes | — | `directory/people.py:437` |
-| `platform.users.suspend` | yes | yes | `directory/people.py:273` |
-| `platform.users.reactivate` | — | — | `directory/people.py:319`, `directory/people.py:495` |
-| `platform.users.revoke_sessions` | yes | — | `directory/people.py:345` |
+| `platform.users.invite` | — | — | `directory/people.py:579`, `directory/people.py:590` |
+| `platform.users.update` | — | — | `directory/people.py:396`, `directory/people.py:407` |
+| `platform.users.restrict` | yes | — | `directory/people.py:450`, `directory/people.py:467` |
+| `platform.users.suspend` | yes | yes | `directory/people.py:265`, `directory/people.py:279` |
+| `platform.users.reactivate` | — | — | `directory/people.py:321`, `directory/people.py:331`, `directory/people.py:517`, `directory/people.py:531` |
+| `platform.users.revoke_sessions` | yes | — | `directory/people.py:361`, `directory/people.py:363` |
 | `platform.orgs.read` | — | — | `directory/router.py:200`, `directory/router.py:207` |
 | `platform.orgs.create` | — | — | **no route yet** |
-| `platform.orgs.update` | — | — | `directory/orgs.py:249`, `directory/orgs.py:526`, `directory/orgs.py:569` |
-| `platform.orgs.manage_members` | — | — | `directory/orgs.py:330` |
-| `platform.orgs.manage_seats` | — | — | `directory/orgs.py:289` |
-| `platform.orgs.lifecycle` | yes | yes | `directory/orgs.py:475` |
-| `platform.orgs.transfer_ownership` | yes | yes | `directory/orgs.py:402` |
+| `platform.orgs.update` | — | — | `directory/orgs.py:229`, `directory/orgs.py:255`, `directory/orgs.py:569`, `directory/orgs.py:578`, `directory/orgs.py:618`, `directory/orgs.py:627` |
+| `platform.orgs.manage_members` | — | — | `directory/orgs.py:335`, `directory/orgs.py:357` |
+| `platform.orgs.manage_seats` | — | — | `directory/orgs.py:296`, `directory/orgs.py:301` |
+| `platform.orgs.lifecycle` | yes | yes | `directory/orgs.py:503`, `directory/orgs.py:521` |
+| `platform.orgs.transfer_ownership` | yes | yes | `directory/orgs.py:419`, `directory/orgs.py:442` |
 | `platform.staff.read` | — | — | **no route yet** |
 | `platform.staff.manage` | yes | yes | **no route yet** |
 | `platform.approvals.decide` | — | — | `governance/router.py:132` |
@@ -224,12 +228,12 @@ as having none, so this is parsed rather than grepped.
 | `platform.settings.read` | — | — | `product/router.py:247` |
 | `platform.billing.read` | — | — | `commercial/router.py:106`, `commercial/router.py:114`, `commercial/router.py:125`, `commercial/router.py:203`, `commercial/router.py:65`, `commercial/router.py:74`, `commercial/router.py:86` |
 | `platform.refund.request` | — | own record | `commercial/refunds.py:161`, `commercial/refunds.py:181`, `commercial/refunds.py:227`, `commercial/router.py:184` |
-| `platform.refund.approve` | yes | — | `commercial/refunds.py:281`, `commercial/router.py:176` |
-| `platform.grants.manage` | yes | — | `commercial/grants.py:111`, `commercial/grants.py:129`, `commercial/grants.py:196` |
+| `platform.refund.approve` | yes | — | `commercial/refunds.py:266`, `commercial/refunds.py:287`, `commercial/router.py:176` |
+| `platform.grants.manage` | yes | — | `commercial/grants.py:111`, `commercial/grants.py:129`, `commercial/grants.py:189`, `commercial/grants.py:202` |
 | `platform.incidents.read` | — | — | `operations/router.py:177`, `operations/router.py:208`, `operations/router.py:89` |
 | `platform.incidents.manage` | — | — | `operations/incidents.py:119`, `operations/incidents.py:177`, `operations/incidents.py:230`, `operations/incidents.py:251` |
 | `platform.jobs.read` | — | — | `operations/router.py:117`, `operations/router.py:123`, `operations/router.py:140`, `operations/router.py:147` |
-| `platform.jobs.retry` | — | — | `operations/jobs.py:253` |
+| `platform.jobs.retry` | — | — | `operations/jobs.py:247`, `operations/jobs.py:263` |
 | `platform.cases.read` | — | — | `operations/router.py:266`, `operations/router.py:302` |
 | `platform.cases.manage` | — | — | `operations/cases.py:118`, `operations/cases.py:175`, `operations/cases.py:223`, `operations/cases.py:245` |
 | `platform.ai.read` | — | — | `operations/router.py:416` |
@@ -239,7 +243,7 @@ as having none, so this is parsed rather than grepped.
 | `platform.privacy.manage` | — | — | `trust/privacy.py:160`, `trust/privacy.py:209`, `trust/privacy.py:255` |
 | `platform.privacy.decide` | yes | yes | `trust/privacy.py:303` |
 | `platform.security.read` | — | — | `trust/router.py:181`, `trust/router.py:193` |
-| `platform.security.restrict` | yes | — | `trust/security.py:276` |
+| `platform.security.restrict` | yes | — | `trust/security.py:270`, `trust/security.py:282` |
 | `platform.audit.read` | — | — | `trust/router.py:228`, `trust/router.py:241`, `trust/router.py:249`, `trust/router.py:261`, `trust/router.py:274`, `trust/router.py:281` |
 | `platform.audit.export` | yes | — | `trust/evidence.py:116` |
 | `platform.comms.read` | — | — | `comms/announcements.py:227`, `comms/router.py:113`, `comms/router.py:156`, `comms/router.py:171`, `comms/router.py:192`, `comms/router.py:55`, `comms/router.py:66` |
@@ -395,7 +399,7 @@ touch the database while a suite runs, because the cleanup assertions cross-fail
 * `content_check` — 0 checks declared
 * `continuity_check` — 79 checks declared
 * `deletion_graph_check` — 92 checks declared
-* `directory_check` — 99 checks declared
+* `directory_check` — 102 checks declared
 * `docmodel_check` — 0 checks declared
 * `docx_roundtrip_check` — 0 checks declared
 * `draft_conflict_check` — 15 checks declared
@@ -403,6 +407,7 @@ touch the database while a suite runs, because the cleanup assertions cross-fail
 * `email_verification_check` — 133 checks declared
 * `entitlements_check` — 54 checks declared
 * `enumeration_check` — 42 checks declared
+* `erasure_check` — 7 checks declared
 * `export_check` — 48 checks declared
 * `external_share_check` — 92 checks declared
 * `generate_stream_check` — 0 checks declared

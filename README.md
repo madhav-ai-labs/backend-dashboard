@@ -1668,8 +1668,8 @@ This is the part worth understanding before changing anything.
 
 `engine.authorize_capability` grants a platform capability on **role alone** — `staff` holds every
 read, `admin` holds everything. With nine capabilities that was a defensible shorthand. It stops
-being one at fifty-seven: measured on the branch that added the keys, a plain `admin` row held all
-48 new powers and a plain `staff` row held 19, including suspending an account and approving a
+being one at sixty-three: measured on the branch that added the keys, a plain `admin` row held all
+54 new powers and a plain `staff` row held 19, including suspending an account and approving a
 refund. **Nobody had granted those.**
 
 So the nine originals keep answering to the role, exactly as they do today, and every new capability
@@ -1677,7 +1677,7 @@ additionally needs a row in `platform_capability_grants` naming who gave it, why
 A grant may be bound to one organization, so handling one firm's incident does not confer the power
 across every tenant.
 
-With `schema/platform_governance.sql` unapplied the grant set is empty and those 48 capabilities are
+With `schema/platform_governance.sql` unapplied the grant set is empty and those 54 capabilities are
 **refused**. That is deliberate: unavailable authorization state fails closed, and a deployment with
 no Command Center has nothing to authorize for. Nothing that works today stops working.
 
@@ -1749,7 +1749,7 @@ departments). Until they are applied, the new capabilities are refused, approval
 `stepup.available()` is false — the credential check still runs, so a sensitive action is still
 gated on proving who you are; there is simply nothing to record or reuse.
 
-`scratchpad/platform_governance_check.py` (84 checks) holds the evidence, including that every one
+`scratchpad/platform_governance_check.py` (69 checks declared) holds the evidence, including that every one
 of the nine original capabilities keeps its name and its required role.
 
 ### The permission map
@@ -1760,7 +1760,7 @@ source asks the engine about it**, and which suites name it. It is **generated**
 `scripts/permission_map.py --write`, because a hand-kept permission matrix is wrong within a month
 and is then read as current. `registry_check` fails if it has gone stale.
 
-It reports, today, that 45 of the 58 capabilities have no enforcement site yet. That is the honest
+It reports, today, that 8 of the 63 capabilities have no enforcement site yet. That is the honest
 state of a vocabulary built ahead of its surfaces, and a key with no route grants nothing to
 anybody.
 
@@ -1772,7 +1772,7 @@ engine and the allowance axis already are those, transactionally.
 
 ### Nothing asserts a state
 
-`product/catalog.py` lists 53 capabilities, 14 products, four professional ecosystems and ten
+`product/catalog.py` lists 68 capabilities, 14 products, four professional ecosystems and ten
 personas, and **not one of them declares itself available**. Each names the evidence that would have
 to be true: a module that must import, a table or column that must be present, an allowance the
 vocabulary must define, a configuration switch that must be on, a dependency probe that must not be
@@ -1875,9 +1875,24 @@ reconciliation still reports the truth, because it reads the code and the deploy
 Routes are under the existing `/platform` prefix and each gates on its own capability. The one
 route a signed-in customer may reach, `GET /registry/offered`, is mounted **outside** that prefix on
 purpose: `authz_leakage_check` treats everything under `/platform` as internal-only, and one
-customer route hiding inside it would weaken a rule worth more than a tidy prefix. That scan now
-covers **every** `/platform` router, found by reading the source rather than from a list, so a new
-staff router is covered the day it is written.
+customer route hiding inside it would weaken a rule worth more than a tidy prefix.
+
+That scan finds the staff routers by **resolving each decorator's full path**, and it is worth
+knowing why it is not simpler. It used to search for `APIRouter(prefix="/platform`, which has a
+hole: `sharing/router.py` declares an unprefixed router and writes its five `/platform` paths on the
+decorators, so the one check whose job is proving no staff module reads a tenant table had never
+looked at it. (The same blind spot made `scripts/acceptance_evidence.py` under-report the surface by
+five routes and credit `/registry/offered` to the prefix it is deliberately outside.) Both now
+resolve the path a decorator actually serves, so a new staff route is covered however its router is
+declared.
+
+**The content-blindness scan still walks a named list of packages** (`PLATFORM_PACKAGES`), and that
+is deliberate rather than an oversight. `sharing` is not on it: the package legitimately selects
+`workspace_artifacts.content` and `workspace_documents.storage_path`, because an external recipient
+opening a document shared with them is the feature. Its five staff routes administer *policy* — who
+may share, and for how long — so they are held to a narrower assertion of their own: those handlers
+may not name a tenant table. Adding the whole package would have produced a failure that was not
+true.
 
 `scratchpad/registry_check.py` (127 checks) holds the evidence. The schema half runs in a temporary
 PostgreSQL schema that is dropped at the end, and checks afterwards that the real tables were not
@@ -1905,7 +1920,9 @@ checks on every request:
 
 `directory_check` measures the before and after against a real firm, so the claim is tested rather
 than asserted. A time-bound restriction needs nothing to run: `ends_at` is read by
-`_membership_valid` on every request, so it lifts itself.
+`_membership_valid` on every request. But it does **not** lift itself: `restrict` also sets
+`status = 'suspended'`, and `_membership_valid` tests the status before any date, so `until` records
+the intended end and `release` is what acts on it. The docstrings said otherwise and were wrong.
 
 ### One door, so no handler can forget a gate
 

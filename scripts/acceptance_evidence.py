@@ -44,24 +44,62 @@ OUT = BACKEND / "ACCEPTANCE.md"
 
 # ---------------------------------------------------------------------------
 def platform_routes() -> list[dict[str, str]]:
-    """Every route under `/platform`, with the capability it checks.
+    """Every route whose full path begins `/platform`, with the capability it checks.
 
     Parsed from the routers rather than from a running app, so this works
     without a server and without a database.
+
+    **Resolved per router object, not per file.** The first version searched
+    each file for one `APIRouter(prefix="/platform…")` and applied that prefix
+    to every decorated function in it. Two things in this repository break
+    that, and both showed up as wrong evidence:
+
+    * `sharing/router.py` declares `APIRouter(tags=["Sharing"])` with **no**
+      prefix and writes its five `/platform/...` paths on the decorators, so
+      the file was skipped entirely and the count read 140 against a real 145;
+    * `product/router.py` holds a second, unprefixed `public_router` carrying
+      `GET /registry/offered` — which is deliberately *outside* `/platform`,
+      because `authz_leakage_check` treats that prefix as internal-only and
+      the one customer-facing route must not hide inside it. The old parser
+      attributed it to the platform prefix, so the acceptance document
+      asserted as evidence the exact thing the source says must never be true.
+
+    So each `<name> = APIRouter(...)` assignment is read for its own prefix,
+    and a decorator is resolved through the router variable it names.
     """
     out: list[dict[str, str]] = []
     for path in sorted(BACKEND.rglob("router.py")):
         text = path.read_text(encoding="utf-8", errors="replace")
-        prefix = re.search(r'APIRouter\(prefix="(/platform[^"]*)"', text)
-        if not prefix:
+        try:
+            tree = ast.parse(text)
+        except SyntaxError:
             continue
-        base = prefix.group(1)
-        tree = ast.parse(text)
+
+        # Every router in the file, with its own prefix ("" when it has none).
+        prefixes: dict[str, str] = {}
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Assign) or not isinstance(node.value, ast.Call):
+                continue
+            called = node.value.func
+            if getattr(called, "id", None) != "APIRouter" and \
+                    getattr(called, "attr", None) != "APIRouter":
+                continue
+            prefix = ""
+            for kw in node.value.keywords:
+                if kw.arg == "prefix" and isinstance(kw.value, ast.Constant):
+                    prefix = str(kw.value.value)
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    prefixes[target.id] = prefix
+        if not prefixes:
+            continue
+
         for node in tree.body:
             if not isinstance(node, ast.FunctionDef):
                 continue
             route = None
             method = None
+            base = None
             for dec in node.decorator_list:
                 if not isinstance(dec, ast.Call):
                     continue
@@ -70,10 +108,17 @@ def platform_routes() -> list[dict[str, str]]:
                     continue
                 if func.attr.upper() not in ("GET", "POST", "PUT", "PATCH", "DELETE"):
                     continue
+                router_name = getattr(func.value, "id", None)
+                if router_name not in prefixes:
+                    continue
+                base = prefixes[router_name]
                 method = func.attr.upper()
                 if dec.args and isinstance(dec.args[0], ast.Constant):
                     route = str(dec.args[0].value)
-            if method is None:
+            if method is None or base is None:
+                continue
+            # The full path decides, not the file it was written in.
+            if not f"{base}{route or ''}".startswith("/platform"):
                 continue
             body = "\n".join(
                 text.splitlines()[node.lineno - 1 : node.end_lineno or node.lineno])

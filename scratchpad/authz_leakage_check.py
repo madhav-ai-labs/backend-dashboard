@@ -127,19 +127,45 @@ try:
     PLATFORM_PACKAGES = ("provisioning", "support", "product", "governance", "security",
                          "directory", "commercial", "operations", "trust", "comms",
                          "automation")
+    # A module is part of the staff API if it serves ANY `/platform` path.
+    #
+    # This used to look only for `APIRouter(prefix="/platform`, which has a
+    # hole and a false positive, and both showed up:
+    #
+    #   * **The hole.** `sharing/router.py` declares `APIRouter(tags=[…])` with
+    #     no prefix and writes five `/platform/...` paths on the decorators
+    #     themselves. It is part of the staff API by any honest reading, and
+    #     this check — the one that exists to guarantee no staff module reads a
+    #     tenant table — had never scanned it. The same blind spot made
+    #     `acceptance_evidence.py` miss those five routes.
+    #   * **The false positive.** Any file that merely *quotes* the pattern
+    #     matched, which is how `scripts/acceptance_evidence.py` joined the
+    #     roster after its docstring came to explain this very problem.
+    #
+    # So: only files that actually define routes, and matched on the full path
+    # a decorator serves rather than on one spelling of the prefix.
     platform_routers = set()
-    for path in BACKEND.rglob("*.py"):
+    for path in BACKEND.rglob("*router*.py"):
         rel = path.relative_to(BACKEND).as_posix()
-        if rel.startswith((".venv/", "scratchpad/")):
+        if rel.startswith((".venv/", "scratchpad/", "scripts/")):
             continue
-        if 'APIRouter(prefix="/platform' in path.read_text(encoding="utf-8", errors="replace"):
-            platform_routers.add(rel)
-    s.check("the staff API is these ten routers, and a new one would have to be named here",
+        text = path.read_text(encoding="utf-8", errors="replace")
+        prefixes = {m.group(1): m.group(2) or ""
+                    for m in re.finditer(
+                        r"^(\w+)\s*=\s*APIRouter\((?:[^)]*?prefix\s*=\s*\"([^\"]*)\")?[^)]*\)",
+                        text, re.M | re.S)}
+        for m in re.finditer(r"@(\w+)\.(?:get|post|put|patch|delete)\(\"([^\"]*)\"", text):
+            router_name, route = m.group(1), m.group(2)
+            if router_name in prefixes and f"{prefixes[router_name]}{route}".startswith("/platform"):
+                platform_routers.add(rel)
+                break
+    s.check("the staff API is these eleven modules, and a new one would have to be named here",
             platform_routers == {"provisioning/router.py", "support/router.py",
                                  "product/router.py", "directory/router.py",
                                  "commercial/router.py", "operations/router.py",
                                  "trust/router.py", "governance/router.py",
-                                 "comms/router.py", "automation/router.py"},
+                                 "comms/router.py", "automation/router.py",
+                                 "sharing/router.py"},
             sorted(platform_routers))
     # `support/service.py` is the one module here that may name a tenant table
     # at all, and only to resolve a matter's id and to count — the states-and-
@@ -175,6 +201,34 @@ try:
             not staff_importers, staff_importers[:5])
     s.check("the one that may name those tables selects counts and ids, never anything written in them",
             not content_reads, content_reads[:5])
+
+    # `sharing` is deliberately NOT in PLATFORM_PACKAGES, and the reason is
+    # worth stating because adding it would look like tightening the rule.
+    #
+    # The package is a customer feature: `external.py` and `service.py` select
+    # `workspace_artifacts.content` and `workspace_documents.storage_path`
+    # because an external recipient opening a document that was shared with
+    # them is the entire point. Those reads are authorized by the share.
+    #
+    # But it also mounts five **staff** routes (`/platform/share-settings`,
+    # `/platform/external-identities`, `/platform/shares/{uid}/extend`,
+    # `/platform/external-identities/trial`) on its unprefixed router, which is
+    # how they escaped the roster above for this long. Those five administer
+    # *policy* — who may share, for how long — and must not reach a document.
+    # So the assertion is scoped to the handlers, not the package.
+    sharing_source = (BACKEND / "sharing/router.py").read_text(encoding="utf-8", errors="replace")
+    platform_handlers: list[str] = []
+    for m in re.finditer(r'@router\.(?:get|post|put|patch|delete)\("(/platform[^"]*)"',
+                         sharing_source):
+        start = m.end()
+        nxt = sharing_source.find("\n@router.", start)
+        handler = sharing_source[start:nxt if nxt > 0 else len(sharing_source)]
+        code = "\n".join(line for line in handler.splitlines()
+                         if not line.lstrip().startswith("#"))
+        if re.search(r"(FROM|JOIN|INTO|UPDATE)\s+" + TENANT_TABLES.pattern, code, re.IGNORECASE):
+            platform_handlers.append(m.group(1))
+    s.check("the staff routes inside the sharing package administer policy, never a document",
+            not platform_handlers, platform_handlers)
     # The registry describes the product. It has no business reading a matter.
     registry_source = "\n".join(
         (BACKEND / "product" / name).read_text(encoding="utf-8")
