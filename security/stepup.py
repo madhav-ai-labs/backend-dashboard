@@ -40,7 +40,7 @@ from __future__ import annotations
 from typing import Any
 
 from Backend.authz.principal import Principal
-from Backend.db import db_cursor, fetch_one, table_exists
+from Backend.db import column_exists, db_cursor, fetch_one, table_exists
 
 #: How long a proof lasts when nothing says otherwise. The table's own CHECK
 #: refuses anything over fifteen minutes, so this cannot be widened into a
@@ -71,8 +71,17 @@ def available() -> bool:
     check below still runs — so a sensitive action is still gated on proving
     who you are — but nothing is recorded and nothing can be reused. That is
     the safe direction to degrade: it costs an extra prompt, never a bypass.
+
+    The columns are checked, not just the table. `consumed_at` and
+    `consumed_for` are added by an `ALTER TABLE … ADD COLUMN IF NOT EXISTS`
+    further down the same file, and that spelling is itself the evidence that a
+    deployment holding the earlier revision is expected. On one of those,
+    `table_exists` was true, this returned true, and `consume()` then raised
+    `UndefinedColumn` — a 500 at the moment a proof is spent, which is every
+    sensitive action, instead of the extra prompt this function is supposed to
+    degrade to.
     """
-    return table_exists("step_up_events")
+    return table_exists("step_up_events") and column_exists("step_up_events", "consumed_at")
 
 
 def _ttl_seconds() -> int:

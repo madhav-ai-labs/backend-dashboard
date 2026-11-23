@@ -213,8 +213,21 @@ CREATE TABLE IF NOT EXISTS approval_requests (
     CONSTRAINT approval_no_self_decision
         CHECK (decided_by IS NULL OR decided_by <> requested_by),
     -- A decision has a decider and a time, or it has neither.
+    -- A decision is proved by its **timestamp**, not by the decider's row
+    -- still existing. `decided_by` carries ON DELETE SET NULL, so erasing the
+    -- account of anybody who had decided an approval nulled it, left
+    -- `decided_at` set, and the equality refused the delete.
+    --
+    -- This is the third instance of one trap, and the one that got away:
+    -- `platform_commercial.sql` had the identical shape on
+    -- `refund_decision_complete` and `grant_revoke_complete` and both were
+    -- fixed, and `scratchpad/erasure_check.py` was written to catch exactly
+    -- this — but it excludes this file, because the stub tables a sandbox
+    -- builds do not satisfy `platform_roles`. A suite with a gap is how a
+    -- fourth one would hide, so the probe below the exclusion list now says
+    -- which files went unprobed.
     CONSTRAINT approval_decision_complete
-        CHECK ((decided_by IS NULL) = (decided_at IS NULL))
+        CHECK (decided_by IS NULL OR decided_at IS NOT NULL)
 );
 CREATE UNIQUE INDEX IF NOT EXISTS approval_requests_uid_idx ON approval_requests (approval_uid);
 CREATE INDEX IF NOT EXISTS approval_requests_open_idx

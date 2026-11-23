@@ -54,6 +54,10 @@ SCHEMA = BACKEND / "schema"
 BOX = "erasure_check"
 
 FILES = (
+    # `platform_governance.sql` is first because the files after it reference
+    # the tables it owns. It was excluded once, and the one bug that got past
+    # this suite was inside it.
+    "platform_governance.sql",
     "platform_registry.sql",
     "platform_commercial.sql",
     "platform_operations.sql",
@@ -74,6 +78,10 @@ CREATE TABLE organizations (
     name TEXT, org_type TEXT NOT NULL DEFAULT 'firm');
 CREATE TABLE teams (id BIGSERIAL PRIMARY KEY);
 CREATE TABLE authz_roles (id BIGSERIAL PRIMARY KEY, key TEXT);
+-- No `platform_roles` stub. That table is owned by platform_governance.sql,
+-- and stubbing it made `CREATE TABLE IF NOT EXISTS` skip the real definition —
+-- so the file failed to apply, was reported as unprobed, and the SET NULL trap
+-- inside it went unseen. Only stub what these files do NOT own.
 CREATE TABLE platform_settings (
     key TEXT PRIMARY KEY, value JSONB NOT NULL,
     updated_by BIGINT, updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW());
@@ -84,6 +92,13 @@ INSERT INTO billing_payments DEFAULT VALUES;
 
 #: Rows that have to exist before the probes can reference them.
 PARENTS = [
+    # No role row is inserted: `platform_governance.sql` seeds its own, so the
+    # probes that need one select the seeded `MIN(id)` rather than creating a
+    # second and colliding on the primary key.
+    "INSERT INTO approval_requests (id, action, capability, payload, reason, impact_summary, "
+    "requested_by, status, expires_at) VALUES (1, 'users.suspend', "
+    "'platform.users.suspend', '{}'::jsonb, 'A reason long enough to be a sentence.', "
+    "'An impact.', 1, 'requested', NOW() + INTERVAL '2 days')",
     "INSERT INTO incidents (id, title, created_by) "
     "VALUES (1, 'A title long enough', 1)",
     "INSERT INTO support_cases (id, subject, reporter_email, created_by) "
@@ -106,6 +121,52 @@ PARENTS = [
 #: table, the SET NULL column, and a row that satisfies every constraint.
 #: `{actor}` is the account this probe will erase.
 PROBES: list[tuple[str, str, str]] = [
+    # `{{}}` and not `{}`: these templates go through `str.format`, which reads
+    # a bare `{}` as a positional placeholder and raises.
+    ("approval_requests", "decided_by",
+     "INSERT INTO approval_requests (action, capability, payload, reason, impact_summary, "
+     "requested_by, decided_by, decided_at, status, expires_at) "
+     "VALUES ('users.suspend', 'platform.users.suspend', '{{}}'::jsonb, "
+     "'A reason long enough to be a sentence.', 'An impact.', 1, {actor}, NOW(), 'approved', "
+     "NOW() + INTERVAL '2 days')"),
+    ("approval_events", "actor_id",
+     "INSERT INTO approval_events (approval_id, event, actor_id) "
+     "VALUES (1, 'requested', {actor})"),
+    # `grant_no_self_grant` is a same-row CHECK, so the granter cannot be the
+    # holder — which is the rule, not an obstacle.
+    # The holder is anchor one and the granter anchor two, because `user_id`
+    # cascades and `granted_by` RESTRICTs — with either set to the account
+    # being erased, the outcome says nothing about `revoked_by`.
+    # `grant_no_self_grant` needs the two distinct, which is the rule itself.
+    ("platform_capability_grants", "revoked_by",
+     "INSERT INTO platform_capability_grants (user_id, capability, source, reason, granted_by, "
+     "revoked_by, revoked_at) VALUES ((SELECT MIN(id) FROM app_users), "
+     "'platform.users.read', 'direct', 'A reason long enough to be a sentence.', "
+     "(SELECT MIN(id) + 1 FROM app_users), {actor}, NOW())"),
+    ("platform_roles", "created_by",
+     "INSERT INTO platform_roles (key, name, created_by) "
+     "VALUES ('role_{actor}', 'A role', {actor})"),
+    ("platform_role_capabilities", "granted_by",
+     "INSERT INTO platform_role_capabilities (role_id, capability, granted_by) "
+     "VALUES ((SELECT MIN(id) FROM platform_roles), 'platform.users.read', {actor})"),
+    ("platform_staff_roles", "assigned_by",
+     "INSERT INTO platform_staff_roles (user_id, role_id, assigned_by) "
+     "VALUES (1, (SELECT MIN(id) FROM platform_roles), {actor})"),
+    # `capabilities` is a TEXT[], and there is no `requested_by`.
+    ("privilege_elevations", "approved_by",
+     "INSERT INTO privilege_elevations (user_id, capabilities, reason, approved_by, "
+     "approved_at, status, expires_at) "
+     "VALUES (1, ARRAY['platform.users.read'], "
+     "'A reason long enough to be a sentence.', {actor}, NOW(), 'active', "
+     "NOW() + INTERVAL '2 hours')"),
+    # `elevation_no_self_approval` needs the approver to differ from the
+    # holder, so the approver is anchor two — the rule, not an obstacle.
+    ("privilege_elevations", "revoked_by",
+     "INSERT INTO privilege_elevations (user_id, capabilities, reason, approved_by, "
+     "approved_at, revoked_by, revoked_at, status, expires_at) "
+     "VALUES ((SELECT MIN(id) FROM app_users), ARRAY['platform.users.read'], "
+     "'A reason long enough to be a sentence.', (SELECT MIN(id) + 1 FROM app_users), "
+     "NOW(), {actor}, NOW(), 'revoked', NOW() + INTERVAL '2 hours')"),
     ("capability_state_events", "actor_id",
      "INSERT INTO capability_state_events (capability_key, to_state, actor_id) "
      "VALUES ('x.y', 'disabled_by_policy', {actor})"),
@@ -248,7 +309,10 @@ def main() -> None:
                 unprobed or applied)
 
         execute(f"SET search_path TO {BOX}")
-        execute("INSERT INTO app_users (email) VALUES ('anchor@example.test')")
+        # Two anchors: some probes need a holder and a granter that are both
+        # somebody other than the account being erased.
+        execute("INSERT INTO app_users (email) VALUES ('anchor@example.test'), "
+                "('anchor-two@example.test')")
         for statement in PARENTS:
             execute(f"SET search_path TO {BOX}")
             execute(statement)
@@ -257,7 +321,7 @@ def main() -> None:
         # that way before this line existed.
         for table in ("incidents", "support_cases", "privacy_requests", "feature_flags",
                       "announcements", "message_templates", "billing_refunds",
-                      "service_objectives"):
+                      "service_objectives", "approval_requests"):
             execute(f"SET search_path TO {BOX}")
             execute(f"SELECT setval(pg_get_serial_sequence('{table}', 'id'), "
                     f"(SELECT COALESCE(MAX(id), 1) FROM {table}))")
