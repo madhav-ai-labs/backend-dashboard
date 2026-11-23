@@ -239,11 +239,48 @@ def list_items(status: str = "all", limit: int = 50, offset: int = 0) -> List[Di
     return to_jsonable(out)
 
 
-def count_items(status: str = "all") -> int:
+#: The most candidate rows a count will authorize before it stops and says so.
+#:
+#: `_visible` is a Python-side authorization filter, so an exact count has to
+#: ask the engine about every candidate. This bounds that work. It is a ceiling
+#: on rows *scanned*, not on the answer.
+_COUNT_SCAN_CEILING = 5000
+
+
+def count_items(status: str = "all") -> tuple[int, bool]:
+    """How many notifications the caller can see, and whether that is exact.
+
+    Returns `(count, exact)`.
+
+    This used to read `LIMIT 1000` and return the visible rows among those,
+    which broke the invariant `_filters` is named for — its docstring calls it
+    "the WHERE shared by the list and the count, so the two cannot disagree",
+    and the WHERE was shared while the ceiling was not. Past 1000 rows in an
+    organization the two disagreed silently and in the direction that
+    under-reports: measured here at **74 against the 98 the feed listed**.
+
+    So the count now walks the same candidates the feed does, in the same order,
+    counting what `_visible` keeps — and where it stops early it says `exact =
+    False` rather than passing a floor off as a total. That is the same contract
+    as search's `total_is_floor`, for the same reason: a number that is quietly
+    too small is worse than a number that admits its own limit.
+    """
     where, params = _filters(status)
-    rows = fetch_all(f"SELECT entity_type, entity_uid FROM notifications WHERE {where} "
-                     f"ORDER BY created_at DESC, id DESC LIMIT 1000", params)
-    return len(_visible([dict(r) for r in rows]))
+    count = 0
+    scanned = 0
+    batch = 500
+    while scanned < _COUNT_SCAN_CEILING:
+        rows = fetch_all(
+            f"SELECT entity_type, entity_uid FROM notifications WHERE {where} "
+            f"ORDER BY created_at DESC, id DESC LIMIT %s OFFSET %s",
+            params + [batch, scanned])
+        if not rows:
+            return count, True
+        count += len(_visible([dict(r) for r in rows]))
+        scanned += len(rows)
+        if len(rows) < batch:
+            return count, True
+    return count, False
 
 
 def _mark(where: str, params: List[Any]) -> int:

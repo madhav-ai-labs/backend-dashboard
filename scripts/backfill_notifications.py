@@ -73,14 +73,19 @@ def _run(args) -> int:
         print("Dry run, nothing written.")
         return 0
 
-    before = count_items("all")
+    # `count_items` returns (count, exact); past its scan ceiling the figure is
+    # a floor, and a backfill report that quietly subtracts two floors would
+    # claim a "new" number that is neither.
+    before, before_exact = count_items("all")
     for event in events:
         producers.event_created(event)
     for document in documents:
         producers.document_uploaded(document)
-    after = count_items("all")
+    after, after_exact = count_items("all")
 
-    print("Notifications: " + str(before) + " -> " + str(after) + " (" + str(after - before) + " new)")
+    note = "" if before_exact and after_exact else "  (at least; the count stopped at its ceiling)"
+    print("Notifications: " + str(before) + " -> " + str(after)
+          + " (" + str(after - before) + " new)" + note)
     return 0
 
 
