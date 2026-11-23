@@ -158,8 +158,24 @@ def _assemble() -> dict[str, Any]:
             # rows went with it, and an auditor should be told that rather than
             # shown a clean total that hides it.
             "broken_orphaned": integrity.get("broken_orphaned", 0),
+            # Only a pass that verified **every** chain may say every chain is
+            # intact. `integrity()` orders by event count and caps, so on a
+            # deployment with more tenants than the cap the smallest chains go
+            # unchecked — and this line used to turn that sample into a claim
+            # about all of them, in the one document that exists to admit what
+            # it has not established.
+            "chains_checked": integrity.get("chains", 0),
+            "chains_total": integrity.get("total_chains", 0),
             "all_live_chains_intact": (integrity.get("broken", 0) == 0
-                                       and integrity.get("configured", False)),
+                                       and integrity.get("configured", False)
+                                       and not integrity.get("truncated", False)),
+            "truncated": integrity.get("truncated", False),
+            "truncation_note": (
+                "Chain verification is capped, and more chains exist than were checked, so "
+                "nothing here says every chain is intact — only that none of the "
+                f"{integrity.get('chains', 0)} largest of {integrity.get('total_chains', 0)} "
+                "failed."
+                if integrity.get("truncated", False) else None),
             "note": integrity.get("note"),
         },
         "retention_settings": _retention(),

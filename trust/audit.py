@@ -76,6 +76,21 @@ def integrity(*, limit: int = 200) -> dict[str, Any]:
     if not table_exists("audit_events"):
         return {"configured": False, "tenants": [], "checked": 0}
     platform_id = _platform_org()
+    capped = max(1, min(int(limit), 1000))
+    # How many chains exist, as against how many this pass verified.
+    #
+    # The query below is ordered by event count and capped, so on a deployment
+    # with more tenants than the cap the *smallest* chains are never checked.
+    # Without this count the reply said `chains: 200` with no total, and the
+    # evidence bundle turned that into "all live chains intact" — a compliance
+    # document claiming something nobody had looked at. Reporting both numbers
+    # is what lets `truncated` below be true instead.
+    total = int((fetch_one(
+        """
+        SELECT count(*) AS n FROM (
+            SELECT 1 FROM audit_events GROUP BY COALESCE(organization_id, 0)
+        ) AS chains
+        """) or {}).get("n") or 0)
     rows = fetch_all(
         """
         SELECT COALESCE(e.organization_id, 0) AS organization_id, count(*) AS events,
@@ -86,7 +101,7 @@ def integrity(*, limit: int = 200) -> dict[str, Any]:
          ORDER BY count(*) DESC
          LIMIT %s
         """,
-        [max(1, min(int(limit), 1000))])
+        [capped])
     tenants, platform, broken, orphaned = [], None, 0, 0
     for row in rows:
         org_id = int(row["organization_id"])
@@ -122,6 +137,12 @@ def integrity(*, limit: int = 200) -> dict[str, Any]:
         "tenants": tenants,
         "platform": platform,
         "chains": len(rows),
+        # The two numbers that keep this honest. `chains` is what was verified;
+        # `total_chains` is what exists. When they differ, the smallest chains
+        # were not looked at, and nothing downstream may say "all intact".
+        "total_chains": total,
+        "truncated": total > len(rows),
+        "limit": capped,
         "checked": sum(t["checked"] for t in tenants) + (platform["checked"] if platform else 0),
         # A live workspace whose chain does not verify is the finding this
         # whole surface exists for. One left behind by a removed organization

@@ -301,7 +301,13 @@ def close(actor: Principal, uid: str, *, status: str, note: str,
             "how somebody else's data gets handed over or erased.", status=409)
 
     with sensitive.perform(actor, "platform.privacy.decide", action="privacy.close",
-                           payload={"request_uid": uid, "status": status},
+                           # The note is bound too. It is the stated ground for
+                           # a refusal — the one answer nobody can defend later
+                           # without it — and leaving it out of the payload
+                           # meant an approver agreed to "refuse this request"
+                           # and the requester could then file any reason at
+                           # all against that approval.
+                           payload={"request_uid": uid, "status": status, "note": note},
                            reason=note or f"Privacy request {status}.",
                            impact=("Fulfils the request. What was done is already done; this "
                                    "records that it is finished." if status == "fulfilled"
