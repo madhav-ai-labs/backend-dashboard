@@ -13,6 +13,34 @@ from Backend.utils.text import short_snippet
 log = logging.getLogger("madhav.search")
 
 
+def _with_query_fields(filters: SearchFilters | None, fields: dict) -> SearchFilters | None:
+    """Fold the query's own field terms into the filters.
+
+    The written query wins where both say something about the same axis: a
+    lawyer who typed `year:2018` means 2018, whatever a caller passed
+    alongside. In practice only one of the two is ever set now — the screen
+    sends no filters at all — but `boolean_search` is also called directly, and
+    silently dropping one of two conflicting constraints would be the worse
+    failure.
+    """
+    if not fields:
+        return filters
+    data = filters.model_dump(exclude_none=True) if filters is not None else {}
+    if "year" in fields:
+        start, end = fields["year"]
+        data["year_from"] = start
+        data["year_to"] = end
+        data.pop("year", None)
+    if "court" in fields:
+        value = fields["court"]
+        # A short all-caps token is a code (`SC`); anything else is a name.
+        key = "court_code" if len(value) <= 12 and value.upper() == value else "court"
+        data[key] = value
+    if "citation" in fields:
+        data["citation"] = fields["citation"]
+    return SearchFilters(**data)
+
+
 def boolean_search(query: str, filters: SearchFilters | None = None, limit: int = 20, offset: int = 0,
                    on_phase: Callable[[str], None] | None = None) -> dict[str, Any]:
     """One boolean search over cases and paragraphs.
@@ -40,7 +68,7 @@ def boolean_search(query: str, filters: SearchFilters | None = None, limit: int 
 
     phase("parse")
     try:
-        tsquery, terms = to_postgres_tsquery(query)
+        tsquery, terms, query_fields = to_postgres_tsquery(query)
     except BooleanQueryError as exc:
         return {
             "query": query,
@@ -52,6 +80,12 @@ def boolean_search(query: str, filters: SearchFilters | None = None, limit: int 
         }
 
     phase("searching")
+    # A field term written in the query is a filter, and takes the same path a
+    # filter has always taken. `year:2018`, `court:SC` and `citation:"…"` are
+    # columns rather than text, so the parser lifts them out of the tsquery and
+    # they arrive here — this is what replaced the filter panel the screen used
+    # to carry beside the query.
+    filters = _with_query_fields(filters, query_fields)
     case_filter_sql, case_filter_params = build_case_filter_sql(filters, "c")
     para_filter_sql, para_filter_params = build_case_filter_sql(filters, "c")
 
