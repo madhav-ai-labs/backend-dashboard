@@ -187,19 +187,34 @@ try:
     s.check("the normal search reports phases too",
             bool(((body.get("diagnostics") or {}).get("phase_ms")) or {}),
             (body.get("diagnostics") or {}).get("phase_ms"))
-    # Recorded, not asserted away: `POST /search/normal` DOES search paragraph text.
-    # The route tries to opt out --
+    # ⚠️ The opt-out is NOT dead code, and this comment used to say it was.
+    #
+    # The route reads
     #   request.include_paragraphs = False if request.include_paragraphs is None else ...
-    # -- but `SearchRequest.include_paragraphs` is `bool = True`, never None, so
-    # that line can never fire. Left as a fact rather than silently changed,
-    # because skipping paragraphs would change which results a normal search
-    # returns. It used to be the whole latency (a 40-second scan); it is an
-    # index lookup now, and the ceiling below is what keeps it one.
+    # which only defaults when the value arrives as None. `SearchRequest.
+    # include_paragraphs` is `bool = True`, so a request that OMITS the field --
+    # like the one above, and like every request this suite used to make -- can
+    # never set it. A caller that sends an explicit `false` can, and one did:
+    # the Database Search screen sent `include_paragraphs: false` and was
+    # thereby reduced to matching case metadata. "anticipatory bail" answered 0
+    # where the corpus holds 338, and the screen read "No matches" for almost
+    # every real query.
+    #
+    # So this is asserted in both directions now. Omitting the field searches
+    # paragraphs; sending `false` does not, which is the regression test that
+    # was missing.
     normal_phases = (body.get("diagnostics") or {}).get("phase_ms") or {}
-    s.check("normal search searches paragraphs too, because its opt-out is dead code",
+    s.check("a normal search that does not mention include_paragraphs searches them",
             "paragraph" in normal_phases, sorted(normal_phases))
     s.check("…and the paragraph search is an index lookup, not a scan of the corpus",
             normal_phases.get("paragraph", 1e9) < 5000, normal_phases)
+
+    opted_out = client.post("/search/normal",
+                            json={"query": MARKER, "limit": 3, "include_paragraphs": False})
+    opted_out_phases = ((opted_out.json().get("diagnostics") or {}).get("phase_ms")) or {}
+    s.check("an explicit include_paragraphs=false really does skip them — the opt-out is live",
+            opted_out.status_code == 200 and "paragraph" not in opted_out_phases,
+            {"status": opted_out.status_code, "phases": sorted(opted_out_phases)})
     # The research search above asked for the same thing a moment later, so it
     # was answered from the list the normal search had just ranked.
     s.check("a search repeated at once is answered from the ranked list, not searched again",

@@ -48,6 +48,7 @@ from fastapi.testclient import TestClient  # noqa: E402
 
 from Backend.boolean.executor import boolean_search  # noqa: E402
 from Backend.db import execute, fetch_all, fetch_one, init_pool  # noqa: E402
+from Backend.models import SearchFilters  # noqa: E402
 from Backend.main import app  # noqa: E402
 from Backend.rag import router as rag_router  # noqa: E402
 from Backend.search import research_search_service as svc  # noqa: E402
@@ -267,6 +268,57 @@ try:
     over_http = client.post("/boolean/search", json={"query": "anticipatory AND bail", "limit": 5})
     s.check("the route answers as before", over_http.status_code == 200
             and all(k in over_http.json() for k in ("query", "tsquery", "terms", "total_returned", "results")))
+
+    # ------------------------------------------------- the expression IS the filter
+    #
+    # Boolean Search no longer has a filter panel, so the query language carries
+    # the axes instead. The claim worth testing is equivalence: a field term must
+    # narrow exactly as the panel's value did, not approximately.
+    s.section("a field term written in the query narrows like the filter it replaced")
+    plain = boolean_search("bail AND murder", None, 50, 0)
+    written = boolean_search("bail AND murder AND year:2018", None, 50, 0)
+    filtered = boolean_search("bail AND murder", SearchFilters(year_from=2018, year_to=2018), 50, 0)
+    uids = lambda r: {x["case_uid"] for x in r["results"]}  # noqa: E731
+    s.check("`year:2018` returns exactly what filters={year_from,year_to} returns",
+            uids(written) == uids(filtered) and len(uids(written)) > 0,
+            (written.get("total_returned"), filtered.get("total_returned")))
+    s.check("…and it really narrowed, rather than being ignored",
+            uids(written) != uids(plain)
+            and {r["judgment_year"] for r in written["results"]} == {2018},
+            sorted({r["judgment_year"] for r in written["results"]}))
+    ranged = boolean_search("bail AND murder AND year:2015-2019", None, 50, 0)
+    s.check("a year range narrows to that range",
+            ranged.get("total_returned", 0) > 0
+            and {r["judgment_year"] for r in ranged["results"]} <= {2015, 2016, 2017, 2018, 2019},
+            sorted({r["judgment_year"] for r in ranged["results"]}))
+    court = boolean_search("bail AND murder AND court:SC", None, 50, 0)
+    s.check("`court:SC` returns exactly what filters={court_code} returns",
+            uids(court) == uids(boolean_search("bail AND murder", SearchFilters(court_code="SC"), 50, 0)),
+            court.get("total_returned"))
+    s.check("the field term is lifted out of the text query, not searched as a word",
+            written.get("tsquery") == plain.get("tsquery"),
+            (written.get("tsquery"), plain.get("tsquery")))
+
+    # Each of these used to run and answer with a confident nothing. A refusal
+    # that names the reason is the whole point: `judge:` cannot work because the
+    # corpus's judge names are not in a searchable form, and `W/5` was searched
+    # as the literal word "w5".
+    s.section("and what the corpus cannot answer is refused by name, not silently")
+    for query, expect in (
+        ("bail AND judge:Khanna", "judge"),
+        ("bail AND act:contract", "act"),
+        ("bail AND section:438", "section"),
+        ("breach W/5 trust", "proximity"),
+        ("constitu*", "wildcard"),
+        ("bail OR year:2018", "narrows the whole search"),
+        ("year:2018", "at least one word"),
+    ):
+        out = boolean_search(query, None, 5, 0)
+        warning = " ".join(out.get("warnings") or [])
+        s.check(f"{query!r} is refused, and says why",
+                out.get("total_returned") == 0 and out.get("tsquery") is None
+                and expect in warning,
+                warning[:90])
 
     # ------------------------------------------------------- the flagged routes
     s.section("evidence keeps its judgment, prose keeps no ids")
