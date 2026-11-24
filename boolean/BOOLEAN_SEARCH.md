@@ -24,21 +24,44 @@ Operators are case-insensitive. A term keeps only letters, digits and underscore
 any other character is removed, so `section-302` is searched as the single word `section302`.
 Quote it (`"section 302"`) to search the two words as a phrase.
 
-### Not supported here
+### Field terms — the expression is the filter
 
-The parser has no proximity operators, wildcards, occurrence counts or field qualifiers. These are
-not rejected. They are read as ordinary terms, so the query runs and matches the wrong thing:
+Boolean Search has no filter panel; these replaced it. A field term is **not** part of the tsquery:
+`to_postgres_tsquery` returns it as the third element of its tuple, and `executor.py` folds it into
+`SearchFilters` — the same path the panel's values took, so a written term and a passed filter
+return the identical result set. (`search_paging_check.py` asserts that equivalence row for row,
+rather than taking it on trust.)
 
-| Typed | What happens |
+| Written | Becomes | Example |
+|---|---|---|
+| `year:<yyyy>` | `year_from` = `year_to` | `bail AND year:2018` |
+| `year:<yyyy>-<yyyy>` | `year_from`, `year_to` | `bail AND year:2015-2020` |
+| `court:<code or name>` | `court_code` (short all-caps) or `court` | `bail AND court:SC` |
+| `citation:"<citation>"` | `citation` | `bail AND citation:"AIR 1978 SC 597"` |
+
+**A field term is only legal at the top level, ANDed.** A filter narrows the whole search, so
+`bail OR year:2018` cannot mean what it reads and is refused by name rather than quietly turned
+into something else. Field terms inside brackets are refused for the same reason. A query made
+only of field terms is refused too: they narrow a text search and none of them is one.
+
+### Not supported, and refused rather than guessed at
+
+The parser has no proximity operators, wildcards or occurrence counts, and the fields below are
+dead in this corpus. **All of these now raise `BooleanQueryError`** — they used to be read as
+ordinary terms, so the query ran and matched the wrong thing, which is the worse failure: a lawyer
+got a confident "no results" for a search that was never performed.
+
+| Typed | Why it is refused |
 |---|---|
-| `arrest W/5 warrant`, `police NEAR/3 custody` | `W/5` becomes the word `w5` and `NEAR/3` the word `near3`, each ANDed in, so the query matches almost nothing |
-| `constitu*` | The `*` is stripped; the word `constitu` is searched literally, with no prefix match |
-| `court:Supreme` | Becomes the single word `courtsupreme` |
-| `atleast3(negligence)` | Becomes the word `atleast3`, then a group |
+| `arrest W/5 warrant`, `police NEAR/3 custody` | there is no proximity; `W/5` used to be searched as the word `w5` |
+| `constitu*` | there is no wildcard; the `*` used to be stripped and `constitu` searched literally |
+| `act:`, `section:`, `subject:` | measured over all 42,626 judgments, `legal_cases.acts`, `.sections` and `.subjects` are empty on **every** row |
+| `judge:` | `legal_cases.judges` holds stringified Python dicts on 6.9% of rows, so an overlap against a name cannot match |
+| `anything_else:` | not a field — almost always a misspelling, and searching `anythingelse` would answer with a confident nothing |
 
-For proximity (`NEAR/n`, `W/n`, `PRE/n`) and field syntax (`court:`, `year:`, `act:` and the rest)
-use `POST /search` or `POST /search/research`, whose query parser implements them. To restrict a
-boolean search by court, year, act or section, pass `filters` in the request body.
+For proximity (`NEAR/n`, `W/n`, `PRE/n`) use `POST /search` or `POST /search/research`, whose query
+parser implements them. `filters` in the request body still works and still composes: where both
+say something about the same axis, the written query wins.
 
 ### Refused queries
 
