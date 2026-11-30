@@ -2758,6 +2758,25 @@ column with no probe **fails** rather than passing by omission.
   citation.
 - FastAPI drops unknown query parameters silently. `GET /sessions?mode=research` filters nothing;
   the parameter is `session_type`.
+- **About twenty `cur.execute(f"…")` call sites will look like SQL injection to any scanner, and
+  are not.** Each interpolates an **identifier** — a column name, a table name, a `SET` list, a
+  `WHERE` fragment — while every *value* goes through a `%s` placeholder. Audited end to end on
+  29 November 2026: each identifier traces to a closed set, and none takes a column or table name
+  from a request. The four shapes, so the next audit can spot-check instead of re-reading all of
+  them:
+  - **Literal strings appended in code** — `authz/admin.py`, `casespace/entities.py`,
+    `documents/service.py`, `provisioning/router.py`, `casespace/research/*`. The `sets` list is
+    built from `sets.append("role_id = %s")` and its like; the request never contributes a string
+    to it, only a value to `params`.
+  - **A tuple of table names written in the file** — `account/deletion.py`, `casespace/retention.py`.
+  - **A dict lookup that raises on anything unknown** — `retention/service.py` (`TABLES`),
+    `healing/corrections.py`.
+  - **A filter against a constant allowlist** — `directory/people.py`
+    (`CORRECTABLE = ("full_name", "phone")`, applied as `if k in CORRECTABLE` before the field name
+    is ever formatted into the statement).
+
+  If a new call site cannot be put in one of those four boxes, it is a finding. Keep it that way:
+  the pattern is only safe because the set is closed, and nothing enforces that but review.
 
 ---
 
