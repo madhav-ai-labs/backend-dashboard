@@ -1320,6 +1320,115 @@ comparison in 11 s. No external call was made.
 `casespace_journey_check.py` walks the CaseSpace specification's own example end to end: create,
 upload, review, draft, hearing, order, potential contradiction, research, later draft.
 
+## Client communication: telling a lawyer's client what changed
+
+`client_comms/`, `schema/client_comms.sql` (**yours to apply**; without it every route answers
+`503 client_comms_not_installed` and nothing else changes). Built 1 Dec 2026. Email and in-app only:
+there is no WhatsApp or SMS adapter, and `policy._channel_ready` refuses those channels rather than
+pretending.
+
+A court adjourns, the lawyer records the new date, and the client is told — without the lawyer
+re-typing anything. The spine is: **emit** (one event, in the caller's transaction) → **dispatch**
+(events whose hold expired become one delivery row per recipient per channel) → **deliver** (a
+channel adapter) → **record**.
+
+| Module | Role |
+|---|---|
+| `catalog.py` | The event registry: six event types, their **closed slot sets**, channels, risk, templates |
+| `policy.py` | The five-condition gate, and the suppression reason codes |
+| `clients.py` | The client as a validated, contactable record |
+| `consent.py` | Append-only consent, per client per channel |
+| `events.py` | `emit`, `cancel`, `approve`, `supersede` — all take a cursor |
+| `render.py` | Typed slots to text, per channel. No template language |
+| `orchestrator.py` | `dispatch_due()` and `deliver_due()`, both `SKIP LOCKED` |
+| `channels/` | `in_app.py`, `email.py` behind one `Adapter` interface |
+| `producers.py` | Where business workflows emit from |
+| `updates.py`, `router.py` | The authorized reads and the API |
+
+**Why a client is a new table.** `matter_entities` has a `client` role and a `contact JSONB`
+column, and that column is read by two pass-through call sites with **no key ever read out of it** —
+no validation, no normalisation, no consent. `matter_clients` holds a client the product can
+actually reach and links back by `entity_id`. `resource_shares` could not carry this either: a share
+is one item inside a trial window an identity gets **once ever**, so the second update to the same
+client would be refused.
+
+**Where events come from.** `casespace/facts.py::after_apply("next_hearing_date")` — the per-field
+hook that already existed, which `casespace/hearings.py` uses to schedule a hearing. The producer
+attaches alongside it (imported for its side effect in `main.py`). `hearings.record_outcome` emits
+separately, because only that path knows whether the hearing was **adjourned** or **held**, and the
+reason. ⚠️ **The hook stands down when the candidate's origin is `hearing`**, so exactly one of the
+two speaks — otherwise an adjournment would produce both `hearing.adjourned` and
+`hearing.date_changed`.
+
+**It does not read `audit_events`.** That stream is append-only, hash-chained, has no observers, and
+deliberately stores which field changed and **never the value** (`facts._audit`). A notifier reading
+it would have to re-read and re-authorize everything.
+
+**The gate** (`policy.evaluate`), all five, checked at dispatch **and again at send** — the hold
+exists so a human can intervene, and consent can be withdrawn inside it:
+
+1. Plan: the `integrations` allowance, and `client_messages_per_month`.
+2. Org policy `client_messaging_enabled` — **default false**, a firm opts in.
+3. The **matter's** classification ≤ `client_message_max_classification` (default
+   `client_shareable`). `matter_facts`, `matter_records` and `matter_entities` carry no
+   classification of their own; they inherit the matter's.
+4. The event type is enabled for the firm.
+5. Consent granted and not withdrawn, per channel.
+
+**Ethical walls cannot answer this** — `ethical_wall_members.subject_type` is
+`CHECK (subject_type IN ('user','team'))` and has no vocabulary for an outsider. Classification
+does, exactly as `authz/external.py` does for shares. And note the asymmetry: control `AUTH-004`
+holds for an in-app notification because it is checked against the reader's access when written and
+again when read. **An outbound client message has no authorizable reader**; these five conditions
+are what stands in its place.
+
+**Message bodies are closed templates with typed slots, never free text.** Required independently by
+WhatsApp's utility-template rules and by confidentiality. `catalog.validate_payload` **drops any
+undeclared key** before the row is written, which is why a lawyer's note cannot reach a client.
+Templates name no court confirmation (a hearing's outcome is what a lawyer types), carry no link
+(the client has no account) and carry the **firm's** name and nothing of Madhav.ai's — a vendor plug
+would break the utility category *and* risk reading as indirect advertising for the advocate.
+
+Capabilities: **`client.manage`** (record a contact and consent) and **`client.message`** (send),
+the latter mapped to the `integrations` allowance in `CAPABILITY_ALLOWANCES`, so a plan without it
+refuses as an *entitlement* problem. Neither is in any default role profile — only an owner holds
+them until a role is given them, which is the safe direction.
+
+⚠️ **`grant()` refuses while no privacy notice is published** (`409 no_notice`). A consent record
+pointing at a blank notice would look like compliance without being it.
+
+**Suite**: `scratchpad/client_comms_check.py`, **80 assertions, all passing**. Sections 1–5 need no
+database at all — they assert the slot closure, the template claims, the retry classification and
+the backoff, so they run before anything is deployed. Sections 6–12 need the schema and cover the
+tenant boundary (including the `trg_same_org` trigger refusing a cross-tenant insert), each gate
+condition independently, idempotency under two dispatcher passes, cancelling inside the hold,
+consent withdrawn mid-hold stopping the send at the **second** gate, transient failures reaching the
+dead-letter, two concurrent mailer drains claiming disjoint sets, and an SMTP outage deferring
+without spending the attempt budget. Without the schema those sections report **BLOCKED, not
+skipped**, and say so in the summary.
+
+⚠️ **Section 7a asserts that `consent.grant` refuses while `compliance/policies/privacy.md` is an
+unpublished stub**, and the sections after it write consent rows directly. Publishing a notice is
+counsel's act: inventing legal text to make a test pass would be the worst possible reason to write
+it. So the refusal is asserted as the feature it is, and the rows stand in for what a published
+notice would have allowed — which keeps every downstream condition tested rather than blocked behind
+a blank file.
+
+**Browser suite**: `Frontend/scratchpad/client-comms-check.mjs`, **30 assertions**, against data
+from `scratchpad/client_comms_seed.py seed` (and `purge` after). It needs a backend whose
+`CORS_ORIGINS` includes `http://localhost:3001` **and** `MAINTENANCE_INTERVAL_SECONDS=0` -- without
+the second the clock dispatches the seeded updates mid-run and the held banner disappears while the
+suite is looking at it.
+
+Three things these suites found and that are now fixed: `authz/admin.py::_POLICY_TYPES` validates policy
+keys independently of `registry.DEFAULT_POLICY`, so the four new keys had to be declared there too
+(with a range check on `client_message_hold_minutes`, since `isinstance(True, int)` is true in
+Python); and `orchestrator._settle` wrote a policy refusal to `last_error_code` rather than
+`suppression_reason`, which left a suppressed message with no reason beside it on the Client
+screen. And `Principal` has **no `organization_id`** -- the workspace is `p.context.id`, which can
+be absent, so `client_comms/updates.py::_org_id` resolves it and `config` degrades rather than
+500ing for a principal with no context.
+
 ## Search pipeline
 
 A research search is a sequence of independent strategies. These are its phases, in order, and the
@@ -1397,6 +1506,7 @@ failing, and heavy work runs under a statement timeout.
 | `scripts/research_check.py`, `scripts/test_parse_inputs.py` | Checks, see above |
 | `scripts/research_benchmark.py` | Run the research questions in `compliance/research_benchmark.json` against the corpus and report what was found. Read-only. Prints no score while the items are unreviewed. `--list`, `--only`, `--json` |
 | `scripts/check_secrets.py` | Scan the tracked files of both repositories for credentials. Reports the file and line, never the value. Run it before a commit. |
+| `scripts/policy_status.py` | What publishing a notice would do, before you do it: which notices are published, why an unpublished one is blocked, and **how many accounts would be prompted at once**. Read-only. |
 | `compliance/tools/build_register.py` | Regenerate the control register from `compliance/rules.json` and `overrides.json`. `--check` fails if it is behind. |
 | `compliance/tools/build_sbom.py` | Regenerate `requirements.lock`, the bills of materials and the licence inventory. `--check` fails if they are behind. |
 
