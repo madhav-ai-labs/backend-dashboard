@@ -137,6 +137,11 @@ CAPABILITIES: tuple[str, ...] = (
     "ownership.transfer",
     "matter.create",
     "ops.view",            # redacted view of other people's jobs, queue health
+    # Client communication. Two capabilities, not one, because recording a
+    # client's address and consent is a different act from sending them a legal
+    # communication: a clerk may well do the first and not the second.
+    "client.manage",       # record a client's contact details and their consent
+    "client.message",      # send a client an update about their matter
 )
 
 #: Capabilities an organization owner always holds. The owner still gets no
@@ -580,6 +585,21 @@ DEFAULT_POLICY: dict = {
     # one can be viewed, and only viewed, by whoever its roles and grants let
     # view a document outside a matter.
     "study_material_reviewable": False,
+    # ---- Client communication -------------------------------------------
+    # Off until a workspace turns it on. A feature that messages a lawyer's
+    # clients is not something to enable by upgrade note: the firm has to
+    # record consent first, and that is a decision, not a default.
+    "client_messaging_enabled": False,
+    # Highest matter classification a client update may be sent about. The
+    # lowest tier, matching `external_share_max_classification` — a matter the
+    # firm has not marked client-shareable tells a client nothing.
+    "client_message_max_classification": "client_shareable",
+    # The cancellation window, in minutes. A saved date is held this long so a
+    # lawyer can catch a mistyped one before the client is told.
+    "client_message_hold_minutes": 5,
+    # Per-event-type switches, `{event_type: bool}`. Absent means on, so adding
+    # an event to the catalog does not silently disable it everywhere.
+    "client_message_events": {},
 }
 
 #: The policy setting above, by name, for the engine.
@@ -591,6 +611,11 @@ STUDY_MATERIAL_POLICY = "study_material_reviewable"
 #: entitlement problem, not as a permission one — so the message can say so.
 CAPABILITY_ALLOWANCES: dict[str, str] = {
     "export.create": "data_export",
+    # Sending a client an update is outward communication, so it sits behind
+    # the `integrations` allowance. Recording a contact and a consent does not
+    # leave the deployment and is deliberately not gated: a firm must be able
+    # to get its consent records in order before it buys the channel.
+    "client.message": "integrations",
 }
 
 #: Capabilities that keep working in a restricted (read-only or frozen)

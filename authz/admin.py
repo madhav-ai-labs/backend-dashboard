@@ -1078,7 +1078,14 @@ _POLICY_TYPES = {
     "export_enabled": bool, "external_sharing_enabled": bool, "self_approval_allowed": bool,
     "external_ai_allowed": bool, "member_directory_visible": bool, "study_material_reviewable": bool,
     "external_share_max_classification": str, "notification_preview_max_classification": str,
+    # Client communication (client_comms/policy.py reads these).
+    "client_messaging_enabled": bool, "client_message_max_classification": str,
+    "client_message_hold_minutes": int, "client_message_events": dict,
 }
+
+#: Policy values with a range, checked below. A hold longer than a day is not a
+#: cancellation window, it is a draft nobody will come back to.
+_POLICY_RANGES = {"client_message_hold_minutes": (0, 1440)}
 
 
 def get_policy(p: Principal) -> dict:
@@ -1102,6 +1109,15 @@ def update_policy(p: Principal, changes: dict, *, reason: str | None = None) -> 
             raise AdminError("invalid", f"Unknown or invalid policy setting: {key}")
         if key.endswith("_classification") and value not in registry.CLASSIFICATIONS:
             raise AdminError("invalid", "Unknown classification.")
+        if key in _POLICY_RANGES:
+            # `isinstance(True, int)` is True in Python, so a bool reaches here
+            # for an int setting; the range check is also what refuses it.
+            low, high = _POLICY_RANGES[key]
+            if isinstance(value, bool) or not low <= int(value) <= high:
+                raise AdminError("invalid", f"{key} must be between {low} and {high}.")
+        if key == "client_message_events" and not all(
+                isinstance(k, str) and isinstance(v, bool) for k, v in value.items()):
+            raise AdminError("invalid", "client_message_events maps an event type to true or false.")
     with db_cursor(commit=True) as cur:
         cur.execute("SELECT id, version, settings FROM org_policies WHERE organization_id = %s AND status = 'active' "
                     "FOR UPDATE", [org])

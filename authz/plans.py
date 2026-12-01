@@ -54,6 +54,7 @@ LIMIT_KEYS: tuple[str, ...] = (
     "ai_runs_per_day",
     "casespaces",
     "external_shares",
+    "client_messages_per_month",   # client updates sent on an external channel
 )
 
 
@@ -110,7 +111,11 @@ PLANS: tuple[PlanSpec, ...] = (
              "A Personal workspace for trying Madhav.ai: research, drafting and your own matters.",
              _ALL_FEATURES, _SELF_SERVE_ALLOWANCES,
              {**_UNLIMITED, "seats": 1, "storage_gb": 5, "exports_per_month": 10,
-              "ai_runs_per_day": 50, "casespaces": 10, "external_shares": 3},
+              "ai_runs_per_day": 50, "casespaces": 10, "external_shares": 3,
+              # Enough to try the channel on a real matter, not enough to run a
+              # practice on. Every other plan is unlimited by `_UNLIMITED`,
+              # which is a commercial decision still open — see the plan's §9.5.
+              "client_messages_per_month": 20},
              sort_order=10),
 
     # -- individual, self-serve ---------------------------------------------
