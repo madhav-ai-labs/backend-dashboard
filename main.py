@@ -73,6 +73,17 @@ from Backend.casespace.fields import FieldError
 from Backend.casespace.router import router as casespace_router
 from Backend.casespace.research.router import router as casespace_research_router
 from Backend.casespace.scope import ScopeError
+# Imported for its side effect: `register()` attaches the client-update
+# producer to `casespace.facts.after_apply("next_hearing_date")`, the same way
+# `casespace/hearings.py` attaches its own hook at import. Without this line
+# the spine is installed and nothing ever emits into it. The producer is inert
+# until `schema/client_comms.sql` is applied — it checks `policy.installed()`
+# first — so importing it on a deployment without the schema does nothing.
+from Backend.client_comms import producers as _client_comms_producers  # noqa: F401
+from Backend.client_comms.clients import ClientError
+from Backend.client_comms.consent import ConsentError
+from Backend.client_comms.router import router as client_comms_router
+from Backend.client_comms.updates import UpdateError
 from Backend.config import get_settings
 from Backend.db import close_pool, init_pool
 from Backend.documents.router import router as documents_router
@@ -269,6 +280,7 @@ app.include_router(study_router)
 # its content reaches a model.
 app.include_router(casespace_router)
 app.include_router(casespace_research_router)
+app.include_router(client_comms_router)
 
 
 @app.get("/")
@@ -476,6 +488,32 @@ async def billing_error(_: Request, err: BillingError):
 async def share_error(_: Request, err: ShareError):
     status = {"invalid": 422, "classification": 422, "conflict": 409, "ineligible": 409,
               "not_found": 404}.get(err.code, 400)
+    return _error(status, err.code, err.message)
+
+
+@app.exception_handler(ClientError)
+async def client_error(_: Request, err: ClientError):
+    status = {"invalid": 422, "conflict": 409, "not_found": 404,
+              # The schema is not applied: the feature is absent, not broken.
+              # Same answer CaseSpace gives for its own unapplied schema.
+              "not_installed": 503}.get(err.code, 400)
+    return _error(status, err.code, err.message)
+
+
+@app.exception_handler(ConsentError)
+async def consent_error(_: Request, err: ConsentError):
+    status = {"invalid": 422, "not_found": 404,
+              # No published privacy notice to record consent against. A
+              # conflict, not a validation failure: the request was well formed
+              # and the deployment is not ready to answer it.
+              "no_notice": 409, "not_installed": 503}.get(err.code, 400)
+    return _error(status, err.code, err.message)
+
+
+@app.exception_handler(UpdateError)
+async def update_error(_: Request, err: UpdateError):
+    status = {"invalid": 422, "conflict": 409, "not_found": 404,
+              "not_entitled": 402, "not_installed": 503}.get(err.code, 400)
     return _error(status, err.code, err.message)
 
 

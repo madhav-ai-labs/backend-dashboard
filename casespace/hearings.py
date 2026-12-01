@@ -320,6 +320,18 @@ def record_outcome(matter_uid: str, record_uid: str, *, outcome: str, state: str
                 raise ContextError("permission_denied", "You may record the outcome, and may not add tasks to "
                                                         "this matter. Remove the tasks and save again.", status=403)
             made_tasks = _add_tasks(cur, matter, row["record_uid"], tasks, due=next_iso, actor=p)
+        # The client's side of this, in the same transaction. Emitted here
+        # rather than from the `next_hearing_date` hook because only this path
+        # knows the hearing did not proceed and why — and the hook stands down
+        # for a date whose origin is `hearing` so the two cannot both speak.
+        # Total and best-effort: recording the outcome must not fail because a
+        # client notification could not be written.
+        if next_iso:
+            from Backend.client_comms import producers as client_producers
+
+            client_producers.on_hearing_outcome(
+                cur, matter, state=state, next_date=next_iso, previous_date=near,
+                reason=adjournment_reason, actor=p)
     out = records.get(matter_uid, record_uid, who=p)
     out["next_hearing"] = following["record_uid"] if following else None
     out["tasks_created"] = made_tasks
