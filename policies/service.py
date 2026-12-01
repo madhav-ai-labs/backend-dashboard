@@ -124,13 +124,31 @@ def get(key: str) -> dict[str, Any]:
 
 
 def pending(user_id: int) -> list[dict[str, Any]]:
-    """Published versions that need this person's acceptance and do not have it."""
+    """Published versions that need this person's acceptance and do not have it.
+
+    Each carries `previously_accepted`: whether this person ever accepted *any*
+    version of that document. It is the difference between "this has been
+    updated" and "please read this", and the screen cannot work it out for
+    itself — a first publication and a revision look identical from the
+    pending list alone.
+
+    It matters on exactly one day and to everybody at once. The first time a
+    notice is published, every account is prompted, and telling them all that
+    something "has been updated" when they have never seen it is both wrong
+    and the kind of wrong that erodes trust in a legal product.
+    """
     required = [p for p in published() if p["requires_acceptance"]]
     if not required:
         return []       # the common case, and it costs no query
     rows = fetch_all("SELECT policy_key, version FROM policy_acceptances WHERE user_id = %s", [user_id])
     accepted = {(r["policy_key"], r["version"]) for r in rows}
-    return [_public(p) for p in required if (p["key"], p["version"]) not in accepted]
+    ever = {r["policy_key"] for r in rows}
+    out = []
+    for policy in required:
+        if (policy["key"], policy["version"]) in accepted:
+            continue
+        out.append({**_public(policy), "previously_accepted": policy["key"] in ever})
+    return out
 
 
 def accept(user_id: int, key: str, version: str, *, organization_id: int | None = None,

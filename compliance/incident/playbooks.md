@@ -112,3 +112,65 @@ A file that crashed, hung or tried to exploit the parser.
 7. **Keep the original** as evidence, under the hold.
 8. **Add the file as a fixture** to `upload_safety_check.py`, which already holds the page flood, the zip
    bomb and the type-confusion cases.
+
+## 6. A client was told the wrong thing, or the wrong client was told
+
+The one failure mode this product creates by sending anything outward at all: a message about a matter
+reached a person who should not have had it, or reached the right person saying something untrue. Either
+is a confidentiality event and may be a professional one for the advocate, so it is not only an
+engineering incident.
+
+**Stop first, establish second.** The hold window is five minutes by default; by the time anyone reports
+this, the message has gone.
+
+1. **Stop the channel for that workspace.** Set `client_messaging_enabled` to `false` in the
+   organization's policy (`PATCH /authz/policy`, or `org_policies.settings`). It takes effect on the next
+   dispatch pass, and every gate re-reads policy at send — nothing already queued will go.
+   To stop it platform-wide, set `MAINTENANCE_INTERVAL_SECONDS=0` and restart: that stops the clock, and
+   with it `client_events`, `client_deliveries` and `outbound_delivery`.
+2. **Stop anything still in flight.**
+   `UPDATE notification_deliveries SET state = 'cancelled', suppression_reason = 'event_cancelled'
+    WHERE state IN ('scheduled','queued','processing') AND organization_id = <id>;`
+   and for email specifically, `UPDATE outbound_messages SET status = 'failed', last_error = 'incident'
+   WHERE status = 'queued' AND kind = 'client_update' AND organization_id = <id>;`
+   Queued mail has not been sent — `messaging/outbox.py` only marks `sent` after a server accepted it.
+3. **Establish exactly what left, and to whom.** `notification_deliveries` holds one row per recipient
+   per channel with its `state`, `submitted_at`, `template_key` and `template_version`;
+   `delivery_attempts` holds each attempt's result; `outbound_messages` holds the address, subject and
+   body until the 30-day prune. **Set `MAINTENANCE_INTERVAL_SECONDS=0` before anything else if the
+   message is near that age** — the pruner runs on the same clock.
+4. **Establish what it said.** The body is reproducible exactly: `template_key` plus
+   `template_version` plus `rendered_slots` on the delivery row. Do not reconstruct it from the current
+   template — a template may have changed since.
+5. **Work out which of the five gate conditions failed.** `client_comms/policy.py::evaluate` is the only
+   thing that decides, and `suppression_reason` records every refusal, so a message that went out means
+   all five passed. In order of likelihood:
+   - the **wrong client** is recorded on the matter (`matter_clients`), or an address was mistyped —
+     the most likely cause by a wide margin, and not a code fault;
+   - a **stale address**: the client's email changed outside the product. `clients.update` withdraws
+     consent for a changed address precisely so this stops, but a correction made directly in SQL
+     bypasses that;
+   - the matter's **classification** was lower than its contents warranted, so the ceiling let it
+     through. Classification is the whole external gate; check `workspace_matters.classification`;
+   - **consent** was recorded against the wrong client, or by someone who misunderstood the question;
+   - a **code fault** in the gate. Least likely, most serious: `client_comms_check.py` asserts each
+     condition independently.
+6. **Correct the client, do not rewrite the record.** Emit a correction — a new event with
+   `corrects_event_id` pointing at the original. `events.supersede` only touches rows that have not gone
+   out, deliberately: the client *was* told the first thing, and a record that denied it would be a lie.
+   If the correction itself is sensitive, telephone instead and record that in the matter.
+7. **Decide who must be told.** The advocate whose client it is, first and immediately — it is their
+   professional relationship. Then counsel, on whether this is reportable: a personal-data breach has a
+   72-hour clock under the DPDP Rules, and whether this is one is a question of law, not of engineering.
+   `regulatory_watch.md` is where the answer is recorded.
+8. **Do not delete the evidence.** The delivery rows, the attempts and the consent history are what
+   establish what happened and what authorised it. Place a legal hold on the matter if deletion is
+   scheduled.
+9. **Add the case to `client_comms_check.py`.** Every incident here should become an assertion that
+   would have refused it.
+
+**If a messaging vendor is the cause** — a provider sent to the wrong number, or leaked message content:
+there is no WhatsApp or SMS provider configured in this repository today, so the only vendor in this path
+is the SMTP relay listed in `processors.json`. Its entry records what it receives. Treat it as playbook 2
+from step 6 onward: establish what the vendor holds, ask for deletion if their terms allow, and record
+that nothing here can make a provider forget.

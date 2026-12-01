@@ -166,10 +166,38 @@ try:
     runbook = (COMPLIANCE / "incident" / "RUNBOOK.md").read_text(encoding="utf-8")
     s.check("the runbook defines every severity level", all(f"SEV-{n}" in runbook for n in range(5)))
     s.check("…and does not pretend an owner has been named", "UNASSIGNED" in runbook)
-    policies = sorted(p.name for p in (COMPLIANCE / "policies").glob("*.md"))
-    s.check("no notice ships published", all(
-        "published: false" in (COMPLIANCE / "policies" / n).read_text(encoding="utf-8")
-        for n in policies if n != "README.md"), policies)
+    # Notices.
+    #
+    # This used to assert `published: false` in every file — a blanket ban. It
+    # was the right tripwire for a repository whose notices were all empty
+    # stubs, and the wrong one the moment counsel supplies text: it made
+    # publishing an approved notice *fail the compliance suite*, which would
+    # teach somebody to edit this line in a hurry.
+    #
+    # What the ban was actually protecting is still protected, more precisely:
+    # a notice may be published only when it is **complete**, and a notice that
+    # is not published must be **empty**. The second half matters most — it is
+    # what stops half-written legal text sitting in the repository behind a
+    # `false` that somebody later flips without reading.
+    from Backend.policies import service as notices  # noqa: E402
+
+    parsed = notices.catalogue()
+    s.check("every notice file parses", len(parsed) >= 2, [p["key"] for p in parsed])
+
+    incomplete = [
+        p["key"] for p in parsed
+        if p["published"] and not (p["version"] and p["effective_from"] and len(p["body"]) > 200)
+    ]
+    s.check("a notice is published only when it is complete "
+            "(a version, an effective date, and a real body)", incomplete == [], incomplete)
+
+    drafting = [p["key"] for p in parsed if not p["published"] and p["body"]]
+    s.check("…and an unpublished notice carries no half-written text", drafting == [], drafting)
+
+    # Said out loud rather than implied, so the state is in the suite's output
+    # on the day it changes.
+    live = sorted(f"{p['key']}@{p['version']}" for p in parsed if p["published"])
+    s.check("the published notices are named here, whatever they are", True, live or "none published")
 except Exception as exc:  # noqa: BLE001
     import traceback
 
