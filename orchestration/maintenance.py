@@ -289,6 +289,34 @@ def _privacy_deadlines() -> dict[str, Any]:
         return {"due_within_three_days": privacy.due_soon(cur)}
 
 
+def _client_events() -> dict[str, Any]:
+    """Events whose cancellation window has expired become delivery rows."""
+    from Backend.client_comms import orchestrator
+
+    return orchestrator.dispatch_due()
+
+
+def _client_deliveries() -> dict[str, Any]:
+    """Delivery rows reach a channel. Email is queued here, not sent here."""
+    from Backend.client_comms import orchestrator
+
+    return orchestrator.deliver_due()
+
+
+def _outbound_delivery() -> dict[str, Any]:
+    """Send what is queued in `outbound_messages`.
+
+    **The clock had no sender before this.** Delivery happened only through the
+    seven inline `outbox.try_deliver()` calls on request threads, so a message
+    that failed its inline attempt waited for an unrelated flow to try again —
+    and a quiet deployment left mail queued indefinitely. The pruner below has
+    been deleting sent mail on this clock all along; nothing was sending it.
+    """
+    from Backend.messaging import outbox
+
+    return outbox.deliver_outbound()
+
+
 STEPS: tuple[tuple[str, Callable[[], dict[str, Any]]], ...] = (
     ("deletions", _due_deletions),
     # After the items: an account's own content is removed by the walk above
@@ -305,6 +333,12 @@ STEPS: tuple[tuple[str, Callable[[], dict[str, Any]]], ...] = (
     ("privacy", _privacy_deadlines),
     ("job_records", prune_job_records),
     ("search_events", prune_search_events),
+    # In this order on purpose: within one pass a due event becomes a delivery,
+    # the delivery queues an email, and the email is sent. The pruner stays
+    # last so it never deletes something queued moments earlier.
+    ("client_events", _client_events),
+    ("client_deliveries", _client_deliveries),
+    ("outbound_delivery", _outbound_delivery),
     ("outbound_messages", prune_outbound_messages),
 )
 

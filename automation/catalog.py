@@ -88,6 +88,25 @@ STEPS: tuple[Step, ...] = (
          "Removes search events older than the window.",
          "A record of what people searched for is kept past its window.",
          True),
+    Step("client_events",
+         "Turns client-update events whose cancellation window has expired into delivery rows, "
+         "one per recipient per channel, after re-checking plan, policy, classification and consent.",
+         "A lawyer records a new hearing date and the client is never told. Nothing is lost — the "
+         "events stay pending and go out when this runs again — but the product has quietly "
+         "stopped keeping the promise the lawyer saw on screen.",
+         True),
+    Step("client_deliveries",
+         "Hands each delivery row to its channel: an in-app row is written, an email is queued. "
+         "The consent check runs again here, so a withdrawal inside the hold stops the message.",
+         "Delivery rows accumulate in 'scheduled' and no client hears anything. The Client screen "
+         "shows them as still waiting, so it is visible rather than silent.",
+         True),
+    Step("outbound_delivery",
+         "Sends what is queued in the outbox over SMTP, under a lease, with backoff.",
+         "**Every outbound email stops** — invitations, one-time codes, share notices, security "
+         "notices and client updates. Mail is not lost (nothing deletes queued rows) but nobody "
+         "receives anything, and a person waiting on a sign-in code cannot get in.",
+         True),
     Step("outbound_messages",
          "Removes sent and failed mail older than the window.",
          "Message bodies, including ones addressed to people who have since left, are kept.",
