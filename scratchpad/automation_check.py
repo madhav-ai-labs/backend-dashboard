@@ -100,7 +100,12 @@ def main() -> None:  # noqa: C901 - one suite, read top to bottom
                 drift["described_but_gone"] == [], str(drift["described_but_gone"]))
         s.check("the described order is the order the clock runs them in",
                 drift["out_of_order"] == [], str(drift["out_of_order"]))
-        s.check("there are fourteen of them", len(catalog.STEPS) == 14,
+        # A tripwire, not a property: the three checks above already prove the
+        # two lists agree in both directions and in order. This one exists so
+        # that *adding* a step is a deliberate act somebody comes here and
+        # acknowledges. Was fourteen; the three client-communication steps
+        # (client_events, client_deliveries, outbound_delivery) make seventeen.
+        s.check("there are seventeen of them", len(catalog.STEPS) == 17,
                 str(len(catalog.STEPS)))
         for step in catalog.STEPS:
             s.check(f"{step.name} says what happens if it stops",
