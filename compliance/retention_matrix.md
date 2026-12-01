@@ -20,7 +20,9 @@ changing one needs no release. `0` switches that step off. Housekeeping runs eve
 | A count of failed sign-ins against an address with no account (`login_throttle`) | 1 day after the last attempt | — | Pruned by housekeeping. Holds a keyed hash of the address, never the address |
 | Job records: what a job was asked, what it produced, the frames it streamed (failed and dead-lettered jobs included) | 30 days after the job finished; the row and its counts are kept | `retention.job_records_days` | Emptied, not deleted |
 | The search log: what was searched, by which workspace | 180 days | `retention.search_events_days` | Deleted |
-| Sent email in the outbox (invitation links, one-time codes, notices) | 30 days after sending | `retention.outbound_messages_days` | Deleted. Unsent mail is kept until sent |
+| Sent email in the outbox (invitation links, one-time codes, notices, client updates) | 30 days after sending | `retention.outbound_messages_days` | Deleted. Unsent mail is kept until sent |
+| A client's consent to be contacted (`client_consents`) | As long as the client record exists | — | Kept, never updated: withdrawing writes a new row. A deleted consent record could not answer why a message was sent, so it goes only when the matter is purged |
+| What a client was told, and the attempts to tell them (`notification_events`, `notification_deliveries`, `delivery_attempts`, `notification_schedules`) | With the matter | — | Removed when the matter is purged. `delivery_attempts` holds result and error codes only — no recipient, no address, no body |
 | Export files | Until the export's own expiry | `exports.ttl_hours` | File removed by the export sweep; the row is kept |
 | A downloaded draft's temporary file | Seconds | — | Removed when the response has been sent |
 | A shared link | Until its expiry, within a platform maximum | platform share settings | Stops opening; the row is kept |
@@ -32,6 +34,10 @@ Matters and everything in them, documents and their extracted text, drafts and t
 sessions and their messages, calendar entries, practice-level tasks and notes, annotations on judgments.
 What is recorded about a matter (`matter_facts`, the settled conflicts, the review queue) is kept with
 the matter and goes when it is purged; a corrected value is kept as history, not erased.
+
+A matter's client contact (`matter_clients`) is kept the same way. So is the record of what that client
+was told: those rows are the answer to "when was my client informed?", and a product that could not
+answer it would be worse than one that keeps the record.
 
 A legal hold stops any of it being deleted or purged, and is never lifted by the system.
 

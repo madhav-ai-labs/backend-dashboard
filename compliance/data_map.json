@@ -57,6 +57,28 @@
       "deletion": "Configuration, not personal data. Kept."
     },
     {
+      "store": "client_consents",
+      "kind": "table",
+      "owner": "this service (Backend/schema)",
+      "category": "messaging",
+      "purpose": "Whether a client agreed to be contacted about their matter, per channel: the state, the purpose, how it was obtained in the lawyer's words, the version of the published notice that was in force, and who recorded it. Append-only: withdrawing writes a new row, so the record that justified a message survives the withdrawal that came after it.",
+      "personal_data": true,
+      "client_confidential": true,
+      "retention": "Kept as evidence for as long as the client record exists. A consent record that is deleted cannot answer why a message was sent.",
+      "deletion": "Removed when the client record is removed, which is when the matter is purged."
+    },
+    {
+      "store": "delivery_attempts",
+      "kind": "table",
+      "owner": "this service (Backend/schema)",
+      "category": "messaging",
+      "purpose": "What one attempt at a provider achieved: the attempt number, the channel, a result category, a sanitised error code and the provider's own message id. Holds no recipient, no address and no message body -- deliberately, so an operational read does not become a read of client correspondence.",
+      "personal_data": false,
+      "client_confidential": false,
+      "retention": "With its delivery.",
+      "deletion": "Removed when the delivery is removed, which is when the matter is purged."
+    },
+    {
       "store": "ethical_wall_members",
       "kind": "table",
       "owner": "this service (Backend/schema)",
@@ -88,6 +110,50 @@
       "client_confidential": false,
       "retention": "Kept after it ends, for the audit trail.",
       "deletion": "Ended, not removed — including when the assignee's account is erased (account/deletion.py)."
+    },
+    {
+      "store": "matter_clients",
+      "kind": "table",
+      "owner": "this service (Backend/schema)",
+      "category": "workspace_content",
+      "purpose": "The client of a matter as someone the product may contact: their name, a normalised email address and an E.164 phone number, their preferred language, and a link to the matter_entities row for the same person when the lawyer has recorded one. Separate from matter_entities because that table's contact column is free-form text nobody parses, and a legal communication is not addressed from an unvalidated blob.",
+      "personal_data": true,
+      "client_confidential": true,
+      "retention": "With its matter.",
+      "deletion": "Removed when the matter is purged (CASCADE on matter_id), and with the organization when a workspace is erased."
+    },
+    {
+      "store": "notification_deliveries",
+      "kind": "table",
+      "owner": "this service (Backend/schema)",
+      "category": "messaging",
+      "purpose": "One row per recipient per channel for an event: which channel, whether the recipient is a firm member or a client, which template version rendered it, the slots used, the state, and a reason code when nothing was sent. The reason is a code, never prose about the matter.",
+      "personal_data": true,
+      "client_confidential": true,
+      "retention": "With its event, so the Client screen can say what the client was told and when.",
+      "deletion": "Removed when the event is removed, which is when the matter is purged."
+    },
+    {
+      "store": "notification_events",
+      "kind": "table",
+      "owner": "this service (Backend/schema)",
+      "category": "messaging",
+      "purpose": "That something a client may need to know happened on a matter: the event type, the matter, who acted, and a closed set of typed slots (a case reference, a date, a court, a short adjournment reason). Carries no document text, no notes and no free text -- the slot set is declared per event type in client_comms/catalog.py and anything undeclared is dropped before the row is written.",
+      "personal_data": true,
+      "client_confidential": true,
+      "retention": "With its matter.",
+      "deletion": "Removed when the matter is purged (CASCADE on matter_id)."
+    },
+    {
+      "store": "notification_schedules",
+      "kind": "table",
+      "owner": "this service (Backend/schema)",
+      "category": "messaging",
+      "purpose": "A durable instruction to re-evaluate and send a reminder at a time: the due moment in UTC, the source timezone, the offset, and the same closed slot set the event carries. Recalculated when the hearing moves and cancelled when it is cancelled.",
+      "personal_data": true,
+      "client_confidential": true,
+      "retention": "With its matter; a fired or cancelled row is kept so a reminder is not sent twice.",
+      "deletion": "Removed when the matter is purged (CASCADE on matter_id)."
     },
     {
       "store": "org_invitations",
@@ -963,9 +1029,9 @@
       "kind": "table",
       "owner": "this service (Backend/schema)",
       "category": "messaging",
-      "purpose": "Email waiting to be sent or sent: address, subject, body (invitation links, one-time codes, share and security notices).",
+      "purpose": "Email waiting to be sent or sent: address, subject, body (invitation links, one-time codes, share and security notices, and client updates naming a matter's reference and hearing date).",
       "personal_data": true,
-      "client_confidential": false,
+      "client_confidential": true,
       "retention": "Sent mail is deleted after retention.outbound_messages_days (30). Unsent mail is kept.",
       "deletion": "orchestration/maintenance.py for sent mail. Mail to a person, sent or not, is removed when their account is erased (account/deletion.py)."
     },

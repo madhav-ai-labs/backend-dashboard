@@ -23,7 +23,7 @@
    "name": "SMTP relay",
    "configured_by": "SMTP_HOST, SMTP_PORT, SMTP_USERNAME, SMTP_PASSWORD, SMTP_FROM",
    "default": "off: with no host, mail stays queued and nothing is sent",
-   "receives": "Recipient address, subject and body of invitations, one-time codes, share notices and security notices. A share notice's body names the shared item; its subject does not. No attachments.",
+   "receives": "Recipient address, subject and body of invitations, one-time codes, share notices, security notices, and client updates. A share notice's body names the shared item; its subject does not. A client update's body names the matter's case reference, a hearing date and the court, and its subject names only the case reference; it carries no document text, no notes and no party names beyond the client's own. No attachments.",
    "location": "Not known from this code.",
    "trains_on_data": "Not applicable.",
    "due_diligence": "UNASSIGNED."
