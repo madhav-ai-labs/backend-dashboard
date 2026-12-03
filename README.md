@@ -1506,6 +1506,7 @@ failing, and heavy work runs under a statement timeout.
 | `scripts/research_check.py`, `scripts/test_parse_inputs.py` | Checks, see above |
 | `scripts/research_benchmark.py` | Run the research questions in `compliance/research_benchmark.json` against the corpus and report what was found. Read-only. Prints no score while the items are unreviewed. `--list`, `--only`, `--json` |
 | `scripts/check_secrets.py` | Scan the tracked files of both repositories for credentials. Reports the file and line, never the value. Run it before a commit. |
+| `scratchpad/policy_firm_seed.py` | A throwaway firm owned by the dev user, for suites that need an organization context. The default dev workspace is `org_type: individual`, and the policy screen is organization-only. Prints the **slug**: `DEV_ORG_SLUG` is what chooses the dev workspace, and `DEV_ORG_ID` is read by nothing. |
 | `scripts/policy_status.py` | What publishing a notice would do, before you do it: which notices are published, why an unpublished one is blocked, and **how many accounts would be prompted at once**. Read-only. |
 | `compliance/tools/build_register.py` | Regenerate the control register from `compliance/rules.json` and `overrides.json`. `--check` fails if it is behind. |
 | `compliance/tools/build_sbom.py` | Regenerate `requirements.lock`, the bills of materials and the licence inventory. `--check` fails if they are behind. |
@@ -2868,6 +2869,16 @@ column with no probe **fails** rather than passing by omission.
   citation.
 - FastAPI drops unknown query parameters silently. `GET /sessions?mode=research` filters nothing;
   the parameter is `session_type`.
+- **`DEV_ORG_ID` is read by nothing.** It is in `.env` and in `config.py`, and
+  `services/dev_context.py` resolves the development workspace by **`DEV_ORG_SLUG`**. Setting the id
+  to point at another workspace has no effect and reports no error.
+- **A Personal workspace has an active `org_policies` row that is read and enforced, and its owner
+  cannot see or change it.** `authz/engine.py` grants a `personal_owner` every capability, including
+  `policy.manage`; `authz/admin.py::_firm` refuses a personal context before the capability is
+  consulted, so `GET /org/policy` answers *"This is available inside an organization."* Every policy
+  default therefore applies permanently to a solo practitioner — which now includes
+  `client_messaging_enabled: false`, so client updates cannot be switched on in a Personal
+  workspace at all.
 - **About twenty `cur.execute(f"…")` call sites will look like SQL injection to any scanner, and
   are not.** Each interpolates an **identifier** — a column name, a table name, a `SET` list, a
   `WHERE` fragment — while every *value* goes through a `%s` placeholder. Audited end to end on
