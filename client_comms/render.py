@@ -147,7 +147,10 @@ def _derived(slots: dict[str, Any]) -> dict[str, str]:
     """
     court = slots.get("court")
     previous = _date(slots.get("previous_date"))
-    reason = slots.get("adjournment_reason")
+    # The reason often arrives as a whole sentence, because `hearings.read_note`
+    # hands back the sentence that mentioned the adjournment. Strip the trailing
+    # stop before adding one, or a client reads "...did not sit..".
+    reason = str(slots.get("adjournment_reason") or "").strip().rstrip(".;,")
     return {
         "court_line": f"It will be heard at {court}.\n" if court else "",
         "previous_line": f"It was previously listed for {previous}.\n" if previous else "",
