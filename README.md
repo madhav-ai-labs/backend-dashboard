@@ -2869,6 +2869,13 @@ column with no probe **fails** rather than passing by omission.
   citation.
 - FastAPI drops unknown query parameters silently. `GET /sessions?mode=research` filters nothing;
   the parameter is `session_type`.
+- ⚠️ **`read_note` never returned `adjourned` for a note a lawyer would write** (fixed 3 Dec 2026).
+  `_ADJOURNED` was `\b(adjourn|…)\b`, and the group's trailing boundary meant the stem matched only
+  as the bare infinitive — "adjourned" and "adjournment" did not. Every adjournment was read as
+  `held`, with `adjournment_reason` empty. `casespace_records_check.py` passed throughout because
+  its note also said "as the State sought time", which is a separate alternative in the same
+  pattern: the assertion was true for a reason other than the one it named. It is now `adjourn\w*`
+  (and `weeks?|days?`, for "granted two weeks"), with an assertion that the word alone is enough.
 - **`DEV_ORG_ID` is read by nothing.** It is in `.env` and in `config.py`, and
   `services/dev_context.py` resolves the development workspace by **`DEV_ORG_SLUG`**. Setting the id
   to point at another workspace has no effect and reports no error.

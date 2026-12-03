@@ -48,7 +48,14 @@ _DIRECTION = re.compile(r"(?i)\b(directed|shall|is to|are to|to file|granted\b.*
 _OBSERVATION = re.compile(r"(?i)\bcourt\s+(observed|noted|asked|remarked|enquired|inquired|indicated|expressed|heard)\b")
 _OURS = re.compile(r"(?i)\b(we|us|our|petitioner|applicant|appellant|plaintiff|client)\b.*\b(directed|to file|"
                    r"shall|are to|is to|to produce|to place)\b|\b(directed|to file)\b.*\b(we|us|our)\b")
-_ADJOURNED = re.compile(r"(?i)\b(adjourn|sought time|time (?:was )?granted|granted .* (?:week|day|time)|not taken up|"
+#: ⚠️ `adjourn\w*`, not `adjourn`. With a plain `adjourn` the trailing `\b` of
+#: the group requires a word boundary straight after the stem, and there is
+#: none in "adjourned" or "adjournment" — so this pattern matched only the bare
+#: infinitive and **never returned `adjourned` for a note a lawyer would
+#: actually write**. Every adjournment was read as "held", with no reason.
+#: `weeks?|days?` for the same reason: "granted two weeks" is the common form.
+_ADJOURNED = re.compile(r"(?i)\b(adjourn\w*|sought time|time (?:was )?granted|"
+                        r"granted .* (?:weeks?|days?|time)|not taken up|"
                         r"passed over|could not be heard)\b")
 _SENTENCE = re.compile(r"(?<=[.;!?])\s+|\n+")
 

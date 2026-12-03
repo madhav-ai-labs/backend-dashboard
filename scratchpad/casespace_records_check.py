@@ -478,6 +478,20 @@ try:
             and pre["observations"] == "Court observed that custody has been long.", pre)
     s.check("a date written without its year says the year was assumed",
             pre["assumed"] == ["the year of the next date"])
+    # ⚠️ The note above says BOTH "adjourned" and "sought time", and only the
+    # second used to match: `_ADJOURNED` was `\b(adjourn|…)\b`, whose trailing
+    # boundary matched the bare stem and never "adjourned". So this suite
+    # passed for the wrong reason while every realistic note was read as
+    # "held", with no adjournment reason. The word on its own must be enough.
+    r = A.post(f"{base}/hearings/{hu}/outcome/preview",
+               json={"text": f"Matter adjourned to {NEXT.day} {NEXT:%B}."})
+    alone = body(r)
+    s.check("the word adjourned alone is enough -- no other phrase carrying it",
+            st(r) == 200 and alone["state"] == "adjourned", alone)
+    r = A.post(f"{base}/hearings/{hu}/outcome/preview",
+               json={"text": "Heard. Arguments concluded and judgment reserved."})
+    heard = body(r)
+    s.check("…and a hearing that was heard is still held", heard["state"] == "held", heard)
     s.check("a direction to our side is offered as a task, due on the next date",
             [t["title"] for t in pre["tasks"]] == ["The court directed the petitioner to file a rejoinder within two weeks"],
             pre["tasks"])
