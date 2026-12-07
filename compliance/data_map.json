@@ -1036,6 +1036,39 @@
       "deletion": "orchestration/maintenance.py for sent mail. Mail to a person, sent or not, is removed when their account is erased (account/deletion.py)."
     },
     {
+      "store": "webhook_endpoints",
+      "kind": "table",
+      "owner": "this service (Backend/schema)",
+      "category": "messaging",
+      "purpose": "Where a firm's own automation listens: the https address, which event types it subscribed to, its health, and which derivation its current signing secret comes from. **No secret is stored** — it is derived from the deployment key and this row's uid and version (webhooks/secrets.py), so a dump of this table reveals nothing that could sign a delivery.",
+      "personal_data": false,
+      "client_confidential": false,
+      "retention": "While the endpoint exists. Deleting it is immediate and removes its history.",
+      "deletion": "Removed with the organization, or when an administrator deletes the endpoint."
+    },
+    {
+      "store": "webhook_deliveries",
+      "kind": "table",
+      "owner": "this service (Backend/schema)",
+      "category": "messaging",
+      "purpose": "One row per endpoint per event: the exact body that was signed, its state, attempt count and next attempt time, and the response status. The body carries the same closed slots as the client's own message — a hearing date, a court, a matter reference — and nothing else; no document text, no notes, no recipient address.",
+      "personal_data": true,
+      "client_confidential": true,
+      "retention": "With its endpoint. Pruned with the event when the matter is purged.",
+      "deletion": "Removed when the endpoint is deleted, or when the organization is removed."
+    },
+    {
+      "store": "webhook_attempts",
+      "kind": "table",
+      "owner": "this service (Backend/schema)",
+      "category": "messaging",
+      "purpose": "Every attempt at a delivery: outcome, an error code, the HTTP status, how long it took, and which secret version signed it. Error codes only — a remote server's response body is never recorded, because it can contain anything, including the payload it was just sent.",
+      "personal_data": false,
+      "client_confidential": false,
+      "retention": "With its delivery.",
+      "deletion": "Removed when the delivery is removed."
+    },
+    {
       "store": "application logs",
       "kind": "logs",
       "owner": "wherever the deployment sends standard output",
