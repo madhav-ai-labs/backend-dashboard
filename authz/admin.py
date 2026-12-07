@@ -1081,6 +1081,8 @@ _POLICY_TYPES = {
     # Client communication (client_comms/policy.py reads these).
     "client_messaging_enabled": bool, "client_message_max_classification": str,
     "client_message_hold_minutes": int, "client_message_events": dict,
+    # Outbound webhooks (webhooks/endpoints.py reads this one).
+    "webhook_max_classification": str,
 }
 
 #: Policy values with a range, checked below. A hold longer than a day is not a

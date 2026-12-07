@@ -142,6 +142,12 @@ CAPABILITIES: tuple[str, ...] = (
     # communication: a clerk may well do the first and not the second.
     "client.manage",       # record a client's contact details and their consent
     "client.message",      # send a client an update about their matter
+    # Outbound webhooks. Administering where a firm's own automation listens is
+    # firm administration, not matter work — the endpoint receives events from
+    # every matter at once, so it is scoped to the organization and nothing
+    # narrower. There is deliberately no `integration.connect`: nothing inbound
+    # exists to connect, and naming one would imply otherwise.
+    "integration.manage",
 )
 
 #: Capabilities an organization owner always holds. The owner still gets no
@@ -600,6 +606,13 @@ DEFAULT_POLICY: dict = {
     # Per-event-type switches, `{event_type: bool}`. Absent means on, so adding
     # an event to the catalog does not silently disable it everywhere.
     "client_message_events": {},
+    # ---- Outbound webhooks ----------------------------------------------
+    # Highest matter classification that may appear in a webhook body. One
+    # tier above the client's own ceiling by default: the receiver is the
+    # firm's own automation rather than an outsider, so `internal` is
+    # defensible -- but it is still a server Madhav.ai does not operate, so
+    # `confidential` and above never leave this way.
+    "webhook_max_classification": "internal",
 }
 
 #: The policy setting above, by name, for the engine.
@@ -616,6 +629,11 @@ CAPABILITY_ALLOWANCES: dict[str, str] = {
     # leave the deployment and is deliberately not gated: a firm must be able
     # to get its consent records in order before it buys the channel.
     "client.message": "integrations",
+    # The webhook seam is the `integrations` allowance's first real occupant.
+    # `product/catalog.py` has said for two releases that the allowance "exists
+    # as a name in the entitlement vocabulary and nothing stands behind it";
+    # this is what stands behind it.
+    "integration.manage": "integrations",
 }
 
 #: Capabilities that keep working in a restricted (read-only or frozen)
