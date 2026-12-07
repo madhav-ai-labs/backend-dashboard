@@ -104,8 +104,9 @@ def main() -> None:  # noqa: C901 - one suite, read top to bottom
         # two lists agree in both directions and in order. This one exists so
         # that *adding* a step is a deliberate act somebody comes here and
         # acknowledges. Was fourteen; the three client-communication steps
-        # (client_events, client_deliveries, outbound_delivery) make seventeen.
-        s.check("there are seventeen of them", len(catalog.STEPS) == 17,
+        # (client_events, client_deliveries, outbound_delivery) made seventeen,
+        # and `webhook_delivery` makes eighteen.
+        s.check("there are eighteen of them", len(catalog.STEPS) == 18,
                 str(len(catalog.STEPS)))
         for step in catalog.STEPS:
             s.check(f"{step.name} says what happens if it stops",
