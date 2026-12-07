@@ -96,6 +96,17 @@ class Settings(BaseSettings):
     smtp_from: str = Field(default="Madhav.ai <no-reply@madhav.ai>", alias="SMTP_FROM")
     smtp_starttls: bool = Field(default=True, alias="SMTP_STARTTLS")
 
+    # Outbound webhooks. Every endpoint's signing secret is DERIVED from this
+    # key (webhooks/secrets.py), never stored — so there is no secret at rest
+    # in the database, and no `cryptography` dependency to carry.
+    # ⚠️ Rotating this key rotates every tenant's webhook secret at once, and
+    # silently: deliveries keep going out and every receiver starts rejecting
+    # them. Unset = the feature reports itself unavailable rather than signing
+    # with a fallback. Must be at least 32 characters.
+    webhook_signing_key: str | None = Field(default=None, alias="WEBHOOK_SIGNING_KEY")
+    # How long the server waits on a tenant's receiver before giving up.
+    webhook_timeout_s: float = Field(default=10.0, alias="WEBHOOK_TIMEOUT_S")
+
     memory_backend_url: str | None = Field(default=None, alias="MEMORY_BACKEND_URL")
     memory_bridge_enabled: bool = Field(default=False, alias="MEMORY_BRIDGE_ENABLED")
 

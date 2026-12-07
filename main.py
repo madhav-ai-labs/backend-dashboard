@@ -84,6 +84,10 @@ from Backend.client_comms.clients import ClientError
 from Backend.client_comms.consent import ConsentError
 from Backend.client_comms.router import router as client_comms_router
 from Backend.client_comms.updates import UpdateError
+# Outbound webhooks. Like client_comms, every route answers 503
+# webhooks_not_installed until `schema/webhooks.sql` is applied.
+from Backend.webhooks.endpoints import WebhookError
+from Backend.webhooks.router import router as webhooks_router
 from Backend.config import get_settings
 from Backend.db import close_pool, init_pool
 from Backend.documents.router import router as documents_router
@@ -281,6 +285,7 @@ app.include_router(study_router)
 app.include_router(casespace_router)
 app.include_router(casespace_research_router)
 app.include_router(client_comms_router)
+app.include_router(webhooks_router)
 
 
 @app.get("/")
@@ -514,6 +519,16 @@ async def consent_error(_: Request, err: ConsentError):
 async def update_error(_: Request, err: UpdateError):
     status = {"invalid": 422, "conflict": 409, "not_found": 404,
               "not_entitled": 402, "not_installed": 503}.get(err.code, 400)
+    return _error(status, err.code, err.message)
+
+
+@app.exception_handler(WebhookError)
+async def webhook_error(_: Request, err: WebhookError):
+    status = {"invalid": 422, "conflict": 409, "not_found": 404,
+              # The deployment has no signing key. A conflict, not a validation
+              # failure: the request was well formed and the server is not in a
+              # state to sign what it would produce.
+              "not_configured": 409, "not_installed": 503}.get(err.code, 400)
     return _error(status, err.code, err.message)
 
 
