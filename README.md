@@ -1429,6 +1429,105 @@ screen. And `Principal` has **no `organization_id`** -- the workspace is `p.cont
 be absent, so `client_comms/updates.py::_org_id` resolves it and `config` degrades rather than
 500ing for a principal with no context.
 
+## Outbound webhooks: the seam a firm's automation listens on
+
+`webhooks/`, `schema/webhooks.sql` (**yours to apply**; without it every route answers
+`503 webhooks_not_installed` and nothing else changes). Built 3-7 Dec 2026, and applied on this
+database.
+
+**One direction, and that is the design rather than an unfinished half.** A firm registers an
+https endpoint, subscribes it to event types, and receives a signed POST per event. Nothing here
+accepts an inbound call and no credential is issued that could make one -- `product/catalog.py`'s
+`platform.integrations` says why: *"A credential that can act on a customer's workspace is an
+authentication surface of its own -- scoping, revocation, rate limiting and a verification path --
+and half of one would be worse than none."* That capability moved from `not_implemented` to
+**`partial`** with this work.
+
+### There is no secret in the database
+
+A signing secret must be recoverable in plaintext to sign with, so the usual options are a column
+(one dump leaks every tenant's secret) or encryption at rest (a key manager, and a `cryptography`
+dependency this deployment does not have). Neither is used. The secret is **derived**:
+
+    secret = HKDF-SHA256(WEBHOOK_SIGNING_KEY, salt=endpoint_uid, info=b"madhav.webhook.v<version>")
+
+so `webhook_endpoints` holds a uuid and an integer. Rotation is `secret_version + 1`, which makes
+the previous secret underivable -- which is what rotation should mean. It is also why the Command
+Center rule *"show an API secret only once at creation; never retrieve or display an existing
+secret"* costs nothing here: there is no route that **could** show it again.
+
+> **Rotating `WEBHOOK_SIGNING_KEY` itself rotates every endpoint in the deployment at once, and
+> silently.** Deliveries keep being sent, every receiver that verifies starts rejecting them, and
+> nothing in the product can tell that apart from a tenant misconfiguring their own verifier.
+> Treat the key as permanent unless it is believed exposed, and tell every tenant first.
+> No key configured is a refusal, never a pass: the feature reports itself unavailable.
+
+### The URL is the dangerous part
+
+An authenticated admin types it and the server then makes a request to it **from inside the
+network**. That is server-side request forgery whatever the admin intended. `webhooks/guard.py`:
+
+* **https only**, on **port 443 only**, with no credentials and no fragment in the URL.
+* **Every resolved address must be public** -- not the hostname, the addresses. Private, loopback,
+  link-local (which is what covers `169.254.169.254`), multicast, reserved, unspecified, and
+  IPv4-mapped forms of all of them.
+* **Checked again immediately before each send**, and the connection is then made to **the address
+  that was checked** (`pinned()`, with the real hostname as `Host` and `sni_hostname` so TLS still
+  verifies). A name that resolved publicly an hour ago can resolve somewhere else now; validating
+  only at save time is the hole DNS rebinding goes through.
+* **Redirects are not followed.** A 302 to a link-local address would walk past all of the above.
+
+A guard refusal settles the delivery `refused`, which is terminal, is not retried, and **does not
+count against the endpoint's health** -- the configuration is wrong, the receiver did nothing.
+Twenty consecutive real failures switch an endpoint off with a reason the screen shows.
+
+### What is in the body
+
+The same closed slots as the client's own message, and nothing else. `webhooks/payload.py` runs
+the identical `client_comms/catalog.py::validate_payload`, so one implementation decides both and
+a webhook cannot come to carry a slot the client's message would have refused. No document text,
+no notes, no recipient address. Its own ceiling is the `webhook_max_classification` policy key,
+default `internal` -- a tier above the client's, because the receiver is the firm's own system,
+but `confidential` and above never leave this way.
+
+The signature is `Madhav-Signature: t=<unix>,v1=<hex>`, where `v1` is
+`HMAC-SHA256(secret, b"<t>." + body)`. The timestamp is **inside** the signed message, so it
+cannot be edited to extend a captured request's life. A receiver verifies over the **raw bytes as
+received**, before any JSON parsing -- re-serialising first changes the key order and the
+signature stops matching, which is the mistake that breaks every integration.
+`webhooks/signing.py::verify` is the reference implementation, and a suite asserts it agrees with
+what is actually sent.
+
+### Where it runs
+
+`enqueue()` writes in the caller's transaction, from `client_comms/orchestrator.py::dispatch_one`,
+on **every** path out of that function including the suppressed ones -- a webhook is not a client
+message, so the client's consent and the client's ceiling do not govern it. It never raises: a
+webhook failing to queue must not stop a client being told. The HTTP request is made later by the
+`webhook_delivery` maintenance step, under a lease, with bounded jittered backoff, outside any
+transaction.
+
+**Routes** (7): `GET /webhooks/config`, `GET|POST /webhooks/endpoints`,
+`PATCH|DELETE /webhooks/endpoints/{uid}`, `POST /webhooks/endpoints/{uid}/rotate`,
+`POST /webhooks/endpoints/{uid}/test`, `GET /webhooks/endpoints/{uid}/deliveries`.
+Capability `integration.manage`, allowance `integrations`.
+
+**Suite**: `scratchpad/webhooks_check.py`, **50 assertions, all passing**. Sections 1-4 need no
+database; section 5 skips itself with a reason when the schema is unapplied. It asserts the SSRF
+matrix against literals (so it does not depend on DNS), that a forged or stale signature is
+refused, that a deployment with no key refuses rather than falling back, that an undeclared slot
+is dropped, that one event queues one delivery per endpoint, that another workspace's event
+reaches nothing, and -- against the **live table**, not the source -- that no column holds a
+secret.
+
+### Known characteristics
+
+`integration.manage` is **not** granted to a personal owner:
+`authz/engine.py::_PERSONAL_CAPABILITIES` is a closed set of seven and everything else is denied
+`PERSONAL_CONTEXT`. So a solo advocate on a Personal workspace cannot register a webhook, for the
+same reason they cannot change their own policy. This module deliberately does **not** call
+`authz/admin.py::_firm`, so if that set ever grows the route will already work.
+
 ## Search pipeline
 
 A research search is a sequence of independent strategies. These are its phases, in order, and the

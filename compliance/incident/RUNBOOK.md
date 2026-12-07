@@ -93,6 +93,49 @@ The audit stream (`audit_events`) answers who did what to what, when, and with w
 What the audit stream does not have: host, network and database-server logs. Where those are, and how
 long they are kept, is not described in these repositories.
 
+## 5a. Is anything stuck? The three message queues
+
+`GET /platform/operations/messaging` (capability `platform.incidents.read`) answers it in one read:
+every queue's depth, **age** and failures, every provider's state, and a `needs_attention` list of
+sentences. `operations/messaging.py` is the implementation.
+
+| queue | table | drained by |
+|---|---|---|
+| email | `outbound_messages` | `outbound_delivery` |
+| client updates | `notification_deliveries` | `client_deliveries` |
+| webhooks | `webhook_deliveries` | `webhook_delivery` |
+
+**Read the age, not the depth.** A queue 400 deep is a busy hour or a dead relay and the number is
+identical; the age of the oldest waiting row tells them apart. `stalled` is true past 15 minutes
+(`messaging.STALL_SECONDS`), and the one thing it almost always means is that the maintenance clock is
+not running — check `MAINTENANCE_INTERVAL_SECONDS` first, before anything subtler.
+
+> On a developer machine the email queue is stalled by design and is not a fault: `SMTP_HOST` is
+> unset, so `messaging/outbox.py` skips the drain and mail accumulates. `providers[].configured`
+> is how you tell "never going to send" from "stopped sending". At the time of writing this
+> database holds 51 queued messages whose oldest is 61 days old, every one of them for that reason.
+
+**Three states are not failures and are counted separately.** Do not chase them:
+
+- `suppressed` — the five-condition gate refused (no consent, classification too high, policy off);
+- `refused` — the SSRF guard rejected the webhook address, or no signing key is set. Terminal, not
+  retried, and the fix is the endpoint, not the delivery;
+- `cancelled` — a lawyer stopped it inside the hold window.
+
+**What gave up**: `GET /platform/operations/messaging/dead-letters`, across all three queues.
+**Why**: `GET /platform/operations/messaging/failing?window_minutes=` groups by error class and by
+tenant — one class everywhere is a provider or the deployment; every class for one tenant is that
+tenant's own configuration.
+
+**Putting one back**: `POST /platform/operations/messaging/{queue}/{uid}/retry` with a reason of at
+least ten characters (capability `platform.jobs.retry`, audited as `PLATFORM_DELIVERY_RETRIED`). One at
+a time, deliberately: a queue that failed for a real reason — a withdrawn consent, an endpoint that is
+now somebody else's address — would send every one of those again under a "retry all".
+
+**None of these surfaces carries content.** No recipient, no subject, no body, no rendered slots, no
+webhook payload, no matter. Error *class* only. To establish what a message actually said you need
+playbook 6's route, which reads the delivery row itself and is a different authorisation.
+
 ## 6. The evidence package
 
 For a serious incident, keep (from the risk register, section 7):
