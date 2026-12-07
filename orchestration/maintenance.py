@@ -303,6 +303,19 @@ def _client_deliveries() -> dict[str, Any]:
     return orchestrator.deliver_due()
 
 
+def _webhook_delivery() -> dict[str, Any]:
+    """POST what is queued for a firm's own automation, signed.
+
+    After the client's own channels, deliberately: if the two ever contend for
+    the same pass, the client hears first. A deployment with no
+    WEBHOOK_SIGNING_KEY settles every delivery as `refused` rather than sending
+    unsigned, which is visible in the endpoint's history.
+    """
+    from Backend.webhooks import delivery
+
+    return delivery.deliver_due()
+
+
 def _outbound_delivery() -> dict[str, Any]:
     """Send what is queued in `outbound_messages`.
 
@@ -338,6 +351,7 @@ STEPS: tuple[tuple[str, Callable[[], dict[str, Any]]], ...] = (
     # last so it never deletes something queued moments earlier.
     ("client_events", _client_events),
     ("client_deliveries", _client_deliveries),
+    ("webhook_delivery", _webhook_delivery),
     ("outbound_delivery", _outbound_delivery),
     ("outbound_messages", prune_outbound_messages),
 )

@@ -101,6 +101,14 @@ STEPS: tuple[Step, ...] = (
          "Delivery rows accumulate in 'scheduled' and no client hears anything. The Client screen "
          "shows them as still waiting, so it is visible rather than silent.",
          True),
+    Step("webhook_delivery",
+         "POSTs each queued webhook to the firm's own endpoint, signed with that endpoint's "
+         "secret, under a lease and with backoff. Never follows a redirect, and re-checks that "
+         "the address is still public immediately before connecting.",
+         "A firm's own automation stops hearing about events. Nothing is lost -- deliveries wait "
+         "in 'pending' and go out when the step runs again -- and no client is affected, because "
+         "a webhook is a copy of something the client was told through their own channel.",
+         True),
     Step("outbound_delivery",
          "Sends what is queued in the outbox over SMTP, under a lease, with backoff.",
          "**Every outbound email stops** — invitations, one-time codes, share notices, security "
