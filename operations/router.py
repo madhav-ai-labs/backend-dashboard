@@ -9,6 +9,11 @@
     GET    /platform/operations/jobs/dead-letters        what gave up
     POST   /platform/operations/jobs/{uid}/retry         put one back
 
+    GET    /platform/operations/messaging             every queue and provider
+    GET    /platform/operations/messaging/failing      what is going wrong
+    GET    /platform/operations/messaging/dead-letters what gave up
+    POST   /platform/operations/messaging/{queue}/{uid}/retry  put one back
+
     GET    /platform/operations/incidents               open and recent
     POST   /platform/operations/incidents               raise one
     GET    /platform/operations/incidents/{uid}          one, with its timeline
@@ -61,8 +66,8 @@ from fastapi import APIRouter, HTTPException, Query
 from pydantic import Field
 
 from Backend.authz import guard
-from Backend.operations import (ai, cases, continuity, incidents, jobs, metering,
-                                overview)
+from Backend.operations import (ai, cases, continuity, incidents, jobs, messaging,
+                                metering, overview)
 from Backend.security.models import StrictModel
 
 router = APIRouter(prefix="/platform/operations", tags=["Platform operations"])
@@ -152,6 +157,13 @@ def job_detail(job_uid: str):
     return found
 
 
+class DeliveryRetry(StrictModel):
+    """Only a reason. There is no `force`: unlike a job, a delivery that gave
+    up has written nothing, so there is no half-committed state to override."""
+
+    reason: str = Field(min_length=10, max_length=1000)
+
+
 class JobRetry(StrictModel):
     reason: str = Field(min_length=10, max_length=1000)
     #: A job interrupted while saving may already have written, so it is refused
@@ -164,6 +176,47 @@ class JobRetry(StrictModel):
 def retry_job(job_uid: str, payload: JobRetry):
     """Put a dead-lettered job back on the queue, for its own tenant."""
     return jobs.retry(_current(), job_uid, reason=payload.reason, force=payload.force)
+
+
+# ---------------------------------------------------------------------------
+# Messaging: the three queues that carry everything this product sends
+# ---------------------------------------------------------------------------
+
+@router.get("/messaging")
+def messaging_health():
+    """Queue depth, queue **age**, provider state and what needs attention.
+
+    Age is the alarm and depth is the context: the failure this is designed
+    against is a relay that stopped entirely, and a deep queue looks identical
+    to a busy hour. `operations/messaging.py` explains the choice.
+    """
+    guard.require_capability("platform.incidents.read")
+    return messaging.health()
+
+
+@router.get("/messaging/failing")
+def failing_deliveries(window_minutes: int = Query(60, ge=5, le=10080)):
+    """Delivery failures by error class and by tenant, over a window."""
+    guard.require_capability("platform.jobs.read")
+    return messaging.failing(window_minutes=window_minutes)
+
+
+@router.get("/messaging/dead-letters")
+def dead_letter_deliveries(limit: int = Query(100, ge=1, le=500)):
+    """What gave up, across all three queues. Error class only, never content."""
+    guard.require_capability("platform.jobs.read")
+    return {"results": messaging.dead_letters(limit=limit)}
+
+
+@router.post("/messaging/{queue}/{uid}/retry")
+def retry_delivery(queue: str, uid: str, payload: DeliveryRetry):
+    """Put one delivery that gave up back on its queue.
+
+    One at a time, with a reason. A webhook delivery in `refused` cannot be
+    retried here at all: the guard rejected the address, so the fix is the
+    endpoint, not the row.
+    """
+    return messaging.retry(_current(), queue, uid, reason=payload.reason)
 
 
 # ---------------------------------------------------------------------------
