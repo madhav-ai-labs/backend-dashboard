@@ -174,3 +174,66 @@ there is no WhatsApp or SMS provider configured in this repository today, so the
 is the SMTP relay listed in `processors.json`. Its entry records what it receives. Treat it as playbook 2
 from step 6 onward: establish what the vendor holds, ask for deletion if their terms allow, and record
 that nothing here can make a provider forget.
+
+## 7. A firm's events went to the wrong endpoint, or the signing key is exposed
+
+Two incidents, kept together because the first is common and the second is rare and far worse.
+
+### 7a. Events reaching an endpoint that is no longer the firm's
+
+A registered https address stops being the firm's: a domain lapses and somebody else registers it, an
+automation platform account is closed, a contractor's test endpoint was never removed. Deliveries keep
+succeeding — the receiver returns 200 — so **nothing in the product reports a problem**. This is found
+by someone noticing, not by an alarm.
+
+1. **Pause the endpoint**, do not delete it. `PATCH /webhooks/endpoints/{uid}` with
+   `status: "paused"`. Pausing stops delivery and keeps the history, which is the evidence of what
+   left. Deleting removes the subscription and the delivery log together.
+2. **Establish what reached it.** `webhook_deliveries` holds one row per event with the exact
+   `payload` that was sent and `webhook_attempts` holds each attempt and its response status. The
+   payload is the closed slot set — a matter reference, a hearing date, a court — and never document
+   text, notes or a client's address. Say that precisely: the difference between "a hearing date
+   leaked" and "a case file leaked" is the whole severity assessment.
+3. **Rotate that endpoint's secret** (`POST /webhooks/endpoints/{uid}/rotate`) before it is re-enabled,
+   even though the holder could only ever verify with it and never sign *to* the workspace. There is no
+   inbound surface, which bounds this incident: whoever held the address could read what was sent and
+   could do nothing else.
+4. **Then the firm**, because the events are their clients' business and the endpoint was their
+   registration. The product cannot tell a stale address from a correct one, and this is the sentence
+   to say plainly rather than imply it was a platform fault.
+
+### 7b. `WEBHOOK_SIGNING_KEY` exposed
+
+> ⚠️ **Rotating this key re-keys every tenant in the deployment at once, silently.** Every endpoint's
+> secret is derived from it (`webhooks/secrets.py`), so a rotation makes every firm's verifier start
+> rejecting every delivery, with no error the product can show them. Treat the rotation as an outage
+> you schedule, not as a remediation you perform immediately.
+
+What the key does and does not expose, stated before anything else, because it decides the urgency:
+
+* It lets the holder **forge a delivery** to any endpoint whose uid they also know — the signature
+  would verify, so a firm's automation would act on an event Madhav.ai never sent.
+* It **does not** read anything. It is not a credential against this workspace, this database, or any
+  tenant's data. Nothing inbound exists for it to authenticate to.
+
+1. **Decide whether it actually left.** `Backend/.env` is not tracked;
+   `scripts/check_secrets.py` scans tracked files only and **does not scan history**, so a key
+   committed and later removed will not be found by it. Check the history explicitly.
+2. **Tell every firm with an active endpoint before rotating, not after.** Their verifier will start
+   refusing the moment the key changes, and from their side that is indistinguishable from an attack.
+   `SELECT DISTINCT organization_id FROM webhook_endpoints WHERE status = 'active';`
+3. **Pause deliveries while rotating**: `MAINTENANCE_INTERVAL_SECONDS=0` and restart stops the
+   `webhook_delivery` step. Queued rows stay queued; nothing is lost.
+4. **Rotate the key, then bump every endpoint's `secret_version`** so the old derivation is dead even
+   for an endpoint nobody re-registers:
+   `UPDATE webhook_endpoints SET secret_version = secret_version + 1;`
+   Then each firm takes its new secret from `/settings/integrations`. There is no route that can show
+   them the old one, which is the design working.
+5. **Record it in `regulatory_watch.md` and ask counsel.** Whether a forgeable signature over hearing
+   dates is a reportable personal-data breach is a question of law. The 72-hour clock under the DPDP
+   Rules starts from becoming aware, not from concluding.
+6. **Add the case to `webhooks_check.py`.**
+
+**What would have caught 7a**: nothing in this product, today. An endpoint returning 200 is indistinguishable
+from a correct one. The honest mitigation is that a firm re-confirms its endpoints periodically, and that
+is not built — it is recorded here rather than claimed.
