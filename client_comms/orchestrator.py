@@ -37,6 +37,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+from datetime import datetime, timezone
 from typing import Any
 
 from Backend.authz import entitlements
@@ -87,7 +88,10 @@ def _claim_events(limit: int) -> list[dict[str, Any]]:
               FROM due
              WHERE e.id = due.id
             RETURNING e.id, e.event_uid::text AS event_uid, e.organization_id, e.matter_id,
-                      e.event_type, e.payload, e.classification, e.actor_user_id
+                      e.event_type, e.payload, e.classification, e.actor_user_id,
+                      -- When the thing actually happened, as against when it
+                      -- was dispatched. A webhook receiver orders on this.
+                      e.occurred_at
             """,
             [limit],
         )
@@ -178,6 +182,14 @@ def dispatch_one(event: dict[str, Any]) -> dict[str, Any]:
     )
 
     with db_cursor(commit=True) as cur:
+        # The firm's own automation, if it asked for this event type. Queued
+        # before anything else and on every path out of this function,
+        # including the suppressed ones, because a webhook is **not** a client
+        # message: it goes to the firm's own receiver, so the client's consent
+        # and the client's classification ceiling are not what govern it. Its
+        # own ceiling is `webhook_max_classification`, checked inside.
+        made["webhooks"] = _enqueue_webhooks(cur, event, org_id, event_type, payload)
+
         # The firm's own people hear about it regardless of the client gate:
         # an in-app row is not an external communication, and a lawyer must see
         # that the date moved even when the client cannot be told. The text is
@@ -485,6 +497,41 @@ def _matter_uid(matter_id: int | None) -> str | None:
     row = fetch_one("SELECT matter_uid::text AS uid FROM workspace_matters WHERE id = %s",
                     [matter_id])
     return (row or {}).get("uid")
+
+
+def _enqueue_webhooks(cur, event: dict[str, Any], org_id: int, event_type: str,
+                      payload: dict[str, Any]) -> int:
+    """Queue this event for the firm's own subscribed endpoints. Never raises.
+
+    A webhook failing to queue must not stop a client being told — the client
+    message is the product and the webhook is a convenience, so this degrades
+    rather than propagating. The schema being unapplied is the ordinary case on
+    a deployment that has not turned webhooks on, and is not logged as a fault.
+    """
+    try:
+        from Backend.authz import registry
+        from Backend.webhooks import delivery as webhook_delivery
+
+        if not webhook_delivery.installed():
+            return 0
+        ceiling = policy.org_policy(org_id).get(
+            "webhook_max_classification", registry.DEFAULT_POLICY["webhook_max_classification"])
+        if not registry.at_most(event.get("classification"), ceiling):
+            return 0
+        matter = fetch_one(
+            "SELECT matter_uid::text AS uid, case_number FROM workspace_matters WHERE id = %s",
+            [event["matter_id"]]) if event.get("matter_id") else None
+        return webhook_delivery.enqueue(
+            cur, org_id=org_id, event_type=event_type,
+            event_id=int(event["id"]), event_uid=event.get("event_uid"),
+            matter_uid=(matter or {}).get("uid"),
+            matter_reference=(matter or {}).get("case_number"),
+            slots=payload, occurred_at=event.get("occurred_at"),
+            created_at=datetime.now(timezone.utc))
+    except Exception as exc:  # noqa: BLE001 - a webhook must never block a client message
+        log.warning("client_comms: webhook enqueue failed for %s: %s",
+                    event.get("event_uid"), type(exc).__name__)
+        return 0
 
 
 def _firm_name(org_id: int) -> str | None:

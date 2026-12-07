@@ -731,13 +731,20 @@ CAPABILITIES: tuple[Capability, ...] = (
     Capability(
         "platform.integrations", "Integrations and service credentials", "command_center",
         "Outward connections, API credentials that can act on a workspace, and webhook delivery.",
-        declared="not_implemented",
+        declared="partial",
         domains=("legal", "education", "corporate", "ca"),
-        note="The `integrations` and `api_access` allowances exist as names in the entitlement "
-             "vocabulary and nothing stands behind them: no connection, no credential store, no "
-             "webhook endpoint and no provider. A credential that can act on a customer's "
-             "workspace is an authentication surface of its own — scoping, revocation, rate "
-             "limiting and a verification path — and half of one would be worse than none.",
+        note="**Outbound webhook delivery is built** (`webhooks/`, `schema/webhooks.sql`): a firm "
+             "registers an https endpoint, subscribes it to event types, and receives a "
+             "HMAC-SHA256 signed POST per event, with replay protection, backoff, a delivery "
+             "history and per-endpoint secret rotation. `integration.manage` is the capability "
+             "and `integrations` the allowance behind it.\n\n"
+             "**Nothing inbound is built, and that is the design rather than the unfinished "
+             "half.** There is no API credential that can act on a workspace and no route that "
+             "accepts one: a credential that can act on a customer's workspace is an "
+             "authentication surface of its own — scoping, revocation, rate limiting and a "
+             "verification path — and half of one would be worse than none. A firm automating "
+             "against Madhav.ai receives events; it does not reach back in. The `api_access` "
+             "allowance is still a name with nothing behind it.",
     ),
     Capability(
         "platform.runbooks", "Runbooks and internal tasks", "command_center",
