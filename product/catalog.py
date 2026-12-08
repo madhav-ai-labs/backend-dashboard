@@ -731,9 +731,22 @@ CAPABILITIES: tuple[Capability, ...] = (
     Capability(
         "platform.integrations", "Integrations and service credentials", "command_center",
         "Outward connections, API credentials that can act on a workspace, and webhook delivery.",
-        declared="partial",
+        # ⚠️ Was `declared="partial"`, which is not a state. `partial` is in
+        # neither `STATES` nor the `capability_declared_state` CHECK on
+        # `schema/platform_registry.sql:151`, so it broke two things at once:
+        # `rank()` returns 0 for an unknown state — *below* `not_implemented` —
+        # so the catalogue reported a shipped, working feature as the least
+        # available thing in the system; and the `registry` convergence step
+        # would violate that CHECK the moment anyone applied the schema file.
+        # `scaffold_only` is the house answer for a capability one half of
+        # which is genuinely real: `platform.continuity` is the same shape and
+        # opens its note with "The objectives half is real". `available` would
+        # overclaim, because this capability's own one-line description names
+        # API credentials that do not exist.
+        declared="scaffold_only",
         domains=("legal", "education", "corporate", "ca"),
-        note="**Outbound webhook delivery is built** (`webhooks/`, `schema/webhooks.sql`): a firm "
+        note="**The outbound half is real and in use; the state describes the capability as a "
+             "whole.** Outbound webhook delivery is built (`webhooks/`, `schema/webhooks.sql`): a firm "
              "registers an https endpoint, subscribes it to event types, and receives a "
              "HMAC-SHA256 signed POST per event, with replay protection, backoff, a delivery "
              "history and per-endpoint secret rotation. `integration.manage` is the capability "
