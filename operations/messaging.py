@@ -11,8 +11,16 @@ Three queues carry everything this product sends, and until this module existed
 
 `messaging/outbox.py::backlog()` has said *"for `/admin/health/full` and the
 alert on queue depth"* since it was written. There is no `/admin/health/full`
-and there is no alert: the function had **zero callers**. This module is that
-consumer, and the docstring is now true.
+and there is no alert: the function had — and still has — **zero callers**,
+which is how the email queue went the whole life of the feature without anyone
+noticing nothing on the clock was draining it.
+
+This module is what finally looks at the queues, but it deliberately does not
+call `backlog()`: it reports three queues through one `_shape()`, and that
+function answers for email alone, under different key names and with no `sent`
+count. Delegating to it would make email the odd one of the three. So the two
+overlap on email's depth and age by design, and `backlog()`'s own docstring now
+says it is uncalled rather than naming a route that never existed.
 
 ## Age is the signal, not depth
 
