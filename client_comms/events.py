@@ -124,8 +124,27 @@ def _classification_of(matter) -> str:
     value = getattr(matter, "classification", None)
     if value in registry.CLASSIFICATIONS:
         return str(value)
-    # Unknown or missing ranks above every ceiling, so nothing is sent. That is
-    # the right default for a record whose sensitivity nobody has stated.
+    # Two different cases, and only one of them fails closed. Said plainly
+    # because this comment previously claimed both did:
+    #
+    #  - An **unknown** tier (a non-empty string nobody recognises) ranks above
+    #    everything via `registry.class_rank`, so every ceiling refuses it and
+    #    nothing is sent. That is the right default for a value we cannot read.
+    #  - A **missing** one becomes `internal`, which is **not** refused
+    #    everywhere: it clears `webhook_max_classification` (default
+    #    `internal`), so the firm's own endpoint still receives the event. The
+    #    client's own message is still suppressed, because the client ceiling
+    #    is `client_shareable`, one tier below.
+    #
+    # `internal` is deliberate and not local to this function: `authz/
+    # resources.py` defaults the dataclass field to `"internal"` and coalesces
+    # `row.get("classification") or "internal"` in five places, so a matter
+    # with no stated classification is `internal` to the whole authorization
+    # layer. Ranking it above every ceiling here instead would make this one
+    # function disagree with the engine and silently stop webhooks that are
+    # working as designed. If an unstated matter should reach no external
+    # system at all, that is a policy decision — lower
+    # `webhook_max_classification` to `client_shareable` — not a change here.
     return str(value) if value else "internal"
 
 
