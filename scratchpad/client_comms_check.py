@@ -63,14 +63,26 @@ class Report:
         self.blocked += 1
 
     def finish(self) -> None:
+        # ⚠️ `os._exit` does not flush. `run_battery.py` runs every suite with
+        # `capture_output=True`, so stdout is a pipe and Python block-buffers
+        # it — and whatever is still in that buffer is discarded. Without the
+        # flush this suite printed 51 of its 115 lines under the battery and
+        # exited 0 with no tally: the tenant boundary, the gate, idempotency,
+        # the dead-letter and the two concurrency sections all ran and were
+        # thrown away, and on a failure the `N FAILED` line naming the broken
+        # assertion went with them. `authz_fixture.py:811` and
+        # `orchestration_fixture.py:126` both flush here for this reason; this
+        # reporter copied the `os._exit` and not the flush.
         print()
         if self.blocked:
             print(f"{self.blocked} assertion group(s) NOT RUN -- apply Backend/schema/client_comms.sql "
                   f"to run them. They are not passing; they have not been tried.")
         if self.failed:
             print(f"{self.failed} FAILED ({self.passed} passed): {', '.join(self.failures)}")
+            sys.stdout.flush()
             os._exit(1)
         print(f"{self.passed} passed" + (f", {self.blocked} blocked" if self.blocked else ""))
+        sys.stdout.flush()
         os._exit(0)
 
 
