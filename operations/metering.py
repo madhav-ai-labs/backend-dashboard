@@ -58,6 +58,10 @@ DEFINITIONS: dict[str, str] = {
                        "(orchestration/quotas.py::_plan_ai_runs).",
     "exports_per_month": "Export jobs created in the last 30 days, not counting failed ones "
                          "(exports/service.py::create).",
+    "client_messages_per_month": "Client deliveries created in the last 30 days on an external "
+                                 "channel, not counting suppressed or cancelled ones. In-app "
+                                 "notices to the firm's own people are not counted "
+                                 "(client_comms/policy.py::messages_used).",
 }
 
 
@@ -196,6 +200,22 @@ def against_limits(organization_id: int) -> list[dict[str, Any]]:
         out.append({"limit": "exports_per_month", "allowed": allowed, "used": used,
                     "unlimited": allowed is None,
                     "definition": DEFINITIONS["exports_per_month"], "resets_at": None})
+
+    if table_exists("notification_deliveries"):
+        # Deliberately `policy.messages_used` and not a second `count(*)` of
+        # this table: the gate refuses a send on that function's answer, so a
+        # usage page that counted differently would tell a firm it had quota
+        # left while the gate refused, or the reverse. `recipient_kind` and the
+        # two excluded states are the whole difference, and they are easy to
+        # get wrong twice — an in-app row to the firm's own lawyers is not a
+        # client message, and a send the gate suppressed never left.
+        from Backend.client_comms import policy as client_policy
+
+        allowed = plan.limit(client_policy.LIMIT_KEY)
+        out.append({"limit": client_policy.LIMIT_KEY, "allowed": allowed,
+                    "used": client_policy.messages_used(organization_id),
+                    "unlimited": allowed is None,
+                    "definition": DEFINITIONS[client_policy.LIMIT_KEY], "resets_at": None})
 
     for key in ("seats", "casespaces", "external_shares", "storage_gb"):
         allowed = plan.limit(key)
