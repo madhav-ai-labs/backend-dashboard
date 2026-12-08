@@ -589,11 +589,25 @@ try:
     # running out) and `objectives` (one measurement per service objective, so
     # a trend exists). All four sit after the two that are ordered against each
     # other and touch neither.
-    s.check("the scheduled pass has all fourteen steps, items before the accounts that own them",
+    #
+    # ⚠️ This is the **third** independent copy of the step list. The other two
+    # are `orchestration/maintenance.py::STEPS` itself and
+    # `automation/catalog.py`, whose `catalog.check()` asserts those two match
+    # in order — so `automation_check.py` passing says nothing about this list.
+    # Adding a step means editing all three, and only this suite catches the
+    # third. Four more joined with the notification spine, and their order
+    # carries meaning too: `client_events` (the gate turns a pending event into
+    # delivery rows) must precede `client_deliveries` (which sends them), or a
+    # pass would deliver rows the previous pass had not yet written; and
+    # `outbound_delivery` (sends queued mail) must precede
+    # `outbound_messages` (which prunes old mail), or a pass could prune a
+    # message it had not yet tried to send.
+    s.check("the scheduled pass has all eighteen steps, items before the accounts that own them",
             [name for name, _ in maintenance.STEPS]
             == ["deletions", "accounts", "unconfirmed_accounts", "login_throttle", "retention", "exports",
                 "governance", "registry", "complimentary", "objectives", "privacy", "job_records",
-                "search_events", "outbound_messages"])
+                "search_events", "client_events", "client_deliveries", "webhook_delivery",
+                "outbound_delivery", "outbound_messages"])
 except Exception as exc:  # noqa: BLE001
     import traceback
 
