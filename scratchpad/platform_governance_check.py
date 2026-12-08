@@ -117,9 +117,16 @@ def main() -> None:
         s.check("anything needing approval also needs the admin role",
                 set(R.PLATFORM_NEEDS_APPROVAL) <= set(R.PLATFORM_ADMIN_CAPABILITIES),
                 str(sorted(set(R.PLATFORM_NEEDS_APPROVAL) - set(R.PLATFORM_ADMIN_CAPABILITIES))))
+        # The invariant with teeth is the third clause: no `platform.*` key may
+        # leak into the tenant capability space. The two counts are a tripwire
+        # for an accidental addition, so they move only with a deliberate one —
+        # 16 became 19 when the notification programme added `client.message`,
+        # `client.manage` and `integration.manage`. If you are updating this
+        # number, check you meant to add a tenant capability.
         s.check("the other key spaces are untouched",
-                len(R.CAPABILITIES) == 16 and len(R.ALLOWANCES) == 9
-                and not any(c.startswith("platform.") for c in R.CAPABILITIES))
+                len(R.CAPABILITIES) == 19 and len(R.ALLOWANCES) == 9
+                and not any(c.startswith("platform.") for c in R.CAPABILITIES),
+                f"{len(R.CAPABILITIES)} capabilities, {len(R.ALLOWANCES)} allowances")
 
         s.section("a platform role alone carries no Command Center capability")
         for role in ("staff", "admin"):
