@@ -321,7 +321,23 @@ def deliver_outbound(limit: int | None = None) -> dict[str, Any]:
 
 
 def backlog() -> dict[str, Any]:
-    """What is waiting, for `/admin/health/full` and the alert on queue depth."""
+    """What is waiting on the email queue. **Nothing calls this.**
+
+    It said "for `/admin/health/full` and the alert on queue depth" from the
+    day it was written. There has never been an `/admin/health/full` route and
+    there is no alert, so the sentence described an intention, not a caller —
+    which is how it went years without anyone noticing the queue was not being
+    drained at all.
+
+    The real consumer is `operations/messaging.py`, and it deliberately does
+    **not** call this: it reports three queues through one `_shape()`, and
+    email is one of three symmetric cases. This returns only email's numbers,
+    under different key names (`queued` / `oldest_queued_seconds` against that
+    module's `waiting` / `oldest_waiting_seconds`), and has no `sent` count —
+    so delegating to it would make email the odd one of the three and buy
+    nothing. Kept, uncalled, rather than deleted in a hardening pass; deleting
+    it is a reasonable change and nothing depends on it.
+    """
     if not claim_supported():
         row = fetch_all(
             "SELECT count(*) FILTER (WHERE status = 'queued') AS queued, "
