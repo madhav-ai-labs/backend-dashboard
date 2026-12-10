@@ -320,7 +320,8 @@ def database_sections(r: Report) -> None:
     from Backend.auth.context import reset_context, set_context
     from Backend.authz.guard import AccessDenied
     from Backend.authz.principal import clear_cache
-    from Backend.client_comms import channels, clients, consent, events, orchestrator
+    from Backend.client_comms import (catalog, channels, clients, consent, events,
+                                      orchestrator)
     from Backend.client_comms.channels.base import Receipt
     from Backend.db import db_cursor, fetch_all, fetch_one
     from Backend.messaging import outbox as mailer
@@ -517,6 +518,145 @@ def database_sections(r: Report) -> None:
             twice = events.cancel(cur, event_uid=held["uid"], actor=None)
         r.check("cancelling an already-cancelled event reports it rather than lying",
                 twice.get("cancelled") is False, twice)
+
+        # -----------------------------------------------------------
+        # The founder's scenario in its unhappy form: the date was a typo.
+        # Before 9 Dec 2026 both events dispatched and the client was told a
+        # date that was never real, then told it had moved. `events.supersede`
+        # existed for this and had no callers.
+        r.section("[9c] A correction inside the hold retracts the wrong date")
+        with db_cursor(commit=True) as cur:
+            typo = events.emit(cur, event_type="hearing.date_set", matter=matter_a,
+                               actor=fx.principal(owner_a, firm_a),
+                               payload={"case_ref": "FX/9c", "hearing_date": "2027-04-18"})
+        r.check("the mistyped date is held", typo and typo["state"] == "pending",
+                typo and typo["state"])
+        with db_cursor(commit=True) as cur:
+            fixed = events.emit(cur, event_type="hearing.date_changed", matter=matter_a,
+                                actor=fx.principal(owner_a, firm_a),
+                                payload={"case_ref": "FX/9c", "hearing_date": "2027-04-19",
+                                         "previous_date": "2027-04-18"})
+        r.check("the correction retracts the one it replaces",
+                fixed and fixed.get("superseded") == [typo["id"]],
+                fixed and fixed.get("superseded"))
+        states = {int(row["id"]): row["state"] for row in fetch_all(
+            "SELECT id, state FROM notification_events WHERE id = ANY(%s)",
+            [[typo["id"], fixed["id"]]])}
+        r.check("the wrong date is superseded and the right one still holds",
+                states.get(typo["id"]) == "superseded"
+                and states.get(fixed["id"]) == "pending", states)
+        r.check("and the correction records which event it corrects",
+                fixed.get("corrects_event_id") == typo["id"], fixed.get("corrects_event_id"))
+        orchestrator.dispatch_due()
+        r.check("the dispatcher makes no delivery for the retracted event",
+                int(fetch_one("SELECT count(*) AS n FROM notification_deliveries "
+                              "WHERE event_id = %s", [typo["id"]])["n"]) == 0)
+        r.check("and the correction is still held, so the hold delays it, not the sweep",
+                fetch_one("SELECT state FROM notification_events WHERE id = %s",
+                          [fixed["id"]])["state"] == "pending")
+
+        # A message already sent stays sent. The client was told; rewriting
+        # that record would make the history a lie, so the sweep is confined to
+        # states that have not gone out.
+        with db_cursor(commit=True) as cur:
+            sent = events.emit(cur, event_type="hearing.date_changed", matter=matter_a,
+                               actor=fx.principal(owner_a, firm_a),
+                               payload={"case_ref": "FX/9c", "hearing_date": "2027-04-22",
+                                        "previous_date": "2027-04-19"}, send_now=True)
+        r.check("sending now retracts the correction that was still held",
+                sent and sent.get("superseded") == [fixed["id"]],
+                sent and sent.get("superseded"))
+        orchestrator.dispatch_due()
+        r.check("...and it dispatches, with a delivery of its own",
+                fetch_one("SELECT state FROM notification_events WHERE id = %s",
+                          [sent["id"]])["state"] == "dispatched"
+                and int(fetch_one("SELECT count(*) AS n FROM notification_deliveries "
+                                  "WHERE event_id = %s", [sent["id"]])["n"]) >= 1)
+        with db_cursor(commit=True) as cur:
+            later = events.emit(cur, event_type="hearing.date_changed", matter=matter_a,
+                                actor=fx.principal(owner_a, firm_a),
+                                payload={"case_ref": "FX/9c", "hearing_date": "2027-04-25",
+                                         "previous_date": "2027-04-22"})
+        r.check("a later correction does not retract an already-dispatched message",
+                later and later.get("superseded") == []
+                and fetch_one("SELECT state FROM notification_events WHERE id = %s",
+                              [sent["id"]])["state"] == "dispatched",
+                later and later.get("superseded"))
+
+        # Re-saving the same thing is not a new statement, so it must not
+        # retract anything -- `emit` returns None on the ON CONFLICT path.
+        with db_cursor(commit=True) as cur:
+            again = events.emit(cur, event_type="hearing.date_changed", matter=matter_a,
+                                actor=fx.principal(owner_a, firm_a),
+                                payload={"case_ref": "FX/9c", "hearing_date": "2027-04-25",
+                                         "previous_date": "2027-04-22"})
+        r.check("re-emitting an identical event is idempotent and retracts nothing",
+                again is None and fetch_one(
+                    "SELECT state FROM notification_events WHERE id = %s",
+                    [later["id"]])["state"] == "pending", again)
+
+        # A reminder is about a date the client already has. If it shared the
+        # hearing_date subject, a routine reminder would silently retract a
+        # pending change to that very date.
+        with db_cursor(commit=True) as cur:
+            remind = events.emit(cur, event_type="hearing.reminder", matter=matter_a,
+                                 actor=fx.principal(owner_a, firm_a),
+                                 payload={"case_ref": "FX/9c", "hearing_date": "2027-04-25"})
+        r.check("a reminder does not retract a pending date change",
+                remind and remind.get("superseded") == []
+                and fetch_one("SELECT state FROM notification_events WHERE id = %s",
+                              [later["id"]])["state"] == "pending",
+                remind and remind.get("superseded"))
+        r.check("and a date change does not retract a pending reminder",
+                remind["state"] == "pending"
+                and catalog.types_for_subject(catalog.SUBJECT_HEARING_REMINDER)
+                == ("hearing.reminder",))
+
+        # ⚠️ The hazard the first version of this sweep walked straight into: a
+        # `confirm` event waits on a lawyer and may never be sent at all, so if
+        # it retracted a held message and was then never confirmed, the client
+        # would be told *nothing*. Caught by `client-comms-check.mjs` against
+        # the real seed, which is why this pair of assertions exists.
+        with db_cursor(commit=True) as cur:
+            standing = events.emit(cur, event_type="hearing.date_changed", matter=matter_a,
+                                   actor=fx.principal(owner_a, firm_a),
+                                   payload={"case_ref": "FX/9d", "hearing_date": "2027-06-01",
+                                            "previous_date": "2027-04-30"})
+        with db_cursor(commit=True) as cur:
+            pending_confirm = events.emit(
+                cur, event_type="hearing.cancelled", matter=matter_a,
+                actor=fx.principal(owner_a, firm_a),
+                payload={"case_ref": "FX/9d", "previous_date": "2027-06-01"})
+        r.check("a cancellation awaiting a lawyer retracts nothing by merely existing",
+                pending_confirm and pending_confirm["state"] == "awaiting_approval"
+                and pending_confirm.get("superseded") == []
+                and fetch_one("SELECT state FROM notification_events WHERE id = %s",
+                              [standing["id"]])["state"] == "pending",
+                pending_confirm and pending_confirm.get("superseded"))
+        with db_cursor(commit=True) as cur:
+            approved = events.approve(cur, event_uid=pending_confirm["uid"],
+                                      actor=fx.principal(owner_a, firm_a))
+        r.check("...and retracts it the moment the lawyer confirms it goes",
+                approved.get("approved") is True
+                and approved.get("superseded") == [standing["id"]]
+                and fetch_one("SELECT state FROM notification_events WHERE id = %s",
+                              [standing["id"]])["state"] == "superseded",
+                approved)
+
+        # Scoped to the matter: firm A's other matters, and firm B's, are not
+        # touched by a correction here.
+        with db_cursor(commit=True) as cur:
+            other = events.emit(cur, event_type="hearing.date_set", matter=matter_b,
+                                actor=fx.principal(owner_b, firm_b),
+                                payload={"case_ref": "FXB/9c", "hearing_date": "2027-05-05"})
+        with db_cursor(commit=True) as cur:
+            events.emit(cur, event_type="hearing.date_changed", matter=matter_a,
+                        actor=fx.principal(owner_a, firm_a),
+                        payload={"case_ref": "FX/9c", "hearing_date": "2027-04-30",
+                                 "previous_date": "2027-04-25"})
+        r.check("a correction on one matter leaves another workspace's event held",
+                other and fetch_one("SELECT state FROM notification_events WHERE id = %s",
+                                    [other["id"]])["state"] == "pending")
 
         # -----------------------------------------------------------
         r.section("[10] Consent withdrawn mid-hold stops the send")
