@@ -81,6 +81,24 @@
    "location": "Build machine.",
    "trains_on_data": "Not applicable.",
    "due_diligence": "None."
+  },
+  {
+   "name": "Google Sign-In (OIDC, none configured)",
+   "configured_by": "GOOGLE_OAUTH_CLIENT_ID, GOOGLE_OAUTH_CLIENT_SECRET",
+   "default": "off: both are empty, so GET /auth/oauth/google/start refuses provider_not_configured and the button on the sign-in screen stays disabled. Nothing is sent to Google until they are set.",
+   "receives": "Nothing today. Once configured: only what an OAuth authorization code exchange requires — the client id and secret, the authorization code and the PKCE verifier, sent server-to-server to accounts.google.com. The person's browser is redirected there and Google learns, as it would for any sign-in, that this application asked it to identify them. This code sends Google no matter, document, draft, judgment, client detail or search; it reads back only the account's email address, whether Google considers that address verified, and a stable subject id kept as the link (app_user_identities). No Google token is stored or placed in web storage — the session stays this application's own httpOnly cookie.",
+   "location": "Google LLC, United States, with global infrastructure.",
+   "trains_on_data": "Not applicable to the sign-in exchange: no user content is sent. Google's own handling of the account it authenticates is governed by its terms with that account holder, not by this application.",
+   "due_diligence": "UNASSIGNED. Must be reviewed and recorded here before either credential is set."
+  },
+  {
+   "name": "Apple Sign-In (none configured)",
+   "configured_by": "APPLE_OAUTH_SERVICE_ID, APPLE_OAUTH_TEAM_ID, APPLE_OAUTH_KEY_ID, APPLE_OAUTH_PRIVATE_KEY",
+   "default": "off, and on this deployment it cannot be turned on: the 'cryptography' package needed to sign Apple's client secret is not installed, so GET /auth/oauth/apple/start refuses provider_unavailable and names the dependency. With that package present but the four values empty it refuses provider_not_configured instead. Either way the button on the sign-in screen stays disabled and nothing is sent to Apple.",
+   "receives": "Nothing today. Once configured: only what the authorization code exchange requires — the service id, a client secret this code signs itself (an ES256 JWT that expires and is re-signed), the authorization code and the PKCE verifier, sent server-to-server to appleid.apple.com. The person's browser is redirected there and Apple learns that this application asked it to identify them. This code sends Apple no matter, document, draft, judgment, client detail or search; it reads back the account's email address (which may be Apple's private relay address), whether Apple considers it verified, and a stable subject id kept as the link. Apple sends a name only on the first authorization, so it is persisted then or not at all. No Apple token is stored or placed in web storage.",
+   "location": "Apple Inc., United States, with global infrastructure.",
+   "trains_on_data": "Not applicable to the sign-in exchange: no user content is sent.",
+   "due_diligence": "UNASSIGNED. Needs a paid Apple Developer account, and the private key is a credential to be held like any other. Review and record here before the four values are set."
   }
  ]
 }
