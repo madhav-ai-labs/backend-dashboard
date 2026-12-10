@@ -93,9 +93,6 @@ class Decision:
     #: True when a lawyer must press send rather than the hold expiring into one.
     needs_confirmation: bool = False
 
-    def explain(self) -> str | None:
-        return SUPPRESSION.get(self.reason or "", None)
-
 
 def org_policy(org_id: int) -> dict[str, Any]:
     """The workspace's active policy, merged onto the defaults."""
