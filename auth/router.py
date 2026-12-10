@@ -14,16 +14,17 @@ import re
 from typing import Any, Dict, Optional
 
 from fastapi import APIRouter, Body, HTTPException, Request, Response
+from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, Field, field_validator
 
 from Backend.account import deletion as account_deletion
-from Backend.auth import challenge, credentials, email_verification, sessions, throttle
+from Backend.auth import challenge, credentials, email_verification, oauth, sessions, throttle
 from Backend.auth.context import current_context_or_none
 from Backend.auth.credentials import CredentialError
 from Backend.auth.middleware import request_meta
 from Backend.authz.principal import CONTEXT_COOKIE, ensure_personal_context
 from Backend.config import get_settings
-from Backend.db import as_jsonb, execute, fetch_one
+from Backend.db import as_jsonb, db_cursor, execute, fetch_one
 from Backend.auth import events as auth_events
 from Backend.policies import service as policies
 from Backend.security.request_context import get_request_id
@@ -488,3 +489,209 @@ def session():
         # Whether the address is confirmed, and whether the account is waiting on it.
         **email_verification.status(int(ctx["user_id"])),
     }
+
+# ── Social sign-in (Google / Apple) ──────────────────────────────────────────
+#
+# Added 10 Dec 2026 for LOGIN_SOCIAL_AUTH_HANDOFF.md. The mechanics are in
+# `auth/oauth.py`; what lives here is the HTTP shape and the one thing that
+# matters most — a successful callback ends in `_issue_session`, the *same*
+# function the password path uses, so there is one session mechanism in this
+# product and not two.
+#
+# These need no middleware change: `EXEMPT_PREFIXES` in auth/middleware.py
+# already contains "/auth/", which it must, since nobody is signed in yet.
+
+
+def _oauth_failure(reason: str, next_path: str) -> RedirectResponse:
+    """Send the browser back to the sign-in screen with a reason it can show.
+
+    A refusal is not rendered as JSON: the person is in a browser mid-redirect,
+    and a raw error body would be a dead end. The code travels as a query
+    parameter and the sign-in screen turns it into a sentence; nothing from the
+    provider is passed through, only our own codes.
+    """
+    target = safe_app_path(next_path)
+    sep = "&" if "?" in target else "?"
+    return RedirectResponse(
+        url=f"{get_settings().app_base_url.rstrip('/')}{target}{sep}oauth_error={reason}",
+        status_code=303,
+    )
+
+
+def safe_app_path(path: str) -> str:
+    """A same-origin app path, or the sign-in screen.
+
+    The frontend has `safeNext` for this; the callback needs the same guarantee
+    on the server side, because `next` has travelled through a signed cookie
+    and back and must never be able to become an absolute URL to somewhere else.
+    """
+    candidate = (path or "").strip()
+    if not candidate.startswith("/") or candidate.startswith("//"):
+        return "/login"
+    if "\\" in candidate or "\n" in candidate or "\r" in candidate:
+        return "/login"
+    return candidate
+
+
+@router.get("/oauth/providers")
+def oauth_providers() -> Dict[str, Any]:
+    """Which social providers can actually be used on this deployment.
+
+    The sign-in screen asks this rather than hard-coding two buttons, so a
+    provider lights up when its credentials are set with no frontend change,
+    and a provider that cannot work says why in words the screen shows.
+    """
+    return {"providers": oauth.all_provider_states()}
+
+
+@router.get("/oauth/{provider}/start")
+def oauth_start(provider: str, response: Response, next: str = "/") -> Any:
+    """Begin a social sign-in: set the signed state cookie, redirect out."""
+    try:
+        url, state_cookie = oauth.begin(provider, next_path=safe_app_path(next))
+    except oauth.OAuthError as exc:
+        raise HTTPException(status_code=exc.status, detail={"code": exc.code, "message": exc.message})
+    redirect = RedirectResponse(url=url, status_code=303)
+    s = get_settings()
+    # httpOnly: the verifier inside is not the browser's business. Lax, because
+    # the provider sends the browser back by a top-level GET (Google) or a
+    # form POST (Apple) -- and a POST from another site does NOT carry a Lax
+    # cookie, which is why Apple's callback reads it from the body instead.
+    redirect.set_cookie(
+        oauth.STATE_COOKIE, state_cookie,
+        httponly=True, secure=s.session_cookie_secure, samesite="lax",
+        max_age=oauth.STATE_TTL_SECONDS, path=oauth.STATE_COOKIE_PATH,
+    )
+    return redirect
+
+
+@router.get("/oauth/{provider}/callback")
+async def oauth_callback_get(provider: str, request: Request, response: Response) -> Any:
+    """Google's callback: a top-level GET carrying `code` and `state`."""
+    return await _oauth_callback(
+        provider, request, response,
+        code=request.query_params.get("code") or "",
+        state=request.query_params.get("state") or "",
+        error=request.query_params.get("error") or "",
+    )
+
+
+@router.post("/oauth/{provider}/callback")
+async def oauth_callback_post(provider: str, request: Request, response: Response) -> Any:
+    """Apple's callback: `response_mode=form_post`, so the values arrive in a form body.
+
+    ⚠️ A cross-site POST does **not** carry a `SameSite=Lax` cookie, which is
+    why this is a real difference and not a tidier spelling of the GET. The
+    state cookie is therefore unavailable here, and `_oauth_callback` falls
+    back to the `state` the provider echoes. Two routes rather than one
+    `api_route` with both methods, because that generates one OpenAPI operation
+    id for both and FastAPI warns about the collision — and this project's rule
+    is to read `app.openapi()` before writing a reader, so the document is kept
+    clean.
+    """
+    form = await request.form()
+    return await _oauth_callback(
+        provider, request, response,
+        code=str(form.get("code") or ""),
+        state=str(form.get("state") or ""),
+        error=str(form.get("error") or ""),
+    )
+
+
+async def _oauth_callback(provider: str, request: Request, response: Response, *,
+                          code: str, state: str, error: str) -> Any:
+    """Finish a social sign-in.
+
+    Every refusal redirects to the sign-in screen with one of our own codes;
+    none of the provider's text is forwarded.
+    """
+
+    cookie = request.cookies.get(oauth.STATE_COOKIE)
+    # Read `next` only from the signed cookie, never from the query string: the
+    # provider controls what it sends back, the cookie is ours.
+    next_path = "/login"
+    try:
+        if error:
+            # The person declined at the provider, or the provider refused. Not
+            # an error of ours; say so plainly and send them back.
+            raise oauth.OAuthError("declined", "Sign-in was not completed.")
+        verified = oauth.consume_state(cookie, state, provider)
+        next_path = verified["next"]
+        claims = oauth.exchange(provider, code, verified["verifier"])
+        outcome = oauth.resolve(provider, claims)
+
+        if outcome["action"] == "register":
+            user = _register_via_provider(provider, claims)
+        else:
+            user = fetch_one(
+                "SELECT id, user_uid::text AS user_uid, email, full_name, status FROM app_users "
+                "WHERE id = %s", [int(outcome["user_id"])])
+            if not user:
+                raise oauth.OAuthError("exchange_failed", "That account could not be opened.")
+            user["organization_id"] = ensure_personal_context(int(user["id"]))
+
+        if user.get("status") == "deleted":
+            # A closing account is not signed in by a social button: the restore
+            # path is deliberately the password screen's, which can prove intent.
+            raise oauth.OAuthError("account_closing",
+                                   "That account is scheduled for deletion.")
+
+        result = _issue_session(request, response, user)
+        auth_events.record(f"auth.oauth.{provider}", user_id=int(user["id"]),
+                           organization_id=int(user["organization_id"]))
+        redirect = RedirectResponse(
+            url=f"{get_settings().app_base_url.rstrip('/')}{safe_app_path(next_path)}",
+            status_code=303)
+        # The session cookie was set on `response`, which this redirect replaces
+        # -- carry the headers over or the person arrives signed out.
+        for key, value in response.raw_headers:
+            if key.decode().lower() == "set-cookie":
+                redirect.raw_headers.append((key, value))
+        redirect.delete_cookie(oauth.STATE_COOKIE, path=oauth.STATE_COOKIE_PATH)
+        _ = result
+        return redirect
+    except oauth.OAuthError as exc:
+        failure = _oauth_failure(exc.code, next_path)
+        failure.delete_cookie(oauth.STATE_COOKIE, path=oauth.STATE_COOKIE_PATH)
+        return failure
+
+
+def _register_via_provider(provider: str, claims: Dict[str, Any]) -> Dict[str, Any]:
+    """Create an account for a provider identity nobody here has yet.
+
+    Mirrors `register` exactly but for two differences, each deliberate:
+    `auth_provider` records the provider rather than 'password', and the
+    address is marked **confirmed** without a code being sent -- because the
+    provider has already asserted `email_verified`, which `oauth.resolve` has
+    checked, and mailing a code to an address Google just proved would be
+    theatre. No password is set: this account signs in by its provider until
+    somebody sets one through the ordinary account screens.
+    """
+    if not get_settings().allow_registration:
+        raise oauth.OAuthError("registration_closed",
+                               "New accounts are not being created on this deployment.",
+                               status=403)
+    email = str(claims.get("email") or "").strip().lower()
+    full_name = str(claims.get("name") or "").strip() or email.split("@")[0]
+    rows = execute(
+        """
+        INSERT INTO app_users(email, full_name, auth_provider, auth_provider_uid, status, metadata)
+        VALUES (%s, %s, %s, %s, 'active', %s)
+        RETURNING id, user_uid::text AS user_uid, email, full_name, status
+        """,
+        [email, full_name, provider, str(claims["sub"]),
+         as_jsonb({"source": f"oauth:{provider}"})],
+        returning=True,
+    )
+    user = rows[0]
+    user["organization_id"] = ensure_personal_context(int(user["id"]), display_name=full_name)
+    # commit=True is load-bearing: db_cursor defaults to NOT committing, so
+    # without it the address would be left unconfirmed and this account could
+    # not sign in at all.
+    with db_cursor(commit=True) as cur:
+        email_verification.mark_verified(cur, int(user["id"]), email, via=f"oauth:{provider}",
+                                         organization_id=int(user["organization_id"]))
+    oauth.link(int(user["id"]), provider, str(claims["sub"]), email, True)
+    auth_events.record("auth.register", user_id=int(user["id"]),
+                       organization_id=int(user["organization_id"]))
+    return user
