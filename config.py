@@ -63,6 +63,34 @@ class Settings(BaseSettings):
     # AUTH_DISABLED is true: there is no sign-in to hold at the door.
     email_verification_required: bool = Field(default=True, alias="EMAIL_VERIFICATION_REQUIRED")
 
+    # Social sign-in (auth/oauth.py). Empty by default, and empty means OFF:
+    # `/auth/oauth/{provider}/start` refuses `provider_not_configured` and the
+    # sign-in screen keeps that provider's button disabled, because it asks
+    # `GET /auth/oauth/providers` rather than assuming. Nothing is sent to
+    # either provider until these are set. Both are recorded processors
+    # (compliance/processors.json) — setting a credential here is turning on a
+    # processor, and the review belongs there first.
+    #
+    # A REDIRECT flow is used, not a provider SDK: a full-page navigation out
+    # and a server-side callback. That is why `next.config.ts`'s static CSP
+    # needs no change — no third-party script, no iframe, no cross-origin
+    # fetch. Do not swap in a button widget without revisiting the CSP.
+    google_oauth_client_id: str = Field(default="", alias="GOOGLE_OAUTH_CLIENT_ID")
+    google_oauth_client_secret: str = Field(default="", alias="GOOGLE_OAUTH_CLIENT_SECRET")
+    # Apple's "client secret" is not a secret it gives you: it is a JWT this
+    # code signs with the private key below (ES256, team id + key id in the
+    # header) and it EXPIRES, so it is re-signed per exchange rather than
+    # stored. The service id is the OAuth client id. Needs a paid developer
+    # account; `cryptography` is not installed, so Apple stays unconfigured
+    # until it is (auth/oauth.py reports that by name).
+    apple_oauth_service_id: str = Field(default="", alias="APPLE_OAUTH_SERVICE_ID")
+    apple_oauth_team_id: str = Field(default="", alias="APPLE_OAUTH_TEAM_ID")
+    apple_oauth_key_id: str = Field(default="", alias="APPLE_OAUTH_KEY_ID")
+    apple_oauth_private_key: str = Field(default="", alias="APPLE_OAUTH_PRIVATE_KEY")
+    # Where the provider sends the browser back. Must match the redirect URI
+    # registered with the provider exactly, including scheme, host and port.
+    oauth_redirect_base: str = Field(default="http://localhost:8000", alias="OAUTH_REDIRECT_BASE")
+
     # Authorization. Comma-separated emails of the Madhav.ai team (platform
     # staff: global corpus review, platform settings). Bootstrapped at startup.
     platform_staff_emails: str = Field(default="", alias="PLATFORM_STAFF_EMAILS")
