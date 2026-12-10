@@ -318,38 +318,3 @@ def deliver_outbound(limit: int | None = None) -> dict[str, Any]:
         # Not a failure: SMTP is deliberately unset on a laptop and in the suites.
         return {"skipped": "smtp_not_configured"}
     return out
-
-
-def backlog() -> dict[str, Any]:
-    """What is waiting on the email queue. **Nothing calls this.**
-
-    It said "for `/admin/health/full` and the alert on queue depth" from the
-    day it was written. There has never been an `/admin/health/full` route and
-    there is no alert, so the sentence described an intention, not a caller —
-    which is how it went years without anyone noticing the queue was not being
-    drained at all.
-
-    The real consumer is `operations/messaging.py`, and it deliberately does
-    **not** call this: it reports three queues through one `_shape()`, and
-    email is one of three symmetric cases. This returns only email's numbers,
-    under different key names (`queued` / `oldest_queued_seconds` against that
-    module's `waiting` / `oldest_waiting_seconds`), and has no `sent` count —
-    so delegating to it would make email the odd one of the three and buy
-    nothing. Kept, uncalled, rather than deleted in a hardening pass; deleting
-    it is a reasonable change and nothing depends on it.
-    """
-    if not claim_supported():
-        row = fetch_all(
-            "SELECT count(*) FILTER (WHERE status = 'queued') AS queued, "
-            "count(*) FILTER (WHERE status = 'failed') AS failed FROM outbound_messages")
-        return {**(row[0] if row else {}), "configured": smtp_configured()}
-    row = fetch_all(
-        """
-        SELECT count(*) FILTER (WHERE status = 'queued') AS queued,
-               count(*) FILTER (WHERE status = 'queued' AND available_at <= NOW()) AS due,
-               count(*) FILTER (WHERE status = 'failed') AS failed,
-               EXTRACT(EPOCH FROM (NOW() - min(created_at) FILTER (WHERE status = 'queued')))::bigint
-                   AS oldest_queued_seconds
-          FROM outbound_messages
-        """)
-    return {**(row[0] if row else {}), "configured": smtp_configured()}
