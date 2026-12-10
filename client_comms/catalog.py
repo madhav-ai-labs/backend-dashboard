@@ -53,6 +53,22 @@ CONFIRM = "confirm"
 #: Slot types `render.py` knows how to format and validate.
 SLOT_TYPES: tuple[str, ...] = ("date", "text", "case_ref", "court", "reason")
 
+#: The fact an event states. Two events with the same subject on the same
+#: matter are two statements about one thing, and only the newest is true, so
+#: emitting the second supersedes a first that has not gone out yet
+#: (`events.supersede_earlier`).
+#:
+#: `hearing_date` deliberately includes a **cancellation**: telling a client
+#: "listed for the 18th" and then "the listing is cancelled" is the same
+#: two-message problem as a corrected date. `hearing_reminder` is deliberately
+#: *separate* — a reminder is about a date the client already has, and putting
+#: it in the group above would let a routine reminder silently retract a
+#: pending change to that date.
+SUBJECT_HEARING_DATE = "hearing_date"
+SUBJECT_HEARING_REMINDER = "hearing_reminder"
+SUBJECT_DEADLINE = "deadline"
+SUBJECTS: tuple[str, ...] = (SUBJECT_HEARING_DATE, SUBJECT_HEARING_REMINDER, SUBJECT_DEADLINE)
+
 
 @dataclass(frozen=True)
 class Slot:
@@ -81,6 +97,10 @@ class EventType:
     template_key: str
     template_version: int
     slots: tuple[Slot, ...]
+    #: Which fact this event states. A member of `SUBJECTS`. Required, so that
+    #: a new event type cannot quietly opt out of the supersede guard — adding
+    #: one without a subject fails at import.
+    subject: str
     #: The highest matter classification this may ever be sent about, as a
     #: floor under the organization's own ceiling. A firm may be stricter than
     #: this; it may not be looser.
@@ -110,6 +130,8 @@ def _register(event: EventType) -> EventType:
     for channel in event.client_channels:
         if channel not in CHANNELS:
             raise ValueError(f"{event.key}: unknown channel {channel!r}")
+    if event.subject not in SUBJECTS:
+        raise ValueError(f"{event.key}: unknown subject {event.subject!r}")
     REGISTRY[event.key] = event
     return event
 
@@ -127,6 +149,7 @@ HEARING_DATE_SET = _register(EventType(
     dispatch=AUTO,
     template_key="hearing_date_set",
     template_version=1,
+    subject=SUBJECT_HEARING_DATE,
     slots=(_CASE_REF, _DATE, _COURT),
     describe="The matter has been listed for a date.",
     reminder_offsets=(24 * 60, 3 * 24 * 60),
@@ -141,6 +164,7 @@ HEARING_DATE_CHANGED = _register(EventType(
     dispatch=AUTO,
     template_key="hearing_date_changed",
     template_version=1,
+    subject=SUBJECT_HEARING_DATE,
     # `previous_date` is what makes this readable: "moved from X to Y" is the
     # sentence a client needs, and without the old date it reads as a new
     # listing they have already been told about.
@@ -158,6 +182,7 @@ HEARING_ADJOURNED = _register(EventType(
     dispatch=AUTO,
     template_key="hearing_adjourned",
     template_version=1,
+    subject=SUBJECT_HEARING_DATE,
     slots=(_CASE_REF, _DATE, Slot("previous_date", "date", required=False),
            Slot("adjournment_reason", "reason", required=False, max_chars=140), _COURT),
     describe="The hearing did not proceed and a new date was given.",
@@ -175,6 +200,7 @@ HEARING_CANCELLED = _register(EventType(
     dispatch=CONFIRM,
     template_key="hearing_cancelled",
     template_version=1,
+    subject=SUBJECT_HEARING_DATE,
     slots=(_CASE_REF, Slot("previous_date", "date"), _COURT),
     describe="A listing has been cancelled. Always needs confirmation.",
 ))
@@ -188,6 +214,7 @@ HEARING_REMINDER = _register(EventType(
     dispatch=AUTO,
     template_key="hearing_reminder",
     template_version=1,
+    subject=SUBJECT_HEARING_REMINDER,
     slots=(_CASE_REF, _DATE, _COURT),
     describe="A reminder before a date the client already knows about.",
 ))
@@ -207,6 +234,7 @@ DEADLINE_CRITICAL = _register(EventType(
     dispatch=CONFIRM,
     template_key="deadline_critical",
     template_version=1,
+    subject=SUBJECT_DEADLINE,
     slots=(_CASE_REF, Slot("due_date", "date"), Slot("what", "text", max_chars=120)),
     describe="A filing or limitation date. Always needs confirmation.",
 ))
@@ -249,9 +277,13 @@ def validate_payload(event_type: str, payload: dict[str, Any]) -> dict[str, Any]
     return out
 
 
-def client_facing(event_type: str) -> bool:
-    """Whether this event has anything to say to a client at all."""
-    return bool(get(event_type).client_channels)
+def types_for_subject(subject: str) -> tuple[str, ...]:
+    """Every event type that states this subject, sorted for a stable query.
+
+    Derived from `REGISTRY` rather than listed separately, so a new event type
+    joins the supersede guard by declaring its subject and nothing else.
+    """
+    return tuple(sorted(e.key for e in REGISTRY.values() if e.subject == subject))
 
 
 def needs_confirmation(event_type: str) -> bool:
@@ -264,6 +296,7 @@ def describe_all() -> list[dict[str, Any]]:
         {
             "event_type": e.key,
             "category": e.category,
+            "subject": e.subject,
             "priority": e.priority,
             "client_channels": list(e.client_channels),
             "dispatch": e.dispatch,
