@@ -9,18 +9,17 @@ Three queues carry everything this product sends, and until this module existed
 | client updates | `notification_deliveries` | `client_deliveries` (maintenance) |
 | webhooks | `webhook_deliveries` | `webhook_delivery` (maintenance) |
 
-`messaging/outbox.py::backlog()` has said *"for `/admin/health/full` and the
-alert on queue depth"* since it was written. There is no `/admin/health/full`
-and there is no alert: the function had — and still has — **zero callers**,
-which is how the email queue went the whole life of the feature without anyone
-noticing nothing on the clock was draining it.
+`messaging/outbox.py` used to carry a `backlog()` that promised *"for
+`/admin/health/full` and the alert on queue depth"*. There was never an
+`/admin/health/full` and never an alert, so the function had **zero callers**
+for its whole life — which is how the email queue went the whole life of the
+feature without anyone noticing nothing on the clock was draining it. It was
+deleted on 9 Dec 2026; this module is what looks at the queues now.
 
-This module is what finally looks at the queues, but it deliberately does not
-call `backlog()`: it reports three queues through one `_shape()`, and that
-function answers for email alone, under different key names and with no `sent`
-count. Delegating to it would make email the odd one of the three. So the two
-overlap on email's depth and age by design, and `backlog()`'s own docstring now
-says it is uncalled rather than naming a route that never existed.
+It answers for all three through one `_shape()` rather than delegating per
+queue, which is the point: email is one of three symmetric cases, and a
+per-queue helper answering under its own key names would make email the odd
+one out.
 
 ## Age is the signal, not depth
 
