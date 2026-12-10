@@ -63,6 +63,11 @@ def emit(cur, *, event_type: str, matter, actor=None, payload: dict[str, Any],
     `blocked` when the payload is incomplete, so the lawyer can see *why*
     nothing will be sent rather than wondering whether it worked.
 
+    The returned row carries two extra keys the table does not hold:
+    `superseded`, the ids of still-held events this one retracted (see
+    `supersede_earlier`), and `corrects_event_id`, set to the newest of them
+    when the caller did not name one itself.
+
     Raises `ValueError` only for a programming mistake: an unknown event type.
     """
     event = catalog.get(event_type)
@@ -108,7 +113,38 @@ def emit(cur, *, event_type: str, matter, actor=None, payload: dict[str, Any],
          corrects_event_id, key],
     )
     row = cur.fetchone()
-    return dict(row) if row else None
+    if not row:
+        # `ON CONFLICT DO NOTHING` fired: this exact event already exists, so
+        # nothing new has been said. Superseding here would let saving the same
+        # date twice retract a legitimately pending update.
+        return None
+
+    out = dict(row)
+    # Now that a genuinely new statement is on record, retract the earlier ones
+    # it makes untrue. Done after the insert so the sweep can exclude this row
+    # by id, and in the caller's transaction so the retraction and the new
+    # event commit together — a dispatcher can never see one without the other.
+    #
+    # ⚠️ Only a `pending` event retracts anything, and the reason is the whole
+    # safety of this: an `awaiting_approval` event **may never be sent at all**
+    # (`hearing.cancelled` is `CONFIRM` and waits on a lawyer). If it retracted
+    # the held message it supersedes and the lawyer then never confirmed it, the
+    # client would be told *nothing* — strictly worse than the two messages this
+    # sweep exists to prevent. `blocked` is excluded for the same reason: it is
+    # not going anywhere either. The retraction for a confirm-event happens in
+    # `approve()`, at the moment it actually becomes a message.
+    out["superseded"] = []
+    if out["state"] != "pending":
+        return out
+
+    retracted = supersede_earlier(cur, org_id=org_id, matter_id=matter_id,
+                                  subject=event.subject, newer_id=int(out["id"]))
+    if retracted and corrects_event_id is None:
+        cur.execute("UPDATE notification_events SET corrects_event_id = %s WHERE id = %s",
+                    [retracted[0], int(out["id"])])
+        out["corrects_event_id"] = retracted[0]
+    out["superseded"] = retracted
+    return out
 
 
 def _classification_of(matter) -> str:
@@ -201,26 +237,68 @@ def approve(cur, *, event_uid: str, actor=None) -> dict[str, Any]:
            SET state = 'pending', send_after = NOW(), approved_at = NOW(),
                approved_by_user_id = %s, version = version + 1
          WHERE event_uid = %s AND state = 'awaiting_approval'
-        RETURNING id, version
+        RETURNING id, version, organization_id, matter_id, event_type
         """,
         [getattr(actor, "user_id", None), event_uid],
     )
     row = cur.fetchone()
     if not row:
         return {"approved": False, "reason": "not_awaiting_approval"}
-    return {"approved": True, "version": int(row["version"])}
+
+    # Only now is this a message. `emit` deliberately retracts nothing for an
+    # event awaiting a decision, because one that is never confirmed would have
+    # silenced a held message for no reason — so the sweep belongs here, where a
+    # human has just decided it goes. A cancellation the lawyer confirms must
+    # retract the listing the client has not been told about yet.
+    retracted = supersede_earlier(
+        cur, org_id=int(row["organization_id"]),
+        matter_id=int(row["matter_id"]) if row["matter_id"] is not None else None,
+        subject=catalog.get(str(row["event_type"])).subject, newer_id=int(row["id"]))
+    return {"approved": True, "version": int(row["version"]), "superseded": retracted}
 
 
-def supersede(cur, *, event_id: int) -> None:
-    """Mark an earlier event replaced, when a correction takes its place.
+def supersede_earlier(cur, *, org_id: int, matter_id: int | None, subject: str,
+                      newer_id: int) -> list[int]:
+    """Retract still-held events that a newer one has made untrue.
 
-    Only touches rows that have not gone out. A message already sent stays
-    sent: the client was told the first date, and rewriting that record would
-    make the history a lie. `corrects_event_id` on the new event is what links
-    them.
+    The case this exists for: a lawyer types the wrong hearing date, the event
+    goes into its hold, and the lawyer corrects it a minute later. Without this
+    sweep both events dispatch — the client is told a date that was never real
+    and then told it moved — which is precisely what the hold window is for.
+    Two statements about one fact, and only the newest is true.
+
+    Scoped by **subject**, not event type, so a cancellation retracts a listing
+    the client has not been told about yet (`catalog.SUBJECT_HEARING_DATE`
+    groups the four hearing-date events; a reminder is its own subject and does
+    not take part).
+
+    Only touches rows that have not gone out. **A message already sent stays
+    sent**: the client was told the first date, and rewriting that record would
+    make the history a lie — the correction is a new message, not an edit to
+    the old one. `corrects_event_id` on the newer event is what links them.
+
+    Returns the ids it retracted, newest first, so the caller can record which
+    event the new one corrects.
     """
+    types = catalog.types_for_subject(subject)
+    if not types or matter_id is None:
+        # Without a matter there is nothing to scope the sweep to, and a
+        # workspace-wide retraction is not a thing this should ever do.
+        return []
     cur.execute(
-        "UPDATE notification_events SET state = 'superseded', version = version + 1 "
-        "WHERE id = %s AND state IN ('pending', 'awaiting_approval', 'blocked')",
-        [event_id],
+        """
+        UPDATE notification_events
+           SET state = 'superseded', version = version + 1
+         WHERE organization_id = %s
+           AND matter_id = %s
+           AND event_type = ANY(%s)
+           AND id <> %s
+           AND state IN ('pending', 'awaiting_approval', 'blocked')
+        RETURNING id
+        """,
+        [org_id, matter_id, list(types), newer_id],
     )
+    # Sorted here rather than in the statement: `UPDATE ... RETURNING` has no
+    # ORDER BY, so the row order is unspecified and "newest first" has to be
+    # made true rather than assumed.
+    return sorted((int(r["id"]) for r in cur.fetchall()), reverse=True)
