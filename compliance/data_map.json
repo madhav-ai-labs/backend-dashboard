@@ -431,6 +431,17 @@
       "deletion": "Removed when the account is erased (account/deletion.py)."
     },
     {
+      "store": "app_user_identities",
+      "kind": "table",
+      "owner": "this service (Backend/schema)",
+      "category": "account",
+      "purpose": "Links an account to a Google or Apple identity: the provider's name, its immutable subject id, the email address the account carried when the link was made, and whether the provider had verified that address at the time. The subject id is the identity; the address is kept for the audit trail and for telling a person which identity they linked, and is never used to find an account.",
+      "personal_data": true,
+      "client_confidential": false,
+      "retention": "Kept while the link exists. Nothing expires it: a person signs in with that provider until the link is removed with the account.",
+      "deletion": "Removed with the account, by ON DELETE CASCADE on app_users (schema/oauth_identities.sql), so erasing an account erases its identities with it. There is no route to unlink one identity while keeping the account."
+    },
+    {
       "store": "user_preferences",
       "kind": "table",
       "owner": "this service (Backend/schema)",
