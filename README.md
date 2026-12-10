@@ -325,6 +325,74 @@ the console can say why (`PLATFORM_REQUIRE_2FA`).
 
 The dev user that `AUTH_DISABLED=true` creates has no password. Run
 `scripts/set_user_password.py` before switching authentication on, or you cannot sign in as it.
+`scratchpad/dev_accounts_seed.py` is the other way: it makes three accounts (personal, firm owner,
+platform staff), sets their passwords through the real policy, confirms their addresses and enrols
+two-factor on the staff one. Idempotent, and it prints what it set.
+
+#### Social sign-in: Google and Apple (`auth/oauth.py`)
+
+Built, and **unconfigured by default** — which is reported rather than hidden. Three routes:
+
+| Route | What it does |
+|---|---|
+| `GET /auth/oauth/providers` | `{provider, configured, reason}` per provider. What the sign-in screen asks, so adding credentials enables a button with no frontend change. |
+| `GET /auth/oauth/{provider}/start` | Sets an HMAC-signed state cookie and redirects to the provider. |
+| `GET` and `POST /auth/oauth/{provider}/callback` | Completes the exchange and issues a session. GET for Google; POST for Apple, which answers `form_post`. |
+
+A **redirect flow**, not a provider SDK: a full-page navigation out and a server-side callback. That
+is why **no CSP change was needed** — no third-party script, no iframe, no cross-origin fetch. A
+successful callback calls the same `_issue_session` the password path calls, so the cookie, its flags
+and its TTL are identical and there is one session mechanism in the product.
+
+**State and PKCE are not optional.** A random nonce goes to the provider as `state`; the nonce, the
+PKCE verifier, the provider name and an expiry go into an httpOnly cookie signed with a server secret
+(the mechanism `auth/challenge.py` uses, under its own key so rotating one does not void the other).
+The callback requires both and compares them with `compare_digest`. Without that binding the callback
+is a CSRF hole: anyone could make a victim's browser present an attacker's code.
+
+**Who the identity signs in as** — the rule, in order:
+
+1. the subject is already linked → that account (the subject, not the email, is the identity);
+2. not linked, the provider says the address is verified, and an active account with that address is
+   **already confirmed** → link and sign in;
+3. not linked and no such account → a new account, with the address marked confirmed (the provider
+   proved it; mailing a code would be theatre) and **no password** until one is set;
+4. not linked, an account with that address exists but is **not** confirmed → **refused**
+   (`link_refused`). This is the one case where linking would be a takeover.
+
+An address the provider has not verified is never linked and never creates an account.
+
+`schema/oauth_identities.sql` holds `app_user_identities`, unique on `(provider, provider_subject)`
+and once more per `(user_id, provider)`. **Hand-applied like every schema file**; until it is, every
+route answers `503 identities_not_installed` naming it. It is a table rather than columns on
+`app_users` for two reasons: that table belongs to the external schema-v4 project and is never
+migrated here, and one row per provider lets a person hold Google *and* Apple.
+
+⚠️ **The ID token's signature is deliberately not verified.** OIDC Core 3.1.3.7 allows TLS server
+authentication in place of a signature check when the token is received by direct communication with
+the token endpoint — which is exactly this path, a server-to-server POST with certificate
+verification on. `iss`, `aud` and `exp` are still checked, because TLS proves who sent the token, not
+what is in it. **A path that received a token any other way would have to verify against the
+provider's JWKS**, which needs `cryptography`; there is no such path.
+
+⚠️ **Apple cannot be configured on this deployment.** Its "client secret" is an ES256 JWT this code
+signs itself (and which expires, so it is re-signed per exchange), and `cryptography` is not
+installed. So Apple reports `provider_unavailable` **naming the dependency** instead of failing at
+the token exchange after a person has been redirected to Apple and back. "Not configured" and "cannot
+be configured here" are different answers and the route gives different codes for them.
+
+Both providers are entries in `compliance/processors.json` with `due_diligence: UNASSIGNED` — the
+house rule is that choosing a provider is adding a processor, recorded before the integration.
+
+`scratchpad/oauth_check.py` covers it. Given a live backend (`... oauth_check.py
+http://127.0.0.1:8002`) it asserts sign-in and sign-out for the three seeded accounts, both
+providers' refusals by name, the state/PKCE round trip against six kinds of tampering, and that no
+code path issues a session without a verified token. **Without a server it skips only its HTTP half**
+and still runs everything in-process, so it asserts something real inside `run_battery.py` instead of
+failing there every time. The linking decision table runs once the schema is applied.
+
+Not built: account merging, provider-initiated email changes, unlinking an identity, and any
+username or human-facing id (the identifier is the email address).
 
 ### Authorization
 
