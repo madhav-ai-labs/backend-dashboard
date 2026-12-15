@@ -326,7 +326,8 @@ def list_records(matter_uid: str, kind: RecordKind | None = None, state: str | N
                  order: Literal["asc", "desc"] = "desc",
                  limit: int = Query(50, ge=1, le=100), offset: int = Query(0, ge=0)):
     """A page of the matter's records, of one kind or of every kind the caller
-    may read. `by_state` counts them by state."""
+    may read. `by_state` counts them by state and `by_kind` by kind, both over
+    everything the filters matched rather than over this page."""
     return records.listing(matter_uid, kind=kind, state=state, standing=standing, q=q, sort=sort, order=order,
                            limit=limit, offset=offset)
 
