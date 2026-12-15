@@ -267,6 +267,20 @@ try:
     everything = A.get(f"{base}/records", params={"q": "arrest"}).json()
     s.check("a list across kinds finds by words in the title or the body",
             {x["kind"] for x in everything["results"]} == {"issue", "argument"}, [x["title"] for x in everything["results"]])
+    # `by_kind` is what a nav badge reads. Before it existed the matter's sub-nav
+    # counted the legacy `workspace_matters.metadata` arrays instead and
+    # disagreed with the screens, which no longer read them.
+    allkinds = A.get(f"{base}/records", params={"limit": 1}).json()
+    s.check("a list of every kind counts by kind, over the whole set and not the page",
+            allkinds["by_kind"] == {"issue": 1, "argument": 1, "authority": 1}
+            and len(allkinds["results"]) == 1 and allkinds["total"] == 3, allkinds["by_kind"])
+    s.check("by_kind follows the filters, like the total does",
+            A.get(f"{base}/records", params={"q": "arrest"}).json()["by_kind"] == {"issue": 1, "argument": 1},
+            A.get(f"{base}/records", params={"q": "arrest"}).json()["by_kind"])
+    s.check("a reader who may not see a section is not told how many it holds",
+            "by_kind" in A.get(f"{base}/records", params={"kind": "issue"}).json()
+            and A.get(f"{base}/records", params={"kind": "issue"}).json()["by_kind"] == {"issue": 1},
+            A.get(f"{base}/records", params={"kind": "issue"}).json()["by_kind"])
     s.check("a state the kind does not have cannot be filtered on",
             st(A.get(f"{base}/records", params={"kind": "issue", "state": "held"})) == 422)
 
@@ -929,6 +943,107 @@ try:
             not {r["kind"] for r in theirs_["records"]} & {"issue", "argument"}, sorted({r["kind"] for r in theirs_["records"]}))
 
     # ------------------------------------------------------------ deleting a document
+    s.section("the legacy backfill plans the right records, and skips what it cannot date")
+    # `scripts/casespace_records_backfill.py` converts the pre-CaseSpace
+    # `workspace_matters.metadata` arrays into records. `plan_for` is pure, so
+    # the traps are checked here rather than against the database: the arrays
+    # themselves are schema-v4 and this code never writes them.
+    from scripts.casespace_records_backfill import plan_for  # noqa: PLC0415
+    legacy = {
+        "timeline": [{"id": "t1", "date": "03 Nov 1977", "text": "The applicant was arrested."},
+                     {"id": "t2", "date": "Nov 1977", "text": "A statement was recorded."}],
+        "issues": [{"id": "i1", "text": "Was the arrest lawful? The grounds were never recorded."}],
+        "evidence_map": [{"id": "e1", "title": "CCTV", "text": "Footage from the station."}],
+        "citations": [{"id": "c1", "case_name": "Arnesh Kumar", "case_uid": "u-1", "quote": "Arrest is not automatic."}],
+        "saved_cases": [{"id": "s1", "case_name": "Arnesh Kumar", "case_uid": "u-1"},
+                        {"id": "s2", "case_name": "Joginder Kumar", "case_uid": "u-2"}],
+        "hearings": [{"id": "h1", "caseName": "X v. Y", "court": "Sessions", "room": "4", "time": "10:30"}],
+        "tasks": [{"id": "k1", "text": "File the reply"}],
+        "notes": [{"id": "n1", "text": "Spoke to the client"}],
+        "tags": ["bail"],
+    }
+    planned, notes = plan_for(legacy)
+    kinds = {}
+    for item in planned:
+        kinds[item["kind"]] = kinds.get(item["kind"], 0) + 1
+    s.check("one record per legacy item, and the two authority arrays deduped on the judgment",
+            kinds == {"timeline_event": 2, "issue": 1, "evidence": 1, "authority": 2}, kinds)
+    s.check("the citations row wins the dedupe, because it is the one carrying the quote",
+            any(a.get("body") == "Arrest is not automatic."
+                for a in planned if a["kind"] == "authority" and a["title"] == "Arnesh Kumar"),
+            [a for a in planned if a["kind"] == "authority"])
+    s.check("the plan keeps a legacy date exactly as the lawyer wrote it",
+            [t["date"] for t in planned if t["kind"] == "timeline_event"] == ["03 Nov 1977", "Nov 1977"],
+            [t["date"] for t in planned if t["kind"] == "timeline_event"])
+    # The writer parses through `fields.parse_date`, which is where "only when it
+    # is unambiguous" lives — a month and a year is not a date, and guessing a day
+    # would put an invented date on the matter's timeline.
+    from casespace import fields as _fields  # noqa: PLC0415
+    s.check("and the writer parses only the one that is unambiguous",
+            _fields.parse_date("03 Nov 1977") == "1977-11-03"
+            and _fields.parse_date("Nov 1977") is None and _fields.parse_date("1977") is None,
+            (_fields.parse_date("03 Nov 1977"), _fields.parse_date("Nov 1977")))
+    s.check("an issue with no title of its own gets its first sentence, and keeps the whole text as its body",
+            next(i for i in planned if i["kind"] == "issue")["title"] == "Was the arrest lawful?"
+            and "grounds were never recorded" in next(i for i in planned if i["kind"] == "issue")["body"],
+            next(i for i in planned if i["kind"] == "issue"))
+    # Not on the plan: the writer stamps it. `extracted` would claim Madhav read
+    # these off a document, and put a source on each that nothing stands behind.
+    from scripts.casespace_records_backfill import ORIGIN, STATUS  # noqa: PLC0415
+    s.check("nothing is written as though Madhav read it from a paper",
+            STATUS == "user_provided" and ORIGIN == "backfill", (STATUS, ORIGIN))
+    s.check("every planned record carries a dedupe key, so a second run writes nothing",
+            all(p["dedupe_key"].startswith(f"{ORIGIN}:") for p in planned)
+            and len({p["dedupe_key"] for p in planned}) == len(planned),
+            [p["dedupe_key"] for p in planned])
+    # A legacy hearing carries no date, and an undated hearing record would reach
+    # the calendar and the timeline as a hearing nobody can place.
+    s.check("the undated legacy hearing is skipped, by name and with its reason",
+            any("hearings" in n for n in notes) and any("date" in n for n in notes), notes)
+    s.check("tasks, notes and tags are reported as skipped rather than silently dropped",
+            all(any(k in n for n in notes) for k in ("tasks", "notes", "tags")), notes)
+    s.check("a matter with no legacy arrays plans nothing and says nothing was skipped",
+            plan_for({}) == ([], []), plan_for({}))
+
+    # ⚠️ **Actually write them.** Planning is pure and proves nothing about the
+    # insert: the first version of this script set `method` to its own name, and
+    # `method` is a CLOSED vocabulary (`user`/`rule`/`model`), so every value it
+    # wrote violated `matter_records_method_check`. Nothing caught it, because
+    # only `--apply` reaches the insert and the suite stopped at `plan_for`.
+    from scripts.casespace_records_backfill import METHOD, write  # noqa: PLC0415
+    entry = {"id": m2.id, "matter_uid": m2.uid, "title": "legacy", "planned": planned, "notes": notes}
+    wrote, already = write(entry)
+    s.check("the planned records are actually written, through the kinds' own insert",
+            (wrote, already) == (len(planned), 0), (wrote, already, len(planned)))
+    # ⚠️ Scope to this script's own rows. `m2` already holds records put there
+    # earlier in this suite, and an unscoped read compared those instead —
+    # which reported a correct write as broken.
+    written_rows = fetch_all(
+        "SELECT kind, title, status, origin, method, source_type, source_label, standing, date_text, occurred_on"
+        "  FROM matter_records WHERE matter_id = %s AND origin = 'backfill' ORDER BY id", [m2.id])
+    s.check("every written row satisfies the table's own CHECK constraints",
+            len(written_rows) == len(planned)
+            and {r["method"] for r in written_rows} == {METHOD}
+            and {r["status"] for r in written_rows} == {"user_provided"}
+            and {r["standing"] for r in written_rows} == {"current"},
+            [(r["method"], r["status"], r["standing"]) for r in written_rows[:2]])
+    s.check("`method` is one the schema allows, and says how the value was arrived at",
+            METHOD in ("user", "rule", "model"), METHOD)
+    s.check("the date a lawyer wrote is kept, and only the unambiguous one is parsed",
+            sorted((r["date_text"], r["occurred_on"] and str(r["occurred_on"]))
+                   for r in written_rows if r["kind"] == "timeline_event")
+            == [("03 Nov 1977", "1977-11-03"), ("Nov 1977", None)],
+            [(r["date_text"], r["occurred_on"]) for r in written_rows if r["kind"] == "timeline_event"])
+    s.check("each carries the script as its origin and reads as a note, not as something read off a paper",
+            {r["origin"] for r in written_rows} == {"backfill"}
+            and {r["source_type"] for r in written_rows} == {"note"},
+            [(r["origin"], r["source_type"]) for r in written_rows[:2]])
+    again_wrote, again_already = write(entry)
+    s.check("running it a second time writes nothing and recognises every row",
+            (again_wrote, again_already) == (0, len(planned)), (again_wrote, again_already))
+    # Only this script's rows: the rest of m2's are another assertion's.
+    execute("DELETE FROM matter_records WHERE matter_id = %s AND origin = 'backfill'", [m2.id])
+
     s.section("what deleting a document takes with it")
     statement_id = fetch_one("SELECT id FROM workspace_documents WHERE document_uid::text = %s", [statement_uid])["id"]
     dep = A.get(f"/documents/{statement_uid}/dependents").json()
