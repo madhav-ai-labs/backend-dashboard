@@ -617,7 +617,7 @@ only through CaseSpace (see "CaseSpace: a matter's content" below).
 | `GET /casespace/{matter_uid}/timeline` | One chronology from events, hearings, orders, dated details, deadlines and dated tasks. `start`, `end`, `types` |
 | `GET /casespace/{matter_uid}/search?q=` | Search within the matter: `exact` and `semantic` kept apart, with `searched` and `not_searched` |
 | `GET /casespace/kinds`, `/roles`, `/relations` | The vocabularies: record kinds with their states, roles of a person, link relations and types |
-| `GET`, `POST /casespace/{matter_uid}/records`, `GET`, `PATCH`, `DELETE .../{uid}`, `GET .../{uid}/dependents` | A matter's records of the nine kinds. `PATCH` takes `base_version` |
+| `GET`, `POST /casespace/{matter_uid}/records`, `GET`, `PATCH`, `DELETE .../{uid}`, `GET .../{uid}/dependents` | A matter's records of the nine kinds; the list counts `by_state` and `by_kind`. `PATCH` takes `base_version` |
 | `POST .../records/{uid}/confirm`, `/reject`, `/archive`, `/restore`, `GET .../versions`, `POST .../versions/{n}/restore` | Review a record; read and restore its versions |
 | `POST /casespace/{matter_uid}/hearings/{uid}/outcome/preview`, `POST .../outcome`, `GET .../prepare` | Lay a note of a hearing out for review (saves nothing); save the outcome as reviewed; what bears on an upcoming hearing |
 | `GET /casespace/{matter_uid}/contradictions`, `POST .../contradictions/detect` | Potential contradictions, details whose sources disagree, and gaps; look again now |
@@ -1108,6 +1108,29 @@ vocabulary: a hearing is `scheduled`, `held`, `adjourned` or `cancelled`; a cont
 - **A record inherits the reach of every document it quotes**: its own source, and both sides of a
   contradiction. Someone who may not read the document is not shown the record, in any list, on the
   map, in search, in the overview's counts or in an export.
+- **A listing counts by state and by kind** (`by_state`, `by_kind`), over everything the filters
+  matched rather than over the page returned. Asked without a `kind`, `by_kind` is every record count
+  a matter's navigation needs in one read — which is the point: six sections each asking for their
+  own count is six reads, and the frontend's alternative was counting the pre-CaseSpace
+  `workspace_matters.metadata` arrays, which disagreed with the screens.
+- **Old matters' arrays have a backfill, and it is applied by hand.**
+  `scripts/casespace_records_backfill.py` reads `workspace_matters.metadata` (schema-v4, read-only
+  here) and writes only `matter_records`; `--apply` writes, the default prints the plan. It is
+  idempotent on a `dedupe_key`, so a second run writes nothing and a partial apply is safe to repeat.
+  Everything it writes is `user_provided` — a lawyer typed these — never `extracted`, which would
+  claim a source nothing stands behind.
+  ⚠️ **`method` is a closed vocabulary and is not a provenance tag.** `schema/casespace.sql`
+  constrains it to `user`, `rule` or `model`, and it says *how the value was arrived at*. Putting a
+  script's name there raises `matter_records_method_check` **on the first insert**, which only
+  `--apply` reaches — a dry run cannot find it, and this one did not. The script's own name belongs
+  in `origin`, which has no CHECK. `scratchpad/casespace_records_check.py` now calls the backfill's
+  `write()` against a fixture matter and reads the row back, because planning is pure and proves
+  nothing about the insert. ⚠️ **`citations` and `saved_cases` overlap on the judgment**
+  (all five of each are the same five judgments on this database), so the dedupe is keyed on the
+  judgment and the `citations` row wins, being the one that carries the quote. ⚠️ **A legacy
+  `hearings` item has no date**, and an undated hearing would reach the calendar and the composed
+  timeline as a hearing nobody can place — so hearings are skipped and reported by name, as are
+  tasks, notes and tags.
 
 **People** (`casespace/entities.py`, `matter_entities`). One row per person or body, with every
 role and every spelling. A name Madhav meets is matched only when it is the same name once
