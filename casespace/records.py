@@ -327,10 +327,18 @@ def listing(matter_uid: str, *, kind: str | None = None, state: str | None = Non
                           sort=sort, order=order)
     page = rows[offset:offset + limit]
     by_state: dict[str, int] = {}
+    by_kind: dict[str, int] = {}
     for r in rows:
         by_state[r["state"]] = by_state.get(r["state"], 0) + 1
+        by_kind[r["kind"]] = by_kind.get(r["kind"], 0) + 1
+    # `by_kind` is what a nav badge needs: every kind this reader may see,
+    # counted in the one read that already walked the rows. Without it a screen
+    # wanting the count of six sections asks six times, or — as the matter
+    # sub-nav did until the record sections had screens — counts the legacy
+    # `workspace_matters.metadata` arrays instead and disagrees with them.
+    # Filtered by `state` or `q` when those are given, like `total`.
     return {"results": [_view(r, docs) for r in page], "total": len(rows),
-            "has_more": offset + len(page) < len(rows), "by_state": by_state,
+            "has_more": offset + len(page) < len(rows), "by_state": by_state, "by_kind": by_kind,
             "may_edit": bool(spec) and guard.check("section.edit", res.section(matter, spec.section), who=p).allowed}
 
 
