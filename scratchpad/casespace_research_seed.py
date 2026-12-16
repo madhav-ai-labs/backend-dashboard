@@ -81,7 +81,7 @@ from Backend.authz import resources as res  # noqa: E402
 from Backend.authz.principal import user_principal  # noqa: E402
 from Backend.casespace import records  # noqa: E402
 from Backend.casespace.research import items, questions  # noqa: E402
-from Backend.db import db_cursor, execute, fetch_all, fetch_one  # noqa: E402
+from Backend.db import as_jsonb, db_cursor, execute, fetch_all, fetch_one  # noqa: E402
 
 #: Stamped on everything this script writes, and the only thing `purge` matches
 #: on. A tag rather than a title, so the words a reader sees stay natural.
@@ -114,6 +114,23 @@ PROPOSITIONS: tuple[tuple[str, str], ...] = (
 
 ARGUMENT_TITLE = "The delay in despatch is explained on the record"
 ARGUMENT_DEDUPE = f"{MARKER}:argument"
+
+#: A collection holding the saved authorities, because `authority_list` takes a
+#: `collection_uid` as well as a `question_uid` and a lawyer groups what one
+#: petition will cite — which is not always one question's authorities. Without
+#: this the collection screen renders its empty state and the list it can make
+#: has nothing in it.
+COLLECTION_NAME = "Authorities for the bail petition"
+COLLECTION_DESCRIPTION = "What this petition will cite, in the order it will cite them."
+
+#: What `similar` is given to compare with. The dev matter records only its
+#: court, and `similar` asks for three key terms before it will look — it
+#: refuses with a reason rather than guessing, so the fixture supplies the
+#: facts in the general terms the route's own field is for.
+SIMILAR_DESCRIPTION = (
+    "anticipatory bail where the first information report was despatched to the magistrate "
+    "after a delay and the witnesses are related"
+)
 
 
 # ---------------------------------------------------------------------------
@@ -200,7 +217,8 @@ def seed(matter_uid: str) -> dict:
     m = _matter(matter_uid)
     p = user_principal(int(m["owner_user_id"]), int(m["organization_id"]))
     out: dict = {"matter": m["uid"], "title": m["title"], "acting_as": m["email"],
-                 "question": None, "authorities": [], "argument": None, "already_there": []}
+                 "question": None, "authorities": [], "argument": None, "collection": None,
+                 "in_collection": 0, "already_there": []}
 
     # --- the question, and the position written against it ------------------
     existing = fetch_one(
@@ -277,6 +295,89 @@ def seed(matter_uid: str) -> dict:
     else:
         out["argument"] = row["record_uid"]
 
+    # --- a collection, for the authority list the petition is filed with -----
+    # Idempotent on the name: `create_collection` would happily make a second
+    # one called the same thing, and a suite's second run would then assert
+    # against whichever the listing happened to return first.
+    existing_c = fetch_one(
+        "SELECT collection_uid::text AS uid FROM matter_research_collections WHERE matter_id = %s AND name = %s",
+        [m["id"], COLLECTION_NAME],
+    )
+    if existing_c:
+        out["collection"] = existing_c["uid"]
+        out["already_there"].append("collection")
+    else:
+        made = items.create_collection(matter_uid, COLLECTION_NAME, description=COLLECTION_DESCRIPTION, who=p)
+        out["collection"] = made["collection_uid"]
+    # Put every authority the seed holds in it, this run's and any earlier
+    # run's: `add_to_collection` ignores one already there, so this converges
+    # rather than duplicating.
+    in_collection = [
+        r["item_uid"]
+        for r in fetch_all(
+            "SELECT item_uid::text AS item_uid FROM matter_research_items WHERE matter_id = %s AND %s = ANY(tags)",
+            [m["id"], MARKER],
+        )
+    ]
+    if in_collection:
+        items.add_to_collection(matter_uid, out["collection"], in_collection, who=p)
+    out["in_collection"] = len(in_collection)
+
+    # --- two runs, one of each shape the run screen has to tell apart --------
+    #
+    # `ResearchRunKind` has eleven members and only three of them keep a list of
+    # judgments. The screen branches on that, so a fixture needs one of each or
+    # half the branch is untested.
+    #
+    # ⚠️ **`deep` is NOT the cheap way to get the second shape, and this was
+    # measured rather than assumed.** `POST /research/deep` answers immediately
+    # with status `running` and every step `pending`, which looks inert — and
+    # then runs the whole sequence anyway, **with the orchestration workers
+    # disabled**: one call produced a `search`, a `contrary`, four `treatment`
+    # runs and a `position` run. Treatment is corpus-wide, keyed on
+    # `cited_case_uid` alone, and nothing can undo it, so a fixture that starts
+    # a deep run is a fixture that permanently reads treatment for whatever its
+    # search happened to find. Never do it here.
+    runs_made = []
+    q_id = fetch_one(
+        "SELECT id FROM matter_research_questions WHERE matter_id = %s AND question = %s", [m["id"], QUESTION]
+    )
+    question_id = (q_id or {}).get("id")
+
+    # (a) `similar` — a real run through the module's own writer. It keeps
+    #     ranked judgments, and it needs no model: it builds its plan by hand
+    #     and ranks with `research_search._rank`. `describe` is required
+    #     because a matter recording only its court does not give the three key
+    #     terms `similar` asks for, and it says so rather than guessing.
+    if not fetch_one("SELECT id FROM matter_research_runs WHERE matter_id = %s AND kind = 'similar'", [m["id"]]):
+        from Backend.casespace.research import discover
+
+        found = discover.similar(matter_uid, question_uid=out["question"], extra=SIMILAR_DESCRIPTION, limit=5, who=p)
+        if found.get("run_uid"):
+            runs_made.append("similar")
+
+    # (b) a run that keeps no judgments. This is a **raw insert**, against the
+    #     rest of this file's rule, and the reason is the warning above: there
+    #     is no writer for a run of this shape that does not also do something
+    #     to the corpus or call a model. `position` is the honest kind to
+    #     write, because the seed really does write a position for this
+    #     question (`set_conclusion`, above) — the row records something that
+    #     happened, rather than inventing a check that did not.
+    if question_id and not fetch_one(
+        "SELECT id FROM matter_research_runs WHERE matter_id = %s AND kind = 'position'", [m["id"]]
+    ):
+        execute(
+            "INSERT INTO matter_research_runs (organization_id, matter_id, question_id, kind, query, plan, scope, "
+            "coverage, result_ids, result, status, created_by_user_id, finished_at) "
+            "VALUES (%s, %s, %s, 'position', %s, %s, %s, %s, %s, %s, 'complete', %s, NOW()) RETURNING id",
+            [m["id"] and int(m["organization_id"]), m["id"], question_id, QUESTION[:200],
+             as_jsonb({"method": "seed"}), as_jsonb({}), as_jsonb({"searched": [], "not_searched": []}),
+             as_jsonb([]), as_jsonb({"position": CONCLUSION, "adopted": False}), int(m["owner_user_id"])],
+            returning=True,
+        )
+        runs_made.append("position")
+    out["runs"] = runs_made
+
     return out
 
 
@@ -312,6 +413,24 @@ def purge(matter_uid: str) -> dict:
         "DELETE FROM matter_research_items WHERE matter_id = %s AND %s = ANY(tags) RETURNING id",
         [m["id"], MARKER],
     )
+    # ⚠️ **A run outlives its question, so it has to be deleted on purpose.**
+    # `matter_research_runs.question_id` is ON DELETE **SET NULL** (checked),
+    # which is deliberate on the backend's side — `casespace_research_check`
+    # asserts that removing a question keeps its searches in the matter's
+    # research. For a fixture it means the opposite of what is wanted: a suite
+    # that searches, or asks for similar cases, leaves a run behind on every
+    # run, and the next one starts against a matter the last one changed. Read
+    # the ids while the question still owns them.
+    run_ids = [
+        r["id"]
+        for r in fetch_all(
+            "SELECT r.id FROM matter_research_runs r JOIN matter_research_questions q ON q.id = r.question_id "
+            " WHERE r.matter_id = %s AND q.question = %s",
+            [m["id"], QUESTION],
+        )
+    ]
+    runs_gone = gone("DELETE FROM matter_research_runs WHERE id = ANY(%s) RETURNING id", [run_ids]) if run_ids else 0
+
     # The question's versions and events go with it by foreign key; deleting the
     # question last means nothing is orphaned if this stops half way.
     qs_gone = gone(
@@ -322,8 +441,27 @@ def purge(matter_uid: str) -> dict:
         "DELETE FROM matter_records WHERE matter_id = %s AND dedupe_key = %s RETURNING id",
         [m["id"], ARGUMENT_DEDUPE],
     )
+    # Its items go with it: `matter_research_collection_items` is ON DELETE
+    # CASCADE (checked, not assumed).
+    coll_gone = gone(
+        "DELETE FROM matter_research_collections WHERE matter_id = %s AND name = %s RETURNING id",
+        [m["id"], COLLECTION_NAME],
+    )
+    # ⚠️ **The exports are drafts of the matter, and they carry no marker of
+    # the seed's.** `export.memo` and `export.authority_list` call
+    # `create_artifact(..., matter.uid, ...)`, so every run of a browser suite
+    # that presses either button leaves a real draft behind — and the matter's
+    # draft count and the nav badge grow on every run. The two `artifact_type`
+    # values are written by nothing else in this repo, which is what makes this
+    # precise enough to delete by.
+    exports_gone = gone(
+        "DELETE FROM workspace_artifacts WHERE matter_id = %s "
+        "  AND artifact_type = ANY(%s) RETURNING id",
+        [m["id"], ["research_memo", "authority_list"]],
+    )
     return {"matter": m["uid"], "saved_items": items_gone, "questions": qs_gone,
-            "argument_records": recs_gone, "records_the_exits_made": derived_gone}
+            "argument_records": recs_gone, "records_the_exits_made": derived_gone,
+            "collections": coll_gone, "exported_drafts": exports_gone, "runs": runs_gone}
 
 
 def main() -> int:
