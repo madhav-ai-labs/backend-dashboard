@@ -135,6 +135,25 @@ def code(response) -> str | None:
 BANNED = re.compile(r"(?i)\bgood law\b|\bbinding\b|strongest|will (?:win|succeed)|guarantee|favou?rs? the|"
                     r"likely to (?:grant|refuse|win)|\d+\s*% (?:of|chance)")
 
+# ⚠️ Scan what Madhav wrote, never what it quotes. `passage` and `snippet` hold
+# judicial text verbatim, and judgments use every word in BANNED in their own
+# voice — "binding precedent", "the guarantee under Article 14", "7% of the
+# posts". Scanning those made this check a lottery on which authority the
+# fixture happened to pick, and it is the product's claims that are forbidden,
+# not the court's words. Everything that is not a quote is still scanned.
+QUOTED = ("passage", "snippet")
+
+
+def said(payload):
+    """`payload` with the quoted corpus text removed, as a string to scan."""
+    def strip(x):
+        if isinstance(x, dict):
+            return {k: ("" if k in QUOTED else strip(v)) for k, v in x.items()}
+        if isinstance(x, list):
+            return [strip(v) for v in x]
+        return x
+    return str(strip(payload))
+
 try:
     adapter._stream_ollama, adapter._stream_fallback = local, external
     settings.llm_local_models = ""
@@ -200,9 +219,21 @@ try:
 
     # ------------------------------------------------------------ treatment: on the corpus
     s.section("treatment of a real authority, and how far the reading went")
+    # The fixture must satisfy the premise the assertion below rests on: an
+    # authority with at least 15 judgments citing it. Counting raw
+    # `case_relationships` rows no longer gives that, because `treatment`
+    # screens out edges whose dates are impossible — and `ORDER BY count(*)
+    # DESC` picks precisely the authority holding the most of them, since a
+    # recent judgment collects the most backwards edges. So the selection
+    # applies the same chronology screen the product applies.
     cited = fetch_one(
-        "SELECT r.target_case_uid AS uid FROM case_relationships r WHERE r.resolution_status = 'resolved' "
-        "AND r.target_citation ~ '^\\(?(19|20)[0-9]{2}\\)? [0-9]+ SCC [0-9]+$' GROUP BY 1 "
+        "SELECT r.target_case_uid AS uid FROM case_relationships r "
+        "JOIN legal_cases src ON src.case_uid = r.source_case_uid "
+        "JOIN legal_cases tgt ON tgt.case_uid = r.target_case_uid "
+        "WHERE r.resolution_status = 'resolved' "
+        "AND r.target_citation ~ '^\\(?(19|20)[0-9]{2}\\)? [0-9]+ SCC [0-9]+$' "
+        "AND (src.judgment_year IS NULL OR tgt.judgment_year IS NULL "
+        "     OR src.judgment_year >= tgt.judgment_year) GROUP BY 1 "
         "HAVING count(DISTINCT r.source_case_uid) BETWEEN 15 AND 60 ORDER BY count(*) DESC LIMIT 1")["uid"]
     execute("DELETE FROM authority_treatment_checks WHERE cited_case_uid = %s", [cited])
     execute("DELETE FROM authority_treatments WHERE cited_case_uid = %s", [cited])
@@ -233,7 +264,8 @@ try:
             (seen["status_line"].startswith("No identified contrary treatment found within the searched sources as of")
              and seen["status_line"].endswith("Review scope.")) if not negative
             else "Read each passage" in seen["status_line"], seen["status_line"])
-    s.check("nothing in it calls the authority good law, binding or strong", not BANNED.search(str(seen)))
+    s.check("nothing in it calls the authority good law, binding or strong",
+            not BANNED.search(said(seen)), BANNED.findall(said(seen)))
     s.check("it says what the reading cannot show",
             any("made automatically" in c for c in seen["caveats"])
             and any("court not held here" in c for c in seen["caveats"])
@@ -271,7 +303,8 @@ try:
                 and c["why"][0]["text"].endswith("Whether it reaches a different conclusion must be read.")
                 and c["category"] == "research_lead" for c in con["results"]), con["results"][:1])
     s.check("it does not say a contrary authority is wrong, or that none exists",
-            "is not a finding that no contrary authority exists" in con["note"] and not BANNED.search(str(con)))
+            "is not a finding that no contrary authority exists" in con["note"]
+            and not BANNED.search(said(con)), BANNED.findall(said(con)))
     done = {c["key"]: c["state"] for c in A.get(f"{R}/questions/{qu}").json()["completeness"]["checks"]}
     s.check("the question's checklist now says contrary authorities were looked for, and treatment checked",
             done["contrary"] == "done" and done["treatment"] == "done" and done["supreme_court"] == "not_done", done)
