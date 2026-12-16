@@ -169,13 +169,52 @@ def _citations(case_uid: str) -> tuple[dict[str, Any], list[str]]:
     return dict(row), _keys(known + [r["target_citation"] for r in cited_as])
 
 
-def _citing(case_uid: str) -> list[dict[str, Any]]:
-    """The judgments recorded as citing this one, most recent first."""
-    return fetch_all(
+def _year_of(case_uid: str) -> int | None:
+    """The year a judgment was handed down, or None where the corpus omits it."""
+    row = fetch_one("SELECT judgment_year FROM legal_cases WHERE case_uid = %s", [case_uid])
+    return row["judgment_year"] if row and row["judgment_year"] is not None else None
+
+
+def _citing_screened(case_uid: str) -> tuple[list[dict[str, Any]], int]:
+    """The judgments citing this one, and how many impossible edges were dropped.
+
+    ⚠️ `case_relationships` is wrong often enough that it cannot be shown as it
+    stands. Measured on this database 16 Dec 2026: **32,055 of 81,076 resolved
+    edges (39.5%) point forward in time** — the judgment is recorded as citing one
+    handed down after it. The cause is in the extraction: `primary_citation` is
+    usually an authority the judgment *quotes*, so the edge is stored backwards,
+    and the newer the judgment the worse it gets (a 2025 decision reported 105
+    judgments citing it, 103 of them older than it).
+
+    A judgment cannot cite one that did not exist yet, so an edge that says it
+    did is dropped here. This is a read-side screen inside CaseSpace's own
+    queries: the corpus belongs to another project and is never written from
+    here.
+
+    ⚠️ **An unknown year is kept, not dropped.** Unknown is not impossible, and
+    dropping undatable edges would hide real citations to make a count look
+    clean. Same year is kept too — citing a judgment handed down earlier the same
+    year is ordinary.
+
+    ⚠️ The count comes back so callers can **say** what was dropped. A screen
+    that quietly improves a number is the same dishonesty in the other
+    direction.
+    """
+    rows = fetch_all(
         "SELECT r.source_case_uid AS uid, max(c.judgment_year) AS year FROM case_relationships r "
         "JOIN legal_cases c ON c.case_uid = r.source_case_uid WHERE r.target_case_uid = %s "
         "AND r.resolution_status = ANY(%s) AND r.source_case_uid <> r.target_case_uid GROUP BY 1 "
         "ORDER BY year DESC NULLS LAST, uid", [case_uid, list(_RESOLVED)])
+    cited_year = _year_of(case_uid)
+    if cited_year is None:
+        return rows, 0
+    kept = [r for r in rows if r["year"] is None or r["year"] >= cited_year]
+    return kept, len(rows) - len(kept)
+
+
+def _citing(case_uid: str) -> list[dict[str, Any]]:
+    """The judgments recorded as citing this one, screened and most recent first."""
+    return _citing_screened(case_uid)[0]
 
 
 def read(case_uid: str, *, limit: int = READ_PER_CHECK) -> dict[str, int]:
@@ -244,7 +283,7 @@ def view(matter_uid: str, case_uid: str, *, who: Principal | None = None) -> dic
     meta = research_search.case_meta([case_uid]).get(case_uid)
     if meta is None:
         raise ContextError("not_found", "That judgment is not in the corpus on this deployment.", status=404)
-    citing = _citing(case_uid)
+    citing, dropped_impossible = _citing_screened(case_uid)
     checks = fetch_all("SELECT citing_case_uid, found, checked_at FROM authority_treatment_checks "
                        "WHERE cited_case_uid = %s AND method_version = %s", [case_uid, METHOD_VERSION])
     rows = fetch_all("SELECT citing_case_uid, relation, strength, cue, passage, paragraph_number, page_number, "
@@ -286,6 +325,8 @@ def view(matter_uid: str, case_uid: str, *, who: Principal | None = None) -> dic
             "Citation links in this corpus were made automatically. Where the citation is not in the citing "
             "judgment's text, nothing was concluded from that link.",
             "Only judgments in this corpus were read. A later decision of a court not held here is not reflected.",
+            *([f"{dropped_impossible} citation links were left out because they name this judgment as cited by one "
+               "handed down before it, which cannot be right."] if dropped_impossible else []),
         ],
         "coverage": coverage.build(["citation_treatment"]),
         "may_check": access.may_edit(matter, p),
@@ -328,11 +369,21 @@ def network(matter_uid: str, case_uid: str, *, who: Principal | None = None) -> 
     meta = research_search.case_meta([case_uid]).get(case_uid)
     if meta is None:
         raise ContextError("not_found", "That judgment is not in the corpus on this deployment.", status=404)
-    citing = _citing(case_uid)
-    cites = fetch_all(
-        "SELECT r.target_case_uid AS uid, r.resolution_status FROM case_relationships r WHERE r.source_case_uid = %s "
+    citing, dropped_impossible = _citing_screened(case_uid)
+    # The mirror of the screen in `_citing_screened`: this judgment cannot cite
+    # one handed down after it. Both halves are screened or the two totals stop
+    # agreeing, which is what the intel suite's `total == citing_judgments`
+    # assertion is there to catch.
+    this_year = _year_of(case_uid)
+    cites_rows = fetch_all(
+        "SELECT r.target_case_uid AS uid, r.resolution_status, max(t.judgment_year) AS year "
+        "FROM case_relationships r LEFT JOIN legal_cases t ON t.case_uid = r.target_case_uid "
+        "WHERE r.source_case_uid = %s "
         "AND r.target_case_uid IS NOT NULL AND r.resolution_status = ANY(%s) AND r.target_case_uid <> %s "
         "GROUP BY 1, 2", [case_uid, list(_RESOLVED), case_uid])
+    cites = ([c for c in cites_rows if this_year is None or c["year"] is None or c["year"] <= this_year]
+             if this_year is not None else cites_rows)
+    dropped_impossible += len(cites_rows) - len(cites)
     outside = fetch_one("SELECT count(*) AS n FROM case_relationships WHERE source_case_uid = %s "
                         "AND resolution_status NOT IN ('resolved', 'resolved_fuzzy')", [case_uid])["n"]
     uids = [c["uid"] for c in citing]
@@ -371,6 +422,8 @@ def network(matter_uid: str, case_uid: str, *, who: Principal | None = None) -> 
             "A judgment is in a treatment group only where its own paragraph was read and the word found.",
             f"{int(outside)} of this judgment's citations are to decisions not in this corpus, or could not be "
             "matched to one." if outside else "Every citation of this judgment was matched to a judgment in the corpus.",
+            *([f"{dropped_impossible} links were left out because the dates make them impossible — one judgment "
+               "cannot cite another handed down after it."] if dropped_impossible else []),
         ],
         "coverage": coverage.build(["supreme_court_judgments", "citation_treatment"]),
     })
