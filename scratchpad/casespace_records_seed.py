@@ -10,6 +10,22 @@ of its assertions need state that no matter has by default:
 * **a record whose dependents make deleting interesting** — the one carrying the
   link, so `getRecordDependents` reports a link that would go with it.
 
+Phase 6 added what the hearing, the case map and the person screens need:
+
+* **two hearings with dates**, the earlier one *held* with its outcome, so
+  `prepare`'s `previous` is a real hearing and not `None`. ⚠️ `previous` is
+  chosen by `occurred_on <`, so both dates must be set and the earlier one must
+  genuinely be earlier — a hearing with no date is never anybody's previous.
+* **links from the later hearing** to an issue, an authority and a person, so
+  `prepare` has something in more than one of its groups and the case map has
+  a second depth to draw.
+* **two people**, because this matter has none at all: `matter_entities` is
+  empty here, and a person screen with nothing to open asserts nothing.
+
+⚠️ **`matter_entities` has no `source_label`** — `entities.create` hardcodes
+`origin='user_provided'`. The marker goes in `notes` instead, and `purge`
+matches on it there. Do not reach for a column that is not in the table.
+
 It is a sibling of `casespace_research_seed.py` rather than part of it: that one
 is about research reaching the matter, this one is about the record layer, and a
 suite should be able to seed one without the other.
@@ -45,7 +61,7 @@ import sys
 sys.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parents[2]))
 
 from Backend.authz.principal import acting_as, user_principal  # noqa: E402
-from Backend.casespace import links, records  # noqa: E402
+from Backend.casespace import entities, hearings, links, records  # noqa: E402
 from Backend.db import execute, fetch_all, fetch_one  # noqa: E402
 
 #: Stamped on every record this script writes, as its `source_label`, and the
@@ -104,6 +120,35 @@ EDITS: tuple[tuple[dict, str], ...] = (
 LINK_RELATION = "related"
 LINK_NOTE = "Both go to how the arrest and seizure were carried out."
 
+#: `(title, date, court, purpose)` for the two hearings. The first is the one
+#: that has already happened; the second is what the lawyer is preparing for.
+#: ⚠️ Dates are fixed, not relative to today — a seed whose fixture drifts with
+#: the clock makes a suite that passes in December and fails in January.
+HEARINGS: tuple[tuple[str, str, str, str], ...] = (
+    ("Bail application moved", "2026-11-18", "Sessions Court, Patiala",
+     "Application under section 438 moved and taken on board."),
+    ("Bail application heard", "2026-12-22", "Sessions Court, Patiala",
+     "Arguments on the anticipatory bail application."),
+)
+
+#: What came of the first hearing, in the shape `record_outcome` takes.
+OUTCOME = {
+    "outcome": "Adjourned at the request of the State to file a reply.",
+    "state": "adjourned",
+    "adjournment_reason": "The State sought time to file its reply.",
+    "directions": ["Reply to be filed within two weeks.",
+                   "Rejoinder, if any, before the next date."],
+    "observations": "The court observed that the grounds of arrest were not on the record before it.",
+}
+
+#: `(name, kind, roles, note)` for the people. This matter records none at all.
+PEOPLE: tuple[tuple[str, str, list[str], str], ...] = (
+    ("Gurbaksh Singh Sibbia", "person", ["petitioner", "client"],
+     "The appellant, who moved the application."),
+    ("Inspector R. S. Dhillon", "person", ["investigating_officer"],
+     "Investigating officer named in the arrest memo."),
+)
+
 
 # ---------------------------------------------------------------------------
 # Context
@@ -137,6 +182,20 @@ def _seeded(matter_id: int) -> list[dict]:
          ORDER BY id
         """,
         [matter_id, MARKER],
+    )
+
+
+def _seeded_people(matter_id: int) -> list[dict]:
+    """The people this script has written. The marker lives in `notes`, because
+    `matter_entities` has no `source_label` column to put it in."""
+    return fetch_all(
+        """
+        SELECT entity_uid::text AS uid, name
+          FROM matter_entities
+         WHERE matter_id = %s AND notes LIKE %s AND merged_into_id IS NULL
+         ORDER BY id
+        """,
+        [matter_id, f"%[{MARKER}]%"],
     )
 
 
@@ -214,7 +273,89 @@ def seed(matter_uid: str) -> dict:
             )
             out["link"] = link.get("link_uid")
         except Exception as exc:  # noqa: BLE001 - reported, not swallowed
-            out["link"] = f"already there ({type(exc).__name__})"
+            # Says which it was rather than assuming a duplicate.
+            out["link"] = f"not made — {type(exc).__name__}: {exc}"
+
+        # ---- hearings ---------------------------------------------------
+        # Two, so `prepare` has a `previous`. The earlier one is given its
+        # outcome, because "what came of the last one" is the panel that most
+        # needs something real behind it.
+        out["hearings"] = []
+        hearing_uids: list[str] = []
+        for title, date, court, purpose in HEARINGS:
+            if title in existing:
+                out["already_there"] += 1
+                hearing_uids.append(existing[title]["uid"])
+                out["hearings"].append({"uid": existing[title]["uid"], "title": title, "date": date})
+                continue
+            row = records.create(
+                matter_uid, "hearing", title,
+                state="scheduled", date=date,
+                data={"court": court, "purpose": purpose},
+                source={"label": MARKER}, who=principal,
+            )
+            hearing_uids.append(row["record_uid"])
+            out["hearings"].append({"uid": row["record_uid"], "title": title, "date": date})
+
+        earlier, later = hearing_uids[0], hearing_uids[1]
+        got = records.get(matter_uid, earlier, who=principal)
+        if got.get("state") == "scheduled":
+            hearings.record_outcome(matter_uid, earlier, base_version=got["version"],
+                                    who=principal, **OUTCOME)
+            out["outcome_recorded"] = True
+        else:
+            out["outcome_recorded"] = "already there"
+
+        # ---- people -----------------------------------------------------
+        out["people"] = []
+        person_uids: list[str] = []
+        seeded_people = {p["name"]: p for p in _seeded_people(matter["id"])}
+        for name, kind, roles, note in PEOPLE:
+            if name in seeded_people:
+                out["already_there"] += 1
+                person_uids.append(seeded_people[name]["uid"])
+                out["people"].append({"uid": seeded_people[name]["uid"], "name": name})
+                continue
+            row = entities.create(matter_uid, name, kind=kind, roles=list(roles),
+                                  notes=f"{note} [{MARKER}]", who=principal)
+            person_uids.append(row["entity_uid"])
+            out["people"].append({"uid": row["entity_uid"], "name": name})
+
+        # ---- what the coming hearing reaches ------------------------------
+        # One link per group `prepare` reports, so an empty group on the screen
+        # means an empty group in the data and not an unseeded fixture.
+        out["hearing_links"] = []
+        authority = fetch_one(
+            # ⚠️  has no ; a withdrawn record carries
+            # / instead. Only the kind and the matter are needed here.
+            "SELECT record_uid::text AS uid FROM matter_records WHERE matter_id = %s AND kind = 'authority' "
+            "ORDER BY id LIMIT 1", [matter["id"]])
+        # ⚠️ `links.RELATIONS` is a CLOSED vocabulary of fifteen. `about`,
+        # `involves` and `relies_on` read naturally and are not in it, so they
+        # raise FieldError and no link is made. Check the list before inventing
+        # a word that sounds right.
+        wanted: list[tuple[str, str, str, str]] = [
+            ("record", made[0]["uid"], "concerns", "The hearing is listed on this issue."),
+            ("entity", person_uids[0], "mentions", "Appears in person."),
+        ]
+        if authority:
+            wanted.append(("record", authority["uid"], "cites",
+                           "To be cited on the question of grounds of arrest."))
+        for to_type, to_uid, relation, note in wanted:
+            try:
+                link = links.create(matter_uid, "record", later, to_type, to_uid,
+                                    relation, note=note, who=principal)
+                out["hearing_links"].append({"to": to_uid, "relation": relation,
+                                             "link_uid": link.get("link_uid")})
+            except Exception as exc:  # noqa: BLE001 - reported, not swallowed
+                # ⚠️ Only a duplicate is "already there". Reporting every failure
+                # that way once hid three links that were never made, because
+                # the relation words were not in the vocabulary.
+                out["hearing_links"].append({
+                    "to": to_uid, "relation": relation,
+                    "link_uid": None,
+                    "refused": f"{type(exc).__name__}: {exc}",
+                })
 
         dependents = records.dependents(matter_uid, first["uid"], who=principal)
         out["dependents"] = {
@@ -237,7 +378,7 @@ def seed(matter_uid: str) -> dict:
 def purge(matter_uid: str) -> dict:
     matter = _matter(matter_uid)
     principal = user_principal(matter["owner_user_id"], matter["organization_id"])
-    counts = {"links": 0, "versions": 0, "records": 0}
+    counts = {"links": 0, "versions": 0, "records": 0, "people": 0}
 
     with acting_as(principal):
         seeded = _seeded(matter["id"])
@@ -270,6 +411,28 @@ def purge(matter_uid: str) -> dict:
                 [matter["id"], MARKER],
             )
             counts["records"] = len(gone or [])
+
+        # People, and any link holding one. Separate from the block above
+        # because the records may be gone while the people are still here —
+        # `uids` is empty on a re-purge and the whole block above is skipped.
+        people = [p["uid"] for p in _seeded_people(matter["id"])]
+        if people:
+            gone = execute(
+                """
+                DELETE FROM matter_links
+                 WHERE matter_id = %s
+                   AND ((from_type = 'entity' AND from_uid = ANY(%s))
+                     OR (to_type = 'entity' AND to_uid = ANY(%s)))
+                RETURNING id
+                """,
+                [matter["id"], people, people],
+            )
+            counts["links"] += len(gone or [])
+            gone = execute(
+                "DELETE FROM matter_entities WHERE matter_id = %s AND notes LIKE %s RETURNING id",
+                [matter["id"], f"%[{MARKER}]%"],
+            )
+            counts["people"] = len(gone or [])
 
     return {"matter": matter["uid"], **counts}
 
