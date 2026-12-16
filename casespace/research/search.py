@@ -423,8 +423,15 @@ def page(matter_uid: str, run_uid: str, *, offset: int = 0, limit: int = 20, who
     return to_jsonable({
         "run_uid": row["run_uid"], "kind": row["kind"], "query": row["query"], "question_uid": row["question_uid"],
         "status": row["status"], "plan": row["plan"],
-        "results": cards(matter, p, ranked[offset:offset + limit], frame, start=offset) if row["kind"] == "search"
-        else [],
+        # A `similar` or `contrary` run keeps ranked judgments too, in exactly
+        # this shape: `discover` builds them with this module's own `_rank()`
+        # and calls this module's own `cards()` on them. Answering `[]` for them
+        # made the kept run unreadable — the screen could only report that a
+        # search had matched nothing, which is not what the run was. Every other
+        # kind keeps something that is not a list of judgments (a position, a
+        # comparison, a treatment reading); for those `result` is the answer.
+        "results": cards(matter, p, ranked[offset:offset + limit], frame, start=offset)
+        if row["kind"] in ("search", "similar", "contrary") else [],
         "result": {k: v for k, v in (row.get("result") or {}).items() if k not in ("ranked", "frame_acts")},
         "total": len(ranked), "has_more": offset + limit < len(ranked),
         "next_offset": offset + limit if offset + limit < len(ranked) else None,
