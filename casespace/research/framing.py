@@ -38,7 +38,34 @@ ACT_NAMES: dict[str, str] = {
     "ni act": "Negotiable Instruments Act", "pmla": "Prevention of Money Laundering Act", "arms act": "Arms Act",
     "pocso act": "POCSO Act", "it act": "Information Technology Act",
 }
-_ACT_IN = re.compile(r"\b(" + "|".join(re.escape(k) for k in sorted(ACT_NAMES, key=len, reverse=True)) + r")\b",
+def _act_terms() -> dict[str, str]:
+    """Every spelling an Act is matched by, to the one name the corpus uses.
+
+    ⚠️ **The abbreviations alone are not enough, and this was a real defect
+    (fixed 18 Dec 2026).** The table above was keyed only by how a section is
+    written in case papers (`crpc`, `ipc`), so `acts_of` could not recognise
+    the very strings it returns: `acts_of(["Code of Criminal Procedure"])` was
+    `[]`, and so was `acts_of(["Indian Penal Code, 1860"])`. A matter whose
+    provisions spell the Act out -- which is how the corpus names it, and what
+    the provision page needs in order to match `legal_references` -- therefore
+    had no Acts at all, so `compare.table()`'s `shared_acts` was always empty
+    and its Provisions row always said "No Act is recorded on both sides".
+
+    So each Act is matched by its abbreviation, by its full name, and by that
+    name without a trailing year ("Indian Penal Code" for "Indian Penal Code,
+    1860"), all mapping to the single corpus spelling.
+    """
+    terms: dict[str, str] = {}
+    for short, name in ACT_NAMES.items():
+        for term in (short, name, name.split(",")[0].strip()):
+            terms.setdefault(term.casefold(), name)
+    return terms
+
+
+_ACT_TERMS = _act_terms()
+# Longest first, so "Indian Penal Code, 1860" wins over "Indian Penal Code" and
+# one provision does not yield the same Act twice under two spellings.
+_ACT_IN = re.compile(r"\b(" + "|".join(re.escape(t) for t in sorted(_ACT_TERMS, key=len, reverse=True)) + r")\b",
                      re.IGNORECASE)
 
 
@@ -47,7 +74,7 @@ def acts_of(provisions: list[str]) -> list[str]:
     out: list[str] = []
     for text in provisions:
         for m in _ACT_IN.finditer(str(text)):
-            name = ACT_NAMES[m.group(1).casefold()]
+            name = _ACT_TERMS[m.group(1).casefold()]
             if name not in out:
                 out.append(name)
     return out
