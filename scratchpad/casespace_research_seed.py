@@ -94,6 +94,21 @@ MARKER = "casespace-research-seed"
 #: the two *methods* the screen has to keep apart.
 PROVISIONS = ("Section 438 of the Code of Criminal Procedure", "Article 21")
 
+#: The matter's own stage and relief.
+#:
+#: ⚠️ **Recorded for the comparison screen, which is half empty without them.**
+#: `compare.table()` builds six rows and three of them -- Stage, Relief sought
+#: and Outcome -- can never have a judgment side, because this corpus records
+#: none of the three for any judgment. That is the screen's point and it says
+#: so. But with the *matter's* side also unrecorded, those rows read "Not
+#: recorded for this matter." against "Not recorded in this corpus.", which
+#: demonstrates nothing: measured 18 Dec 2026 on the dev matter, only 2 of 6
+#: rows had both sides filled. With these two, Stage and Relief show the case
+#: the screen exists to render -- recorded on one side, and to be read from the
+#: judgment on the other.
+STAGE = "Bail application before the Sessions Court"
+RELIEF = "Anticipatory bail under Section 438 of the Code of Criminal Procedure"
+
 #: The matter the seed targets by default: "Sameer vs. State Of Kerala", owned
 #: by the personal workspace of `test@madhav.example` (the account in
 #: `DEV_ACCOUNTS.md`), so a browser suite can sign in and act on it. It also
@@ -336,15 +351,23 @@ def seed(matter_uid: str) -> dict:
     # judgments. The screen branches on that, so a fixture needs one of each or
     # half the branch is untested.
     #
-    # ⚠️ **`deep` is NOT the cheap way to get the second shape, and this was
-    # measured rather than assumed.** `POST /research/deep` answers immediately
-    # with status `running` and every step `pending`, which looks inert — and
-    # then runs the whole sequence anyway, **with the orchestration workers
-    # disabled**: one call produced a `search`, a `contrary`, four `treatment`
-    # runs and a `position` run. Treatment is corpus-wide, keyed on
-    # `cited_case_uid` alone, and nothing can undo it, so a fixture that starts
-    # a deep run is a fixture that permanently reads treatment for whatever its
-    # search happened to find. Never do it here.
+    # ⚠️ **`deep` is NOT the cheap way to get the second shape.** `POST
+    # /research/deep` answers immediately with status `running` and every step
+    # `pending`, which looks inert, and then the whole sequence runs: one call
+    # produced a `search`, a `contrary`, four `treatment` runs and a `position`
+    # run. Treatment is corpus-wide, keyed on `cited_case_uid` alone, and
+    # nothing can undo it, so a fixture that starts a deep run is a fixture that
+    # permanently reads treatment for whatever its search happened to find.
+    # Never do it here.
+    #
+    # ⚠️ **This comment blamed the orchestration workers being disabled for not
+    # holding. That was wrong** (corrected 18 Dec 2026). `casespace.research.deep`
+    # is `ExecutionMode.DETACHED`, and a detached job is executed only by the
+    # pool, so with the workers off it stays queued. The run that cascaded was
+    # taken by pool worker `LenovoLegion5iPro:13264:orch-ai-2`, so the workers
+    # were on at their default of `True`. What misleads is that
+    # `casespace.research.search` and `...research.position` are **attached**
+    # and run on the request's own thread whatever the pool is doing.
     runs_made = []
     q_id = fetch_one(
         "SELECT id FROM matter_research_questions WHERE matter_id = %s AND question = %s", [m["id"], QUESTION]
@@ -405,6 +428,90 @@ def seed(matter_uid: str) -> dict:
             facts.add_value(matter_uid, "provisions", name, source={"label": MARKER}, who=p)
             added.append(name)
     out["provisions"] = {"added": added, "already_there": [n for n in PROVISIONS if n in recorded]}
+
+    # --- the matter's stage and the relief it asks for ----------------------
+    #
+    # Both are `many=False`, so `set_value` is the writer here where
+    # `provisions` needed `add_value`. Recorded for the comparison screen: see
+    # STAGE above for why a table with an unrecorded matter side demonstrates
+    # nothing.
+    stage_set = []
+    for key, value in (("case_stage", STAGE), ("relief_sought", RELIEF)):
+        held = _field_values(matter_uid, key, p)
+        if not any(str(v.get("value")) == value for v in held):
+            facts.set_value(matter_uid, key, value, source={"label": MARKER}, who=p)
+            stage_set.append(key)
+    out["frame"] = {"set": stage_set}
+
+    # --- a deep-research run that was stopped part of the way through -------
+    #
+    # ⛔ **Not started, and it must never be.** `POST /research/deep` does real
+    # work -- one call has produced a search, a contrary search, four treatment
+    # reads and a position -- and treatment is corpus-wide and irreversible.
+    # See the warning above `runs_made`.
+    #
+    # ⚠️ **So this row is a fixture, and unlike the `position` row above it
+    # records something that did NOT happen: nothing was searched for it.** It
+    # is here because the deep report is the one screen whose every state --
+    # a finished step, a failed one, a part never reached, `can_resume`, and
+    # `incomplete` -- is read out of `result` and `status`, and there is no way
+    # to reach any of them without a run.
+    #
+    # What it does *not* fabricate: the judgments. `result.parts.authorities`
+    # is filled from the judgments the seed really saved on this matter
+    # (`matter_research_items`, real corpus rows), so every result card in the
+    # report is a judgment that exists. Only the run around them is made up.
+    #
+    # `cancelled` is the status chosen on purpose: it is the one that makes the
+    # backend answer `can_resume: true`, so the resume control -- the part of
+    # this screen most easily got wrong -- can be exercised at all.
+    if question_id and not fetch_one(
+        "SELECT id FROM matter_research_runs WHERE matter_id = %s AND kind = 'deep'", [m["id"]]
+    ):
+        cards = [
+            {"case_uid": r["case_uid"], "title": r["title"], "citation": r.get("citation"),
+             "court": r.get("court"), "year": r.get("year")}
+            for r in fetch_all(
+                "SELECT case_uid::text AS case_uid, title, citation, court, decision_year AS year "
+                "  FROM matter_research_items WHERE matter_id = %s AND %s = ANY(tags) LIMIT 5",
+                [m["id"], MARKER],
+            )
+        ]
+        now = "2026-12-18T00:00:00+00:00"
+        steps = {
+            "frame": {"status": "done", "at": now},
+            "authorities": {"status": "done", "at": now, "found": len(cards)},
+            # A failed part is recorded with its reason and the job goes on --
+            # it is not a failed run, and the screen has to show the two apart.
+            "similar": {"status": "failed", "at": now,
+                        "reason": "The matter does not record the three key terms a similar-case search needs."},
+            # `contrary` onwards are left absent, which is how a stopped run
+            # looks: the report then says "Not reached: the research was
+            # stopped before this part."
+        }
+        parts = {
+            "frame": {"items": [{"key": "case_stage", "label": "Stage", "value": STAGE}],
+                      "provisions": list(PROVISIONS), "unsettled": [], "unknown": []},
+            "authorities": {"results": cards, "total": len(cards)},
+            "plan": {"strategy": "Seeded fixture: the plan this run would have used.",
+                     "assumptions": ["The question is about criminal procedure."]},
+        }
+        execute(
+            "INSERT INTO matter_research_runs (organization_id, matter_id, question_id, kind, query, plan, scope, "
+            "coverage, result_ids, result, incomplete, status, created_by_user_id, finished_at) "
+            "VALUES (%s, %s, %s, 'deep', %s, %s, %s, %s, %s, %s, %s, 'cancelled', %s, NOW()) RETURNING id",
+            [int(m["organization_id"]), m["id"], question_id, QUESTION[:200],
+             as_jsonb({"steps": ["frame", "authorities", "similar", "contrary", "treatment", "provisions",
+                                 "position"]}),
+             as_jsonb({"options": {"write_position": True}}),
+             as_jsonb({"searched": [], "not_searched": []}), as_jsonb([]),
+             as_jsonb({"steps": steps, "parts": parts}),
+             as_jsonb([{"part": "similar", "label": "Looking for similar cases",
+                        "reason": "The matter does not record the three key terms a similar-case search needs."}]),
+             int(m["owner_user_id"])],
+            returning=True,
+        )
+        out["runs"].append("deep")
 
     return out
 
@@ -517,10 +624,25 @@ def purge(matter_uid: str) -> dict:
         "  AND source_label = %s RETURNING id",
         [m["id"], MARKER],
     )
+    # The stage and the relief, recorded for the comparison screen.
+    #
+    # ⚠️ **These leaked until 18 Dec 2026.** The block above deletes
+    # `field_key = 'provisions'` only, so the two facts added for the
+    # comparison survived every purge: `status` `user_confirmed`, the seed's
+    # own source label, and nothing to remove them. A fixture that outlives its
+    # purge is the one thing this file exists to prevent, because the next
+    # suite then starts against a matter the last one changed. Matched on the
+    # seed's own label, so a stage a lawyer recorded themselves is left alone.
+    frame_gone = gone(
+        "DELETE FROM matter_facts WHERE matter_id = %s AND field_key = ANY(%s) "
+        "  AND source_label = %s RETURNING id",
+        [m["id"], ["case_stage", "relief_sought"], MARKER],
+    )
     return {"matter": m["uid"], "saved_items": items_gone, "questions": qs_gone,
             "questions_taken_up": suggested_gone, "argument_records": recs_gone,
             "records_the_exits_made": derived_gone, "collections": coll_gone,
-            "exported_drafts": exports_gone, "runs": runs_gone, "provisions": provisions_gone}
+            "exported_drafts": exports_gone, "runs": runs_gone, "provisions": provisions_gone,
+            "frame": frame_gone}
 
 
 def main() -> int:
