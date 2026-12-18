@@ -79,6 +79,11 @@ from Backend.db import execute, fetch_all, fetch_one  # noqa: E402
 #: in front of the user on 15 Dec 2026.
 MARKER = "casespace-records-seed"
 
+#: The two Review rows. Titles are how the seed finds its own again.
+CONTRADICTION_TITLE = "The time of the arrest differs between two accounts"
+GAP_TITLE = "The seizure memo is not in the papers"
+ORDER_TITLE = "Interim protection granted, notice issued"
+
 #: The dev org's own matter ("Gurbaksh Singh Sibbia v. State of Punjab"), which
 #: the browser suite can reach with `AUTH_DISABLED=true` and no password.
 #: ⚠️ `test@madhav.example` has 2FA enrolled, so `check-auth.mjs` refuses to
@@ -305,6 +310,68 @@ def seed(matter_uid: str) -> dict:
             out["outcome_recorded"] = True
         else:
             out["outcome_recorded"] = "already there"
+
+        # ---- a contradiction and a gap -----------------------------------
+        #
+        # The Review screen reads `matter_records` of kinds `contradiction` and
+        # `gap`, and **this database held none of either**, so that whole screen
+        # rendered its empty state and nothing on it could be driven. They are
+        # created here rather than by `detect`, which reads the matter's
+        # documents with rules and a model and would give a different fixture
+        # each run.
+        #
+        # ⚠️ `dimension` is not decoration: `from_object._DIMENSION_WORDS` maps
+        # it to the words a suggested question is written with, so `time`
+        # produces "a discrepancy in **the time** of an event between two
+        # accounts". A dimension this map does not hold falls back to "the
+        # facts" and the question stops being about anything in particular.
+        out["review"] = {}
+        for kind, title, data in (
+            (
+                "contradiction",
+                CONTRADICTION_TITLE,
+                {
+                    "dimension": "time",
+                    "a": {"value": "11:30 pm", "quote": "The accused was apprehended at about 11:30 pm on the night "
+                                                        "in question.", "source_label": MARKER},
+                    "b": {"value": "2:15 am", "quote": "He was taken into custody at 2:15 am, after the raid had "
+                                                       "concluded.", "source_label": MARKER},
+                    "why_same": "both describe the moment of apprehension on the same night",
+                    "possible_explanation": "one records the time of the raid and the other the time of arrest",
+                },
+            ),
+            ("gap", GAP_TITLE, {"gap_type": "evidence", "basis": "The seizure memo is referred to in the case diary "
+                                                                 "but is not among the papers in this matter."}),
+            # ⚠️ **This one exists to have NOTHING suggested about it**, and it
+            # is the only kind on this matter that can. `from_object` has
+            # templates for seven of the nine record kinds and none for `order`,
+            # so "Research this" on it answers `none_found` — the state a
+            # screen must handle and the hardest one to reach, because the two
+            # kinds that reach it are `order` (which this matter held none of)
+            # and `timeline_event` (whose section has no detail route at all).
+            # A `hearing` with no question in its note answers the same way,
+            # but hearings open in `HearingPrepare`, not `RecordDetail`.
+            (
+                "order",
+                ORDER_TITLE,
+                {
+                    "court": "High Court of Punjab & Haryana",
+                    "order_type": "interim",
+                    "directions": ["Notice to issue.", "Interim protection from arrest until the next date."],
+                },
+            ),
+        ):
+            found = fetch_one(
+                "SELECT record_uid::text AS uid FROM matter_records "
+                " WHERE matter_id = %s AND kind = %s AND title = %s",
+                [matter["id"], kind, title],
+            )
+            if found:
+                out["already_there"] += 1
+                out["review"][kind] = found["uid"]
+                continue
+            row = records.create(matter_uid, kind, title, data=data, source={"label": MARKER}, who=principal)
+            out["review"][kind] = row["record_uid"]
 
         # ---- people -----------------------------------------------------
         out["people"] = []
