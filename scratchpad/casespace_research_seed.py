@@ -79,13 +79,20 @@ sys.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parents[2]
 
 from Backend.authz import resources as res  # noqa: E402
 from Backend.authz.principal import user_principal  # noqa: E402
-from Backend.casespace import records  # noqa: E402
+from Backend.casespace import facts, records  # noqa: E402
 from Backend.casespace.research import items, questions  # noqa: E402
 from Backend.db import as_jsonb, db_cursor, execute, fetch_all, fetch_one  # noqa: E402
 
 #: Stamped on everything this script writes, and the only thing `purge` matches
 #: on. A tag rather than a title, so the words a reader sees stay natural.
 MARKER = "casespace-research-seed"
+
+#: The provisions this matter is recorded as being about. Real ones: the
+#: provision page matches them against `legal_references`, where "Code of
+#: Criminal Procedure" reaches 5,777 judgments as a recorded reference and
+#: "Section 438 of the Code of Criminal Procedure" 1,448 as a text search --
+#: the two *methods* the screen has to keep apart.
+PROVISIONS = ("Section 438 of the Code of Criminal Procedure", "Article 21")
 
 #: The matter the seed targets by default: "Sameer vs. State Of Kerala", owned
 #: by the personal workspace of `test@madhav.example` (the account in
@@ -378,7 +385,40 @@ def seed(matter_uid: str) -> dict:
         runs_made.append("position")
     out["runs"] = runs_made
 
+    # --- the provisions this matter is about --------------------------------
+    #
+    # Recorded because two screens need it and neither could be exercised
+    # without it: a provision recorded here is the one way into the provision
+    # page, and `provisions` is also the richest "Research this" source there
+    # is — `from_object.suggest` generates two questions *per provision*
+    # ("What are the ingredients of an offence under X?", "What considerations
+    # govern bail in a case under X?") where every other field gives none.
+    #
+    # ⚠️ `provisions` is a `many` field, so `add_value` is the writer, not
+    # `set_value`: the latter would mark the previous provision outdated and
+    # leave the field holding one. A re-run is idempotent because the fact's
+    # value is matched before it is added.
+    recorded = [str(v.get("value")) for v in _field_values(matter_uid, "provisions", p)]
+    added = []
+    for name in PROVISIONS:
+        if name not in recorded:
+            facts.add_value(matter_uid, "provisions", name, source={"label": MARKER}, who=p)
+            added.append(name)
+    out["provisions"] = {"added": added, "already_there": [n for n in PROVISIONS if n in recorded]}
+
     return out
+
+
+def _field_values(matter_uid: str, key: str, p) -> list[dict]:
+    """What a field already holds, so the seed can be run twice."""
+    try:
+        view = facts.field_view(matter_uid, key, who=p)
+    except Exception:  # noqa: BLE001  -- nothing recorded yet is not an error here
+        return []
+    value = view.get("value")
+    if isinstance(value, list):
+        return [v for v in value if isinstance(v, dict)]
+    return [value] if isinstance(value, dict) else []
 
 
 def purge(matter_uid: str) -> dict:
@@ -459,9 +499,28 @@ def purge(matter_uid: str) -> dict:
         "  AND artifact_type = ANY(%s) RETURNING id",
         [m["id"], ["research_memo", "authority_list"]],
     )
+    # ⚠️ **A question taken up from a suggestion is not `QUESTION`.** Its text
+    # comes from `from_object`'s own templates, so the delete above misses it
+    # entirely — what identifies it is `origin = 'suggested'`, which only
+    # `transfer.question_from_suggestion` writes. Its runs are already gone
+    # with it only because it has none; anything that searched one would need
+    # the same read-ids-first treatment as above.
+    suggested_gone = gone(
+        "DELETE FROM matter_research_questions WHERE matter_id = %s AND origin = 'suggested' RETURNING id",
+        [m["id"]],
+    )
+    # The provisions recorded for the provision page and the field suggestions.
+    # Matched on the seed's own source label, so a provision a lawyer recorded
+    # themselves is left alone.
+    provisions_gone = gone(
+        "DELETE FROM matter_facts WHERE matter_id = %s AND field_key = 'provisions' "
+        "  AND source_label = %s RETURNING id",
+        [m["id"], MARKER],
+    )
     return {"matter": m["uid"], "saved_items": items_gone, "questions": qs_gone,
-            "argument_records": recs_gone, "records_the_exits_made": derived_gone,
-            "collections": coll_gone, "exported_drafts": exports_gone, "runs": runs_gone}
+            "questions_taken_up": suggested_gone, "argument_records": recs_gone,
+            "records_the_exits_made": derived_gone, "collections": coll_gone,
+            "exported_drafts": exports_gone, "runs": runs_gone, "provisions": provisions_gone}
 
 
 def main() -> int:
