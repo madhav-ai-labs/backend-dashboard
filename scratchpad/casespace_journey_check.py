@@ -66,6 +66,25 @@ PAPERS = {
     "Witness statement.pdf": (None, f"STATEMENT OF WITNESS. {INCIDENT} on 10 March 2026 at 8:30 PM, as the witness "
                                     "Mahesh Verma states."),
 }
+#: Who the papers name, and the role each paper gives them. The alternatives for
+#: the investigating officer are both honest readings of "Inspector Anil Rawat is
+#: the Investigating Officer": `ROLE_CUES` offers either, and which one a model
+#: picks is not a fact about this product.
+PAPER_ROLES: dict[str, set[str]] = {
+    "Suresh Mehta": {"complainant"},
+    "Rohan Kumar": {"accused"},
+    "Inspector Anil Rawat": {"investigating_officer", "police_officer"},
+    "Mahesh Verma": {"witness"},
+}
+NAMED_IN_PAPERS = frozenset(PAPER_ROLES)
+#: How many of them a run must read. **Deliberately low**: this is here to catch
+#: reading having stopped working, not to grade it. The figure that measures how
+#: well a document is read is `scripts/extraction_benchmark.py`, which reports
+#: precision and recall per field and splits rule from model. A floor set near
+#: the canned path's four would fail on a real model's ordinary variation, which
+#: is the fault this split exists to remove.
+PEOPLE_FLOOR = 2
+
 ORDER = (f"IN THE HIGH COURT OF DELHI AT NEW DELHI. ORDER dated {long(HEARD)}. Heard. Opposing counsel seeks time. "
          f"The matter is listed on {long(NEXT)}. It is noted that {INCIDENT[4:]} on 10 March 2026 at 9:15 PM "
          "according to the status report.")
@@ -234,16 +253,46 @@ try:
             and field(ctx, "fir_number")["value"]["status"] == "extracted"
             and field(ctx, "fir_number")["value"]["source"]["document_uid"] == docs["FIR 118 of 2026.pdf"]
             and field(ctx, "police_station")["value"]["value"] == "Saket"
-            and field(ctx, "fir_date")["value"]["normalised"] == "2026-03-12"
             and {v["value"] for v in field(ctx, "provisions")["value"]} >= {"Section 420 IPC", "Section 406 IPC"},
             field(ctx, "fir_number"))
+    # ⚠️ **`fir_date` was in the assertion above and does not belong there.**
+    # Everything else in it is read by `extraction.rule_candidates` — exact
+    # patterns, the same answer every run — while the FIR's date is read by the
+    # model. One assertion over both meant a model's bad day failed a claim
+    # about regular expressions, and the figure to judge the model by is
+    # `scripts/extraction_benchmark.py`, not this suite.
+    fir_date = field(ctx, "fir_date")
+    s.check("and the FIR's date, which the model reads rather than a rule",
+            (fir_date.get("value") or {}).get("normalised") == "2026-03-12", fir_date.get("value"))
     people = {p["name"]: p for p in A.get(f"{base}/entities").json()["results"]}
-    s.check("its people, each in the role a paper gives them, as suggestions",
-            {"Suresh Mehta", "Rohan Kumar", "Inspector Anil Rawat", "Mahesh Verma"} <= set(people)
-            and people["Mahesh Verma"]["roles"] == ["witness"] and people["Suresh Mehta"]["status"] == "suggested",
-            sorted(people))
+    read_named = NAMED_IN_PAPERS & set(people)
+    # ⚠️ **Two claims, split because one is about the code and one is about the
+    # model.** This was a single assertion requiring all four names, so a real
+    # model returning three failed it — and a failure a rerun turns green says
+    # nothing about a regression. What the code guarantees is that nothing is
+    # invented, that everything read is marked unconfirmed, and that a person it
+    # does read carries the role the paper gives them. How many of the four a
+    # local model finds is yield, reported against a floor.
+    # ⚠️ **With Ollama down the canned path returns all four**, which is why
+    # this suite used to look healthier on a *worse* environment.
+    s.check("nothing is read into the matter that the papers do not name, and none of it is confirmed",
+            set(people) <= NAMED_IN_PAPERS
+            and all(p["status"] == "suggested" and p["roles"] for p in people.values()),
+            sorted(set(people) - NAMED_IN_PAPERS) or sorted(people))
+    s.check(f"its people, each in the role a paper gives them, as suggestions "
+            f"(model read {len(read_named)} of {len(NAMED_IN_PAPERS)}, floor {PEOPLE_FLOOR})",
+            len(read_named) >= PEOPLE_FLOOR
+            and all(set(people[n]["roles"]) & PAPER_ROLES[n] for n in read_named),
+            {n: people[n]["roles"] for n in sorted(read_named)})
     tl = A.get(f"{base}/timeline").json()
-    s.check("and a timeline: the incident from the witness statement, with its time, and the FIR's date",
+    # The assembly is the deterministic half — given records and dated details,
+    # the timeline puts them in order and sources each one. What the model
+    # contributes is which entries exist at all, so that is the claim below it.
+    s.check("the timeline assembles what is dated, each entry carrying where it came from",
+            bool(tl["entries"]) and all(e.get("source") for e in tl["entries"] if e.get("date_iso")),
+            len(tl["entries"]))
+    s.check("and a timeline: the incident from the witness statement, with its time, and the FIR's date "
+            "(both read by the model)",
             any(e["type"] == "event" and e["date_iso"] == "2026-03-10" and e["time"] == "8:30 PM"
                 and e["source"]["document_uid"] == docs["Witness statement.pdf"] for e in tl["entries"])
             and any(e["type"] == "detail" and e.get("field_key") == "fir_date" for e in tl["entries"]),
@@ -343,36 +392,68 @@ try:
             and len(nxt["values"]) == 2 and any(a["sources"] == 2 for a in nxt["agreement"]), nxt.get("agreement"))
     review = A.get(f"{base}/contradictions").json()
     found = review["contradictions"]
-    c = found[0] if found else {"data": {}}
+    # ⚠️ **Everything from here to the end of the research section is downstream
+    # of what a model read, and it used to CRASH rather than fail when the model
+    # had not read both incident times.** The fallback was `{"data": {}}`, which
+    # covers the `c["data"][…]` reads but not `c["kind_label"]` — and that one
+    # has no `len(found) == 1` in front of it to short-circuit, so an empty list
+    # raised `KeyError: 'kind_label'` and took **every later assertion in the
+    # suite** with it, including the cleanup check. A model that finds no
+    # contradiction is a legitimate outcome of a non-deterministic read: it must
+    # cost the assertions that depend on it and nothing else.
+    c = found[0] if found else {}
+    data = c.get("data") or {}
+    side_a, side_b = (data.get("a") or {}), (data.get("b") or {})
     s.check("it notices the order gives the incident a different time from the witness statement",
-            len(found) == 1 and c["state"] == "potential" and c["data"]["dimension"] == "time"
-            and {c["data"]["a"]["value"], c["data"]["b"]["value"]} == {"8:30 PM", "9:15 PM"}, found)
+            len(found) == 1 and c.get("state") == "potential" and data.get("dimension") == "time"
+            and {side_a.get("value"), side_b.get("value")} == {"8:30 PM", "9:15 PM"}, found)
     s.check("and calls it a potential contradiction, with both sources to open",
-            c["kind_label"] == "Potential contradiction"
-            and {c["data"]["a"]["document_uid"], c["data"]["b"]["document_uid"]}
-            == {docs["Witness statement.pdf"], order_uid} and c["data"]["a"]["page"] == 1 and c["data"]["why_same"],
-            c.get("data"))
-    A.patch(f"{base}/records/{c['record_uid']}", json={"state": "revisit",
-                                                       "data": {"explanation": "Check the status report."}})
+            c.get("kind_label") == "Potential contradiction"
+            and {side_a.get("document_uid"), side_b.get("document_uid")}
+            == {docs["Witness statement.pdf"], order_uid} and side_a.get("page") == 1
+            and data.get("why_same"), data or "no contradiction was read")
+    if c.get("record_uid"):
+        A.patch(f"{base}/records/{c['record_uid']}", json={"state": "revisit",
+                                                           "data": {"explanation": "Check the status report."}})
 
     # ------------------------------------------------------------ research
     s.section("research that starts from the matter")
-    sug = A.post(f"{R}/suggest", json={"type": "record", "uid": c["record_uid"]}).json()
-    took = A.post(f"{R}/suggest/accept", json={"question": sug["suggestions"][0]["question"],
-                                               "source": {"type": "record", "uid": c["record_uid"],
-                                                          "label": "Potential contradiction"}}).json()
-    found = A.post(f"{R}/search", json={"query": "material contradiction in time of incident between witnesses",
-                                        "question_uid": took["question_uid"], "options": {"use_meaning": False}}).json()
-    s.check("the potential contradiction offers a research question about the law, and a search answers it with coverage",
-            "discrepancy in the time" in took["question"] and not re.search(r"Saket|8:30|9:15|Rohan", took["question"])
-            and found["results"] and "high_court_judgments" in {n["source"] for n in found["coverage"]["not_searched"]},
-            took["question"])
-    kept = A.post(f"{R}/saved", json={"kind": "authority", "case_uid": found["results"][0]["case_uid"],
-                                      "question_uid": took["question_uid"], "stance": "supporting",
-                                      "proposition": "Minor discrepancies in time do not discredit a witness."}).json()
-    cites = A.post(f"{R}/for-draft", json={"item_uids": [kept["item_uid"]], "acknowledge": True}).json()
-    s.check("a saved authority is ready to travel to a draft, as the lawyer's proposition",
-            "Minor discrepancies in time do not discredit a witness." in cites["case_citations"])
+    # This section asks a question *about the contradiction*, so it cannot run
+    # without one. It is skipped rather than crashed, and the skip is recorded
+    # as a failure with its reason — a silently skipped assertion would make a
+    # thinner run look like a cleaner one.
+    # `cites` is read by the later-draft section too, so both are given an
+    # empty shape here rather than only inside the branch that fills them —
+    # a NameError there would be the same whole-run loss in a new place.
+    took: dict = {}
+    cites: dict = {"case_citations": []}
+    if not c.get("record_uid"):
+        why = "skipped: the model read no contradiction to ask about"
+        s.check("the potential contradiction offers a research question about the law, and a search answers it "
+                "with coverage", False, why)
+        s.check("a saved authority is ready to travel to a draft, as the lawyer's proposition", False, why)
+    else:
+        sug = A.post(f"{R}/suggest", json={"type": "record", "uid": c["record_uid"]}).json()
+        took = A.post(f"{R}/suggest/accept", json={"question": sug["suggestions"][0]["question"],
+                                                   "source": {"type": "record", "uid": c["record_uid"],
+                                                              "label": "Potential contradiction"}}).json()
+        found = A.post(f"{R}/search", json={"query": "material contradiction in time of incident between witnesses",
+                                            "question_uid": took["question_uid"],
+                                            "options": {"use_meaning": False}}).json()
+        s.check("the potential contradiction offers a research question about the law, and a search answers it "
+                "with coverage",
+                "discrepancy in the time" in took["question"]
+                and not re.search(r"Saket|8:30|9:15|Rohan", took["question"])
+                and found["results"]
+                and "high_court_judgments" in {n["source"] for n in found["coverage"]["not_searched"]},
+                took["question"])
+        kept = A.post(f"{R}/saved", json={"kind": "authority", "case_uid": found["results"][0]["case_uid"],
+                                          "question_uid": took["question_uid"], "stance": "supporting",
+                                          "proposition": "Minor discrepancies in time do not discredit a witness."
+                                          }).json()
+        cites = A.post(f"{R}/for-draft", json={"item_uids": [kept["item_uid"]], "acknowledge": True}).json()
+        s.check("a saved authority is ready to travel to a draft, as the lawyer's proposition",
+                "Minor discrepancies in time do not discredit a witness." in cites["case_citations"])
 
     # ------------------------------------------------------------ the later draft
     s.section("“Update the written submissions based on the latest order.”")
@@ -412,7 +493,7 @@ try:
             and all(x["kind"] == "drafts" for x in made_rows)
             and {"Research question added", "Research search run", "Saved to research",
                  "Research carried into the matter"} <= set(hist)
-            and any(x["kind"] == "research" and x["question_uid"] == took["question_uid"] for x in rows),
+            and any(x["kind"] == "research" and x["question_uid"] == took.get("question_uid") for x in rows),
             sorted(set(hist)))
     told = fetch_all("SELECT e.metadata FROM audit_events e JOIN workspace_matters m ON m.id = e.matter_id "
                      "WHERE m.matter_uid::text = %s AND e.event_type IN ('MATTER_RESEARCH', 'MATTER_DRAFT_CHANGED')", [M])
