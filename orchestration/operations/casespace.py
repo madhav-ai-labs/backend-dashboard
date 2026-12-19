@@ -66,7 +66,13 @@ def _dedupe(payload: dict[str, Any], tenant) -> str | None:
     # One reading of one version of a document's text. A re-read after the
     # bytes changed carries a different `content_hash`; one asked for by hand
     # carries `again`.
-    return f"read:{payload.get('document_uid')}:{payload.get('content_hash') or ''}:{payload.get('again') or ''}"
+    #
+    # ⚠️ **`from_window` is part of the key because a resumed reading is a
+    # different job, not a replay.** Without it the continuation a long
+    # document queues for itself is deduped against the run that queued it and
+    # silently dropped, which is the same stall this was meant to end.
+    return (f"read:{payload.get('document_uid')}:{payload.get('content_hash') or ''}:"
+            f"{payload.get('again') or ''}:{int(payload.get('from_window') or 0)}")
 
 
 def _read(ctx: JobContext) -> ExecutorResult:
@@ -77,7 +83,10 @@ def _read(ctx: JobContext) -> ExecutorResult:
     uid = ctx.payload["document_uid"]
     scope = cs_scope.for_job(ctx.tenant, ctx.payload, "extract")
     done = documents.reading_progress(uid)
-    start = int(done.get("windows_done") or 0) if done.get("version") == extraction.PROMPT_VERSION else 0
+    # What an earlier run of *this* prompt version already read. A different
+    # version is not resumed, it is re-read from the beginning.
+    prior = done if done.get("version") == extraction.PROMPT_VERSION else {}
+    start = int(prior.get("windows_done") or 0)
     model = get_settings().ollama_model
 
     def generate(prompt: str) -> str:
@@ -107,13 +116,44 @@ def _read(ctx: JobContext) -> ExecutorResult:
                                                                          "available. Reading will resume when it is."})
             raise JobDeferred(exc.detail, delay_s=MODEL_DOWN_PAUSE_S) from None
         raise
+    # A run stops either at the end of the document or on its window budget.
+    # Budget-stopped and having made progress, it queues the next run itself;
+    # `result["windows"] > start` is what stops a run that read nothing from
+    # re-queueing for ever.
+    continuing = not result["complete"] and result["windows"] > start
+    # The counts are the document's, not this run's. `record_reading` merges
+    # into one object per document, so each run must add to what is there or a
+    # resumed reading would report only its last stretch.
+    #
+    # ⚠️ `dropped` is deliberately NOT one of these. It is a count in the
+    # document's metadata but a dict of reasons in `result`, and `reading_finished`
+    # sums `result["dropped"].values()` -- so folding the running total into the
+    # dict handed to it replaces that dict with an int and the job dies in
+    # `reading_finished`. It is accumulated separately, just below.
+    running = {k: int(prior.get(k) or 0) + int(result[k] or 0)
+               for k in ("recorded", "proposed", "events", "people")}
+    dropped_total = int(prior.get("dropped") or 0) + sum(result["dropped"].values())
     documents.record_reading(uid, {
-        "state": "read" if result["complete"] else "partly_read", "version": extraction.PROMPT_VERSION,
-        "windows_done": result["windows"], "pages_read": result["pages_read"], "complete": result["complete"],
-        "recorded": result["recorded"], "proposed": result["proposed"], "dropped": sum(result["dropped"].values()),
-        "events": result["events"], "people": result["people"],
-    }, finished=True)
-    documents.reading_finished(uid, result)
+        "state": "reading" if continuing else ("read" if result["complete"] else "partly_read"),
+        "version": extraction.PROMPT_VERSION,
+        "windows_done": result["windows"],
+        # A run that read nothing new has no page of its own to report, and
+        # must not erase the page an earlier run reached.
+        "pages_read": result["pages_read"] if result["pages_read"] is not None else prior.get("pages_read"),
+        "complete": result["complete"], **running, "dropped": dropped_total,
+    }, finished=not continuing)
+    if continuing:
+        from Backend.orchestration import request_manager as rm
+        try:
+            rm.submit("casespace.read_document", {**ctx.payload, "from_window": result["windows"]}, ctx.tenant)
+        except OrchestrationError as exc:
+            # The allowance or the queue says not now. The reading stops here
+            # and says so rather than claiming it is still going.
+            documents.record_reading(uid, {"state": "partly_read", "reason": exc.detail}, finished=True)
+            documents.reading_finished(uid, {**result, **running})
+    else:
+        # Said once per reading, with the whole document's counts.
+        documents.reading_finished(uid, {**result, **running})
     return ExecutorResult(
         status=JobStatus.SUCCEEDED,
         result={k: result[k] for k in ("recorded", "proposed", "skipped", "conflicting", "affects", "dropped",
