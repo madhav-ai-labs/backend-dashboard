@@ -1028,7 +1028,7 @@ document's `processing` says which have happened.
 |---|---|
 | `processing` | Stored; its text is not extracted yet |
 | `indexed` | Text extracted and searchable |
-| `reading` / `read` / `partly_read` | Madhav is reading it, has read it, or read as far as the limit |
+| `reading` / `read` / `partly_read` | Madhav is reading it (including between runs on a long document), has read it, or stopped before the end and says so |
 | `partial` | Some pages have no text layer; the rest was read |
 | `no_text` | Nothing in it could be read (pictures of pages) |
 | `stored` | A kind of file that is kept and opened, not read |
@@ -1056,8 +1056,36 @@ document's `processing` says which have happened.
 - **It runs here.** Reading a document is `local_only`. With the local model down the job waits
   without using an attempt, the document says the reading is waiting, and nothing is sent anywhere.
   A job that is interrupted resumes at the window it had reached.
-- **A long document** is read up to 40 windows (about 120 passages) and then says it stopped:
-  `partly_read`, with the last page read.
+- **A long document is read across several runs, 40 windows (about 120 passages) at a time.**
+  `extraction.MAX_WINDOWS` budgets **one run**, counted from where the last one stopped; a run that
+  stops on its budget rather than at the end of the document queues the next itself, and the
+  document reads `reading` until it is done. The figures on the document — details recorded,
+  proposed, events, people, dropped — are added up across the runs, and the uploader is told once,
+  with the whole document's counts.
+  ⚠️ **It was an absolute ceiling until 19 December 2026, and that made a long document unreadable
+  rather than slow.** The loop ran `while window < MAX_WINDOWS` while the next run starts from the
+  recorded `windows_done`, so a document needing more windows stopped at exactly 40, reported
+  `partly_read`, and `while 40 < 40` then made **every re-read a silent no-op** — reading nothing,
+  reporting `partly_read` again, and overwriting `pages_read` with null. Measured on this database:
+  `SAMEER-FINAL-FILED-SLP` is 125 passages, needs 42 windows, and had been stuck 6 passages from
+  the end with no way to finish. `casespace.read_document`'s registration already said reading
+  "yields and resumes"; now it does. A run that makes no progress does not re-queue, so this cannot
+  loop, and a refused allowance leaves `partly_read` with the reason.
+- ⚠️ **The document's type decides whether an uploaded order is ever recorded, so a misfiled order
+  used to produce nothing at all.** `casespace/hearings.py::order_from_document` returns on its
+  first line unless the type is `court_order` or `judgment` — and an empty Court orders section
+  looks exactly like a matter with no orders in it. Two things were wrong, fixed 19 December 2026:
+  `documents/classifier.py` tested `affidavit` and `petition` **before** `court_order`, and
+  `petition` matched a bare `\bapplication\b`, which is in the first page of most orders ("this
+  application is allowed") — a filed Special Leave Petition on this database was classified
+  `affidavit`. The rules are now two lists, because a **file name states what a paper is** while a
+  **body mentions every type in passing**: the name list is generous, the body list is anchored to
+  the paper's own heading. A line that merely *starts* with the word is not a heading — "Order dated
+  14-03-1978 passed by the High Court" is a petition quoting the order it challenges. Spaced-out
+  headings ("J U D G M E N T") are matched anywhere, since no prose spaces a word's letters out.
+  `order_from_document` now also accepts a paper whose own opening says it is an order
+  (`classifier.reads_as_order`), so being misfiled is recoverable; a lawyer's own `document_type`
+  still wins over all of it.
 - **Details.** `PATCH /documents/{uid}` takes `document_type` (25 types) and `details`: date,
   source, author, description, tags. A type a lawyer set is not replaced when the document is read
   again.
