@@ -1400,6 +1400,41 @@ sentence addressed to a model is withheld from them.
 runs them (read-only). No lawyer has yet reviewed what the right answers are, so the items are
 marked unreviewed and the script reports what was found and prints no score.
 
+**Reading a document is measured separately, and it is scored.**
+`compliance/extraction_benchmark.json` holds seven papers with known contents and what a reader would
+record from each — fields, people in roles, dated events, and a `must_not` list of readings that
+would be wrong — and `scripts/extraction_benchmark.py` runs the real readers over them. It writes
+nothing and touches no matter: the packs carry `matter_id = 0` and no database is involved.
+
+It escapes the rule above because its ground truth is **what a paper says** — a name, a date, an FIR
+number, a section — which is checkable by reading the paper printed beside the labels, where a
+research question's expected citations need a lawyer. `reviewed` on each paper records whether anyone
+has signed the labels off, and the report says plainly that it measures the extractor against a
+careful reader of synthetic papers, not against legal correctness.
+
+Two halves. **The rule pass is deterministic** — exact patterns, no model, runs with Ollama down —
+so its figure is a regression test: **9 of 9**, and a drop is a code change. **The model pass is
+reported against a floor**, never asserted, because a local model gives a different subset each run.
+Measured with `qwen3` on 19 December 2026: **12–13 of 14** fields across runs, and 0 `must_not`
+violations every time. **Quote the range, not a run** — that spread, on an unchanged tree, is exactly
+why the model half is read as a floor. The
+report names every refused line with the reader's own reason (`not_stated`, `not_about_field`,
+`covered_by_rule`, `instruction_in_source`), which is the most useful thing in it.
+
+⛔ **It found a real defect on its first proper run.** The prompt's template reads
+`FIELD <name> | VALUE <the value…>`, and a local model copies it literally. `_LINE`'s `VALUE\W{0,3}`
+ate the leading bracket while nothing ate the trailing one, so a value arrived as `10 March 2026>`,
+which is in no passage, and **every field line the model wrote was refused `value_not_in_source`** —
+while its `PERSON` lines, written unbracketed, came through, so a document looked half-read rather
+than broken. `extraction.WRAPPERS` now strips `<>` along with the quote characters four sites already
+stripped; the value is still checked against the passage, so nothing is trusted more than before.
+The witness statement went 0 of 3 to 3 of 3. `_PERSON`'s role group needed a regex change instead,
+because `[A-Za-z_ ]+?` cannot hold a `>` and the line simply failed to match — and an unmatched
+`PERSON` line is not even recorded as dropped.
+
+⛔ **No figure from it may reach a lawyer's screen.** It is an instrument for whoever is building the
+extractor; the screens go on saying `rule`, `model` and `User-confirmed` in words.
+
 Measured with `qwen3:8b` on 12 October 2026 in a matter recording its court, stage and one
 provision: a search in 13 s cold (11.7 s of it the embedding model loading once; about 1 s warm),
 45 judgments from six routes; a research position in 26 s, kept, verified, citing three of its
@@ -1695,6 +1730,7 @@ failing, and heavy work runs under a statement timeout.
 | `scripts/check_duplicates.py` | Report duplicate or inconsistent case metadata |
 | `scripts/research_check.py`, `scripts/test_parse_inputs.py` | Checks, see above |
 | `scripts/research_benchmark.py` | Run the research questions in `compliance/research_benchmark.json` against the corpus and report what was found. Read-only. Prints no score while the items are unreviewed. `--list`, `--only`, `--json` |
+| `scripts/extraction_benchmark.py` | Read the labelled papers in `compliance/extraction_benchmark.json` with the real readers and report hits, misses, extras and why each refused line was refused. Writes nothing, touches no matter, needs no database. The rule pass runs with no model and is deterministic; `--model` adds the model pass, which is reported as a floor. Exits 1 on a `must_not` violation. `--list`, `--model`, `--json` |
 | `scripts/check_secrets.py` | Scan the tracked files of both repositories for credentials. Reports the file and line, never the value. Run it before a commit. |
 | `scratchpad/policy_firm_seed.py` | A throwaway firm owned by the dev user, for suites that need an organization context. The default dev workspace is `org_type: individual`, and the policy screen is organization-only. Prints the **slug**: `DEV_ORG_SLUG` is what chooses the dev workspace, and `DEV_ORG_ID` is read by nothing. |
 | `scripts/policy_status.py` | What publishing a notice would do, before you do it: which notices are published, why an unpublished one is blocked, and **how many accounts would be prompted at once**. Read-only. |
