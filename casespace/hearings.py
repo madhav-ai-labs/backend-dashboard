@@ -35,6 +35,7 @@ from Backend.casespace import facts, fields, links, records
 from Backend.casespace.facts import Candidate, ContextError
 from Backend.casespace.fields import FieldError
 from Backend.db import as_jsonb, db_cursor, fetch_all, fetch_one, to_jsonable
+from Backend.documents import classifier
 
 _DATE = (r"(\d{1,2}[./-]\d{1,2}[./-]\d{2,4}|\d{4}-\d{1,2}-\d{1,2}|"
          r"\d{1,2}(?:st|nd|rd|th)?[\s,.-]+[A-Za-z]{3,9}\.?(?:[\s,.-]+\d{4})?|"
@@ -413,7 +414,10 @@ def prepare(matter_uid: str, record_uid: str, *, who: Principal | None = None) -
 # An uploaded order
 # ---------------------------------------------------------------------------
 
-ORDER_TYPES = ("court_order", "judgment")
+#: Re-exported so the one list of order types lives beside the rules that
+#: decide them. `classifier.reads_as_order` is the second half of the same
+#: question and must not drift from this.
+ORDER_TYPES = classifier.ORDER_TYPES
 _ORDER_DATE = re.compile(r"(?i)\b(?:dated|date of (?:order|decision|judgment)|order dated|pronounced on|"
                          r"decided on|this the)\s*[:\-]?\s*" + _DATE)
 
@@ -426,7 +430,17 @@ def order_from_document(cur, matter: Resource, passages: list[dict[str, Any]]) -
     Returns what was recorded and the candidates for the engine. Read by
     patterns; everything is marked as extracted, with its page.
     """
-    if not passages or passages[0].get("document_type") not in ORDER_TYPES:
+    # ⚠️ **The stored type alone used to decide this, and a misfiled order then
+    # produced no record at all** -- silently, because an empty Court orders
+    # section looks exactly like a matter with no orders in it. The type is a
+    # guess by `documents/classifier.py`, and before 19 Dec 2026 that guess
+    # tested `affidavit` and `petition` ahead of `court_order`. A paper whose
+    # own first page is headed ORDER or J U D G M E N T is an order whatever it
+    # was filed as, so it is read as one.
+    if not passages:
+        return {"order": None, "candidates": []}
+    if (passages[0].get("document_type") not in ORDER_TYPES
+            and not classifier.reads_as_order(passages[0].get("text") or "")):
         return {"order": None, "candidates": []}
     first = passages[0]
     date_text, page, quote = None, first.get("page"), None
