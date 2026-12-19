@@ -179,6 +179,9 @@ try:
     fx.member(firm, dave, "junior_lawyer")           # in the firm, not on the matter
     m1 = fx.matter(firm, alice, "Rohan Kumar")
     m2 = fx.matter(firm, alice, "Other matter")
+    # Its own matter, so the misfiled-judgment section cannot disturb the order
+    # and hearing counts the sections around it assert.
+    m3 = fx.matter(firm, alice, "Misfiled judgment")
     for user in (bob, carol):
         fx.assign(firm, m1, user, "drafter")
     A, B, C, D, E = (api.as_user(u, o) for u, o in ((alice, firm), (bob, firm), (carol, firm), (dave, firm),
@@ -600,6 +603,26 @@ try:
             and calendar(m1, h2["record_uid"])["starts_at"].date() == ORDER_NEXT
             and A.get(f"{base}/records", params={"kind": "hearing"}).json()["total"] == 2, moved)
 
+    s.section("a judgment nobody filed as one is still recorded as an order")
+    # ⚠️ Every order assertion above uploads with `document_type="court_order"`
+    # already set, which is the case that always worked. This is the case that
+    # did not: a real judgment whose FILE NAME says nothing and whose heading is
+    # spaced out, as Indian judgments are. Before 19 Dec 2026 the classifier's
+    # `\bjudgment\b` could not match "J U D G M E N T", so the paper was filed
+    # `document`, `order_from_document` returned on its first line, and the
+    # matter's Court orders section stayed empty with nothing to say why.
+    spaced = upload(A, m3, "scan_0042.pdf",
+                    ["IN THE HIGH COURT OF KERALA AT ERNAKULAM\n\nJ U D G M E N T\n\n"
+                     f"Dated {long(H1)}. Heard counsel for the parties. The appeal is dismissed."])
+    drain(firm)
+    typed = A.get(f"/documents/{spaced}").json()
+    made = A.get(f"/casespace/{m3.uid}/records", params={"kind": "order"}).json()["results"]
+    s.check("the spaced heading is read as a judgment, by the paper's own words",
+            typed["document_type"] == "court_order", typed.get("document_type"))
+    s.check("and it becomes an order of the matter, dated from the paper, read by a rule",
+            len(made) == 1 and made[0]["status"] == "extracted" and made[0]["method"] == "rule"
+            and made[0]["date_iso"] == H1.isoformat(), made)
+
     s.section("an order's date, where nobody has said otherwise")
     lone = upload(A, m2, "Listing order.pdf", [ORDER], "court_order")
     drain(firm)
@@ -910,7 +933,7 @@ try:
                         "WHERE organization_id = %s AND event_type IN ('MATTER_RECORD_CHANGED', 'MATTER_ENTITY_CHANGED', "
                         "'MATTER_LINK_CHANGED')", [firm.id])
     s.check("every change wrote an audit event carrying the matter, and none carries a title, a name or a passage",
-            len(events_) > 30 and all(e["matter_id"] in (m1.id, m2.id) for e in events_)
+            len(events_) > 30 and all(e["matter_id"] in (m1.id, m2.id, m3.id) for e in events_)
             and not re.search(r"Rohan|Vijay|arrest|Saket|rejoinder|CCTV", str([e["metadata"] for e in events_])),
             len(events_))
     s.check("someone outside the matter cannot read its history", st(E.get(f"{base}/history")) == 404)
