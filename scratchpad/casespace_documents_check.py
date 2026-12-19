@@ -324,17 +324,31 @@ try:
     s.check("a second document saying the same thing is corroboration",
             arrest["state"] == "known" and arrest["agreement"] == [{"value": "14 March 2026", "sources": 2}], arrest)
 
-    s.section("a long document is read a window at a time, and says how far it got")
+    s.section("a long document is read a window at a time, and gets to the end")
     long_pdf = pdf([f"Page {i}. The witness statement continues on this page without stating anything else."
                     for i in range(1, 6)])
+    # One window per run, over a document that needs two: the budget is per run.
     extraction.MAX_WINDOWS = 1
     up = upload(A, m1, "long statement.pdf", long_pdf)
     uid3 = up.json()["document_uid"]
-    drain(firm)
+    ended = drain(firm)
     part = A.get(f"/documents/{uid3}").json()["processing"]
-    s.check("read as far as the limit, it is partly read, not read",
-            part["state"] == "partly_read" and part["reading"]["complete"] is False
-            and part["reading"]["pages_read"] == 3, part)
+    reads = [how for op, how in ended if op == "casespace.read_document"]
+    # ⚠️ This asserted `partly_read` until 19 Dec 2026, and that was the bug
+    # rather than the contract: `MAX_WINDOWS` was an absolute ceiling, so a
+    # document needing more windows than the budget stopped there for ever --
+    # and since the next run resumes from the recorded `windows_done`, the loop
+    # `while windows_done < MAX_WINDOWS` could never run again, making every
+    # re-read a silent no-op. A run now budgets its own work and queues the
+    # next, so a long document finishes across several runs.
+    s.check("budgeted one window at a time, it queues its own next run until the document is done",
+            len(reads) > 1 and all(how == "succeeded" for how in reads)
+            and part["state"] == "read" and part["reading"]["complete"] is True, (reads, part.get("reading")))
+    # `windows_done` is in the stored progress, not in the document view.
+    progress3 = documents.reading_progress(uid3)
+    s.check("and the figures are the document's, carried across the runs, not just the last run's",
+            part["reading"]["pages_read"] == 5 and progress3["windows_done"] == 2
+            and progress3["complete"] is True, progress3)
     extraction.MAX_WINDOWS = real_windows
 
     s.section("a reading that is interrupted resumes where it stopped")
