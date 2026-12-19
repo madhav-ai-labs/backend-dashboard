@@ -65,7 +65,20 @@ STYLE = "matter_reading"
 #: How many passages the model is given at a time. A passage is about 450
 #: words; three leave a local model room to answer.
 WINDOW = 3
-#: A document longer than this many windows is read this far and says so.
+#: How many windows **one run** reads before it stops and lets the next run
+#: carry on. A budget per run, not a ceiling on the document.
+#:
+#: ⚠️ **It was an absolute ceiling until 19 Dec 2026, and that made a long
+#: document unreadable rather than slow.** `reading.read` looped
+#: `while window < MAX_WINDOWS`, so a document needing more windows than this
+#: stopped at exactly 40 and reported `partly_read` — and because the next run
+#: starts from the recorded `windows_done`, `while 40 < 40` never entered the
+#: loop, so **every re-read was a silent no-op** that read nothing, reported
+#: `partly_read` again and overwrote `pages_read` with null. Measured on this
+#: database: `SAMEER-FINAL-FILED-SLP` is 125 passages, needs 42 windows, and
+#: had been stuck 6 passages short of the end with no way to finish.
+#: `casespace.read_document`'s own registration already said reading "yields
+#: and resumes", which is what this now allows.
 MAX_WINDOWS = 40
 
 
