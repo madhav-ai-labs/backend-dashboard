@@ -150,9 +150,13 @@ def read(scope: MatterScope, document_uid: str, *, generate: Callable[[str], str
     batch = batch_for(document_uid)
     total = _empty()
     window = max(0, int(start))
+    # `MAX_WINDOWS` budgets *this run*, counted from where the last one stopped,
+    # so a document longer than one run's budget finishes across several runs
+    # instead of stalling forever at the cap. See `extraction.MAX_WINDOWS`.
+    limit = window + extraction.MAX_WINDOWS
     complete = False
     last_page: int | None = None
-    while window < extraction.MAX_WINDOWS:
+    while window < limit:
         if between is not None:
             between()
         _document(scope, document_uid)
