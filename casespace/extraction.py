@@ -250,6 +250,23 @@ _LINE = re.compile(
     r"^\W*FIELD\W{0,3}([A-Za-z_]+)\s*\|\s*VALUE\W{0,3}(.+?)\s*\|\s*SOURCE\W{0,3}(D\d+)\W{0,3}"
     r"(?:\s*\|\s*QUOTE\W{0,3}(.+?))?\W*$",
     re.IGNORECASE | re.MULTILINE)
+#: Characters a model wraps a value in, stripped from both ends before the
+#: value is checked against the passage. Stripping is safe because the check
+#: still happens: a value is believed because it is in the passage, never
+#: because of how it was punctuated.
+#:
+#: ⚠️ **The angle brackets are the prompt's own placeholder, and leaving them
+#: out cost every field line this model wrote.** The template reads
+#: `FIELD <name> | VALUE <the value, in the passage's own words> | SOURCE <…>`,
+#: and a local model copies it literally: `VALUE <10 March 2026>`. `_LINE`'s
+#: `VALUE\W{0,3}` then eats the *leading* bracket and nothing ate the trailing
+#: one, so the value arrived as `10 March 2026>` — which is in no passage, so
+#: it was refused `value_not_in_source`. Its PERSON lines, which it wrote
+#: unbracketed, came through, so the document looked half-read rather than
+#: broken. Measured on qwen3 by `scripts/extraction_benchmark.py`, 19 Dec 2026:
+#: the witness statement went 0 of 3 to 3 of 3 on this one change.
+WRAPPERS = "\"'“”<>"
+
 _DATE_TEXT = re.compile(
     r"\b(\d{1,2}[./-]\d{1,2}[./-]\d{2,4}|\d{4}-\d{1,2}-\d{1,2}|"
     r"\d{1,2}(?:st|nd|rd|th)?[\s,.-]+[A-Za-z]{3,9}\.?[\s,.-]+\d{4}|[A-Za-z]{3,9}\.?\s+\d{1,2}(?:st|nd|rd|th)?,?\s+\d{4})\b")
@@ -373,8 +390,8 @@ def parse_reading(text: str, pack: ContextPack, *, model_name: str | None = None
     dropped: list[dict[str, str]] = []
     seen: set[tuple[str, str]] = set()
     for m in _LINE.finditer(text or ""):
-        key, value, label = m[1].strip().lower(), m[2].strip().strip("\"'“”"), m[3].upper()
-        quote = (m[4] or "").strip().strip("\"'“”") or None
+        key, value, label = m[1].strip().lower(), m[2].strip().strip(WRAPPERS), m[3].upper()
+        quote = (m[4] or "").strip().strip(WRAPPERS) or None
         f = known.get(key)
         passage = by_label.get(label)
         if f is None:
@@ -432,8 +449,15 @@ def read_window(pack: ContextPack, generate: Callable[[str], str], *, model_name
 _EVENT = re.compile(
     r"^\W*EVENT\W{0,3}(.+?)\s*\|\s*(?:TIME\W{0,3}(.*?)\s*\|\s*)?WHAT\W{0,3}(.+?)\s*\|\s*SOURCE\W{0,3}(D\d+)\W*$",
     re.IGNORECASE | re.MULTILINE)
+#: ⚠️ The `\W{0,3}` after the role group is the counterpart of `WRAPPERS`, and
+#: it is needed because stripping cannot reach this one: the role is matched by
+#: `[A-Za-z_ ]+?`, which cannot hold a `>`, so `ROLE <witness>` made the whole
+#: line fail to match — and an unmatched PERSON line is **not even recorded as
+#: dropped**, so the person disappeared with no diagnostic at all. The lazy
+#: group cannot skip word characters, so this still reads "investigating
+#: officer" whole.
 _PERSON = re.compile(
-    r"^\W*PERSON\W{0,3}(.+?)\s*\|\s*ROLE\W{0,3}([A-Za-z_ ]+?)\s*\|\s*SOURCE\W{0,3}(D\d+)\W*$",
+    r"^\W*PERSON\W{0,3}(.+?)\s*\|\s*ROLE\W{0,3}([A-Za-z_ ]+?)\W{0,3}\|\s*SOURCE\W{0,3}(D\d+)\W*$",
     re.IGNORECASE | re.MULTILINE)
 
 #: Words that say a sentence gives a person this role.
@@ -478,7 +502,8 @@ def parse_events(text: str, pack: ContextPack) -> tuple[list[dict[str, Any]], li
     dropped: list[dict[str, str]] = []
     seen: set[tuple[str, str]] = set()
     for m in _EVENT.finditer(text or ""):
-        when, clock, what, label = m[1].strip(), (m[2] or "").strip(" -"), m[3].strip().strip("\"'“”"), m[4].upper()
+        when, clock, what, label = (m[1].strip().strip(WRAPPERS), (m[2] or "").strip(" -").strip(WRAPPERS),
+                                    m[3].strip().strip(WRAPPERS), m[4].upper())
         passage = by_label.get(label)
         iso = fields.parse_date(when.strip(" .,"))
         if passage is None:
@@ -531,7 +556,7 @@ def parse_people(text: str, pack: ContextPack) -> tuple[list[dict[str, Any]], li
     dropped: list[dict[str, str]] = []
     seen: set[tuple[str, str]] = set()
     for m in _PERSON.finditer(text or ""):
-        name, role, label = m[1].strip().strip("\"'“”"), m[2].strip().casefold().replace(" ", "_"), m[3].upper()
+        name, role, label = m[1].strip().strip(WRAPPERS), m[2].strip().casefold().replace(" ", "_"), m[3].upper()
         passage = by_label.get(label)
         if passage is None:
             dropped.append({"field": "person", "reason": "unknown_source"})
