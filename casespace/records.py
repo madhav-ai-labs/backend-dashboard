@@ -328,18 +328,80 @@ def listing(matter_uid: str, *, kind: str | None = None, state: str | None = Non
     page = rows[offset:offset + limit]
     by_state: dict[str, int] = {}
     by_kind: dict[str, int] = {}
+    by_status: dict[str, int] = {}
     for r in rows:
         by_state[r["state"]] = by_state.get(r["state"], 0) + 1
         by_kind[r["kind"]] = by_kind.get(r["kind"], 0) + 1
+        by_status[r["status"]] = by_status.get(r["status"], 0) + 1
     # `by_kind` is what a nav badge needs: every kind this reader may see,
     # counted in the one read that already walked the rows. Without it a screen
     # wanting the count of six sections asks six times, or — as the matter
     # sub-nav did until the record sections had screens — counts the legacy
     # `workspace_matters.metadata` arrays instead and disagrees with them.
     # Filtered by `state` or `q` when those are given, like `total`.
+    #
+    # `reading` is the one thing a record section needs that its own rows cannot
+    # tell it: whether an empty list means nothing was read or a paper was read
+    # and held none of this kind. ⚠️ **It is attached here rather than fetched
+    # per section on purpose.** Nine sections asking for the document list
+    # separately is nine requests against a pool of ten, which is the failure
+    # that already presents as "Could not reach the Madhav API". One bounded
+    # aggregate on a request the screen was making anyway costs no connection.
+    #
+    # `by_status` is counted in the same walk and for the same reason: the
+    # overview needs to know how much of what reading recorded is still
+    # unchecked, and a second query would both cost a connection (the pool
+    # is 10) and have to re-derive this reader's visibility.
     return {"results": [_view(r, docs) for r in page], "total": len(rows),
             "has_more": offset + len(page) < len(rows), "by_state": by_state, "by_kind": by_kind,
+            "by_status": by_status, "reading": reading_state(matter, p),
             "may_edit": bool(spec) and guard.check("section.edit", res.section(matter, spec.section), who=p).allowed}
+
+
+def reading_state(matter: Resource, who: Principal | None) -> dict[str, Any]:
+    """How far reading has got on this matter's papers, as counts and nothing else.
+
+    A section whose list is empty needs to tell two different facts apart: that
+    nothing has been read yet, and that papers were read and held none of its
+    kind. A lawyer retries or inspects the first and writes the entry by hand in
+    the second, so one sentence for both is wrong whichever way it is worded.
+
+    ⚠️ **Counts only — no title, no uid, no document type.** This travels on
+    every record listing, and a record section is not a place that may name a
+    document the reader cannot open.
+    """
+    if not guard.check("document.view", res.in_matter(matter, "document", feature="documents"), who=who).allowed:
+        # Not a refusal to report: a reader who cannot see the documents is told
+        # nothing about them, and the section falls back to its plain wording.
+        return {"known": False}
+    from Backend.casespace import scope as cs_scope
+    from Backend.documents.service import processing_view
+
+    # Through the scope, which is the one door a matter's documents reach code
+    # by (`authz_leakage_check`). The guard above is the permission check.
+    rows = cs_scope.document_states(matter)
+
+    states: dict[str, int] = {}
+    for row in rows:
+        state = processing_view(dict(row))["state"]
+        states[state] = states.get(state, 0) + 1
+    return {"known": True, "documents": len(rows), "by_state": states,
+            "read": states.get("read", 0),
+            "working": states.get("processing", 0) + states.get("reading", 0) + states.get("queued", 0),
+            # `partly_read` is its own answer and is not "read": the paper has
+            # more in it, so a kind absent from the matter may still be in the
+            # part nobody has reached.
+            "incomplete": states.get("partly_read", 0) + states.get("partial", 0),
+            "unreadable": states.get("failed", 0) + states.get("no_text", 0),
+            # ⚠️ **`indexed` is stored and searchable and NOT read**, and leaving
+            # it out of this count is what made the state invisible: measured on
+            # the dev matter 21 December 2026, all six documents are `indexed`
+            # and none is read, working, incomplete or unreadable — so a section
+            # asking "why am I empty?" got no answer from any of the four and
+            # fell back to the sentence that cannot tell the two cases apart.
+            # This is the "uploaded but not yet read" state the specification's
+            # §14.2 names, and on this deployment it is the common one.
+            "unread": states.get("indexed", 0) + states.get("stored", 0)}
 
 
 def _load(matter: Resource, record_uid: str, who: Principal) -> tuple[dict, dict[int, dict]]:
