@@ -212,6 +212,16 @@ try:
     s.check("it is indexed by meaning on this machine, where that is switched on",
             p["semantic"] == bool(settings.enable_embeddings)
             and (not settings.enable_embeddings or stored["processing"]["embedded"] == 2), stored["processing"])
+    # A passage longer than the embedder's 256-token window is read in several
+    # overlapping windows and pooled, rather than cut off at the window with the
+    # rest dropped in silence (`retrieval/embedder.py`). What is asserted is that
+    # the bookkeeping is kept -- NOT that this fixture pooled anything, because
+    # its pages are short and a short passage must go on taking exactly one
+    # window. A fixture that pooled would be asserting the wrong thing.
+    if settings.enable_embeddings:
+        s.check("and how many windows each passage needed is recorded",
+                stored["processing"].get("embedding_widest") == 1
+                and stored["processing"].get("embedding_pooled") == 0, stored["processing"])
     s.check("a document cannot move its own page numbers",
             extract_worker._own_marker("x\n[Page 9]\ny") == "x\n(Page 9)\ny"
             and documents.chunk_text("[Page 1]\none two\n(Page 9)\nthree", paged=True)[0]["page_number"] == 1)
