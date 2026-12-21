@@ -459,8 +459,20 @@ def order_from_document(cur, matter: Resource, passages: list[dict[str, Any]]) -
         if m := _NEXT.search(passage["text"]):
             when = _iso(m.group(1), near=iso)
             if when:
+                # ⚠️ **A listing on or before the paper's own date is the hearing
+                # that paper came out of, not the next one.** Measured 21
+                # December 2026, the one document on this database stating a
+                # listing is an order of 13 November 2024 reading "Listed on
+                # 13.11.2024" — its own hearing. Read as a next date it would
+                # schedule a hearing two years in the past and present it as the
+                # matter's next confirmed one, which is the failure §11.4 of the
+                # specification names. Where the paper carries no date of its
+                # own, future and past cannot be established and the reading is
+                # left as it was.
+                past = iso is not None and when <= iso
                 candidates.append(Candidate(
-                    field_key="next_hearing_date", value=m.group(1).strip(" .,"), status="extracted",
+                    field_key="last_hearing_date" if past else "next_hearing_date",
+                    value=m.group(1).strip(" .,"), status="extracted",
                     origin="order", method="rule", document_id=passage.get("document_id"),
                     page_number=passage.get("page"), chunk_index=passage.get("chunk_index"),
                     quote=" ".join(passage["text"][max(0, m.start() - 60):m.end() + 60].split())))
