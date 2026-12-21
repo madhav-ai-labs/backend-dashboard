@@ -87,6 +87,11 @@ try:
                    "casespace/scope.py",
                    "authz/admin.py", "sharing/service.py", "sharing/external.py", "orchestration/versions.py",
                    "admin/service.py", "scripts/authz_backfill.py", "scripts/backfill_notifications.py",
+                   # A maintenance report over stored documents' types, run by
+                   # hand with no principal at all, like the backfills above.
+                   # It reads `document_type` and text and writes only
+                   # `document_type`, never a record and never `legal_cases`.
+                   "scripts/document_reclassify.py",
                    # Counts only, for staff diagnostics under an approved grant.
                    "support/service.py",
                    # Retention schedules and exports read document ROWS (never
