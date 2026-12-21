@@ -1787,6 +1787,68 @@ and cannot use the index, so it tokenises every paragraph in the corpus on every
 side is unaccented to match (`immutable_unaccent`). The case vector covers title, parties, case
 number, primary citation and summary.
 
+### A passage is indexed whole
+
+⚠️ **`model.encode` truncates a text longer than the model's window and says nothing about it**, and
+for most of a matter's passages that is what it was doing. `all-MiniLM-L6-v2` reads **256 tokens**;
+`documents/chunker.py` cuts a passage at **450 words**, which is about 650 tokens of legal English,
+because citations, section numbers and Indian party names all split into several. The chunker and
+the embedder were never reconciled.
+
+Measured 22 Dec 2026 on this database, over the matter's own passages:
+
+| | |
+|---|---|
+| passages carrying a vector | 261 |
+| longer than the 256-token window | **139 (53.3%)**, the longest 687 tokens |
+| tokens sitting outside the index | **10,901** |
+
+So a lawyer searching their own matter by meaning could not reach the second half of most of their
+own papers. **The effect was measured rather than assumed**: take a phrase from a passage's own tail
+— text certainly past the window — and ask which passage it matches.
+
+| a passage asked for by a phrase from its own tail | truncated | whole passage |
+|---|---|---|
+| found first | **18.7%** (26 of 139) | **74.8%** (104 of 139) |
+| mean rank | **43.2** | **3.2** |
+
+113 of 139 ranked better and 2 worse. `cosine(stored, whole)` on the over-window passages averaged
+**0.900** (min 0.780) — close enough that nothing looked broken, far enough that the tail was
+unreachable.
+
+**`retrieval/embedder.py` now reads a long passage in overlapping windows and pools them** —
+`_windows` cuts at `max_seq_length - 2` tokens with `WINDOW_OVERLAP = 32` so a sentence cut by one
+boundary is whole in a neighbour, and `_pool` takes the mean of the unit vectors and re-normalises.
+`embed_texts_windowed` returns the vectors **and how many windows each passage needed**, which
+`embed_document` stores as `processing.embedding_pooled` and `embedding_widest`: a truncated vector
+looks like any other, so without that count there is no way to tell a passage indexed whole from
+one indexed before this was true.
+
+- ⛔ **The passage was not made smaller to suit the model.** It is what a lawyer reads, what a fact
+  quotes, and what `chunk_index` on a stored fact and record points at. Only the index over it was
+  widened. Re-chunking would have invalidated every stored citation into a passage.
+- ✅ **A passage that already fits is bit-identical.** The control: all 122 of them recomputed at
+  `cosine = 1.000000`. Two `encode` calls at most either way, so upload cost is unchanged.
+- ⚠️ **Batching changes the last bits.** A transformer pads to the longest text in its batch, so the
+  same passage encoded beside different neighbours differs by about `8.9e-08`. Assert batch-vs-single
+  agreement **to a tolerance**; `embedding_window_check.py` did it exactly and failed against correct
+  code on its first run.
+- ⛔ **The corpus is not touched.** `legal_semantic_chunks` is 560,581 rows, roughly 38.5% of them
+  over the same window, and it belongs to the separate project this code reads and never migrates.
+  Nothing ranks a matter vector against a corpus one — corpus retrieval has its own path and reports
+  itself lexical-only without pgvector (`research/retrieval.py:109`) — so fixing one side creates no
+  mismatch with the other.
+- `retrieval/embedder.py` loaded the bare `all-MiniLM-L6-v2` while `config.py` reported
+  `sentence-transformers/all-MiniLM-L6-v2` and `documents/service.py` stored *that* — the same
+  weights under two names. It now loads the configured name. ⚠️ **This had split no indexed data**:
+  all 261 vectors are under the configured name, and the 20 rows under the bare name carry no vector
+  and come from `authz_fixture.py`. A latent divergence closed, not a live defect repaired.
+
+**The vectors already written are still the truncated ones.** `scripts/embedding_rewindow.py`
+reports them and, with `--apply`, rewrites `embedding_json` and `embedding_model` and nothing else —
+no passage text, no `chunk_index`, no page, no record, no fact. Like every other `--apply` script
+here, it is the user's to run.
+
 ---
 
 ## Database
@@ -1841,6 +1903,7 @@ failing, and heavy work runs under a statement timeout.
 | `scripts/research_check.py`, `scripts/test_parse_inputs.py` | Checks, see above |
 | `scripts/research_benchmark.py` | Run the research questions in `compliance/research_benchmark.json` against the corpus and report what was found. Read-only. Prints no score while the items are unreviewed. `--list`, `--only`, `--json` |
 | `scripts/extraction_benchmark.py` | Read the labelled papers in `compliance/extraction_benchmark.json` with the real readers and report hits, misses, extras and why each refused line was refused. Writes nothing, touches no matter, needs no database. The rule pass runs with no model and is deterministic; `--model` adds the model pass, which is reported as a floor. Exits 1 on a `must_not` violation. `--list`, `--model`, `--json` |
+| `scripts/embedding_rewindow.py` | Report the matter passages indexed truncated — longer than the embedder's 256-token window — and with `--apply` re-embed them whole. Writes only `embedding_json` and `embedding_model`, never a passage, a `chunk_index` or a record, and never the corpus. `--matter <uid>` for one matter. Dry run by default. |
 | `scripts/check_secrets.py` | Scan the tracked files of both repositories for credentials. Reports the file and line, never the value. Run it before a commit. |
 | `scratchpad/policy_firm_seed.py` | A throwaway firm owned by the dev user, for suites that need an organization context. The default dev workspace is `org_type: individual`, and the policy screen is organization-only. Prints the **slug**: `DEV_ORG_SLUG` is what chooses the dev workspace, and `DEV_ORG_ID` is read by nothing. |
 | `scripts/policy_status.py` | What publishing a notice would do, before you do it: which notices are published, why an unpublished one is blocked, and **how many accounts would be prompted at once**. Read-only. |
