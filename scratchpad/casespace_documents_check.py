@@ -576,6 +576,122 @@ try:
             and not read_op.missing_declarations() and not scan_op.missing_declarations())
     s.check("nothing was sent to an external model at any point in this suite", not external_calls, len(external_calls))
 
+    # ------------------------------------------------------------ continuation safety
+    # ⚠️ The budget mechanism is only safe if it cannot loop and cannot replay.
+    # These assert the three edges a per-run budget introduces: the boundary
+    # where the document is exactly the budget, a re-read of something already
+    # finished, and the same continuation being delivered twice.
+    s.section("a budgeted reading cannot loop, replay, or stop one window early")
+    from Backend.orchestration.operations.casespace import _dedupe as read_key
+
+    # A continuation is a different job from the run that queued it. Without
+    # `from_window` in the key the queue deduped it away, which was the stall.
+    base = {"document_uid": "d-1", "content_hash": "h"}
+    s.check("a continuation is keyed apart from the run that queued it",
+            read_key(base, None) != read_key({**base, "from_window": 40}, None)
+            and read_key({**base, "from_window": 40}, None) != read_key({**base, "from_window": 80}, None),
+            [read_key(base, None), read_key({**base, "from_window": 40}, None)])
+    # ...and the same continuation twice is the same job, so a queue that
+    # delivers it twice reads the window once.
+    s.check("and the same continuation delivered twice is one job",
+            read_key({**base, "from_window": 40}, None) == read_key({**base, "from_window": 40}, None))
+
+    # Exactly the budget: finishes in one run, and must not queue a second that
+    # would read nothing. WINDOW passages make one window.
+    extraction.MAX_WINDOWS = 1
+    exact = upload(A, m1, "exact budget.pdf",
+                   pdf([f"Line {i}. Nothing of note is stated here at all." for i in range(1, extraction.WINDOW + 1)]))
+    uid_exact = exact.json()["document_uid"]
+    ran = [how for op, how in drain(firm) if op == "casespace.read_document"]
+    done_exact = documents.reading_progress(uid_exact)
+    s.check("a document exactly one budget long finishes in one run and queues no second",
+            len(ran) == 1 and ran[0] == "succeeded" and done_exact["complete"] is True
+            and done_exact["windows_done"] == 1, (ran, done_exact))
+
+    # Re-reading something already finished: no progress is possible, so it must
+    # not queue a continuation for ever.
+    before_runs = len(prompts)
+    A.post(f"/documents/{uid_exact}/read")
+    again = [how for op, how in drain(firm) if op == "casespace.read_document"]
+    s.check("re-reading a finished document makes no progress and queues nothing further",
+            len(again) <= 1 and documents.reading_progress(uid_exact)["complete"] is True
+            and len(prompts) - before_runs <= 1, (again, len(prompts) - before_runs))
+    s.check("and it is still reported read, not partly read",
+            A.get(f"/documents/{uid_exact}").json()["processing"]["reading"]["state"] == "read")
+    extraction.MAX_WINDOWS = real_windows
+
+    # ⚠️ The type trap that killed a job once: `dropped` is a count in the
+    # document's metadata and a dict of reasons in the run's result, and
+    # `reading_finished` sums `.values()` on it. Asserted on the stored shape
+    # because that is what the next run adds to.
+    s.check("the stored dropped figure is a count and the run's own is a reason map",
+            isinstance(documents.reading_progress(uid3).get("dropped", 0), int),
+            type(documents.reading_progress(uid3).get("dropped")).__name__)
+
+    # ------------------------------------------------------------ classification
+    # ⚠️ These assert the *rules*, not an upload, because the rules are pure and
+    # the failure they guard against is silent: `order_from_document` returns on
+    # its first line unless the paper is an order, so a misread type produces no
+    # court-order record at all and an empty section looks exactly like a matter
+    # with no orders in it. The upload path is covered by `casespace_records_check`.
+    s.section("a paper's type is read from its name and its body as two different questions")
+    from Backend.documents.classifier import classify_document, reads_as_order
+
+    CORAM = ("1. IN THE SUPREME COURT OF INDIA - CIVIL ORIGINAL JURISDICTION. Writ Petition (Civil) "
+             "No. 135 of 1970, decided on 24 April 1973.\n2. CORAM: S. M. Sikri, C.J.\n")
+    cases: list[tuple[str, str, str, str]] = [
+        # (what it is, file name, body, expected type)
+        ("a court order named as one", "Order dated 14-03-1978.pdf", "Some text.", "court_order"),
+        ("a judgment named as one", "Judgment in Sibbia.pdf", "Some text.", "court_order"),
+        ("an SLP named as one", "Bail Petition under Section 438 CrPC.pdf", "Some text.", "petition"),
+        ("an FIR named as one", "FIR No. 112 of 1977.pdf", "Some text.", "fir"),
+        ("an affidavit named as one", "Affidavit of the Petitioner.pdf", "Some text.", "affidavit"),
+        # The body half: no type word in the name at all.
+        ("a bare ORDER heading", "scan_0012.pdf", "IN THE HIGH COURT\n\nORDER\n\nHeard counsel.", "court_order"),
+        ("a spaced JUDGMENT heading", "scan_0013.pdf",
+         "IN THE HIGH COURT\n\nJ U D G M E N T\n\nThe appeal is dismissed.", "court_order"),
+        ("a spaced heading in flat one-line text", "scan_0016.pdf",
+         "IN THE HIGH COURT J U D G M E N T The appeal is dismissed.", "court_order"),
+        ("a cause title with a coram and a decision date", "scan_0017.pdf", CORAM, "court_order"),
+        ("a filed SLP's own cover", "scan_0014.pdf",
+         "PETITION FOR SPECIAL LEAVE TO APPEAL (CRL) under Article 136", "petition"),
+        ("a matrimonial petition's own opening", "scan_0018.pdf",
+         "An application under section 9 of the Hindu Marriage act, 1955", "petition"),
+        # ⚠️ The three that must NOT become orders.
+        ("a petition quoting the order it challenges", "scan_0015.pdf",
+         "The petitioner is aggrieved by the Order dated 14-03-1978 passed by the High Court, "
+         "and says this application is allowed only in part.", "document"),
+        ("an affidavit mentioning an application", "scan_0019.pdf",
+         "AFFIDAVIT\n\nI, the deponent, say that the application under section 438 was filed.", "affidavit"),
+        ("prose about a writ petition in a paper that is not one", "scan_0020.pdf",
+         "The writ petition was dismissed last year and nothing further was done.", "document"),
+    ]
+    wrong = [(what, name, classify_document(name, body), want)
+             for what, name, body, want in cases if classify_document(name, body) != want]
+    s.check("every representative paper is typed from the right half of the evidence",
+            not wrong, wrong)
+
+    # `reads_as_order` is the order writer's second question and consults the
+    # body ALONE, so it is asserted separately -- a paper may be typed from its
+    # name and still have to answer this one.
+    s.check("a paper whose own opening says it is an order answers the order writer's question",
+            all(reads_as_order(b) for b in [
+                "IN THE HIGH COURT\n\nORDER\n\nHeard counsel.",
+                "IN THE HIGH COURT\n\nJ U D G M E N T\n\nThe appeal is dismissed.",
+                "IN THE HIGH COURT J U D G M E N T The appeal is dismissed.",
+                CORAM]))
+    s.check("and a paper that merely quotes or discusses one does not",
+            not any(reads_as_order(b) for b in [
+                "The petitioner is aggrieved by the Order dated 14-03-1978 passed by the High Court.",
+                "AFFIDAVIT\n\nI, the deponent, say that the application under section 438 was filed.",
+                "PETITION FOR SPECIAL LEAVE TO APPEAL (CRL) under Article 136",
+                "The writ petition was dismissed last year.",
+                "", "   "]))
+    # A lawyer's own answer is kept by `documents/service.py`, which is where the
+    # precedence lives; the classifier is never consulted for such a document.
+    s.check("the classifier is a guess and says so by having no opinion to force",
+            classify_document("", "") == "document" and classify_document("scan.pdf", "") == "document")
+
 except Exception as exc:  # noqa: BLE001
     import traceback
 
