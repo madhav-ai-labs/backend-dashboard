@@ -28,7 +28,8 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from Backend.utils.text import CASE_NAME as _CASE_NAME, CITATION as _CITATION
+from Backend.utils.text import (CASE_NAME as _CASE_NAME, CITATION as _CITATION,
+                               is_party_name as _is_party_name, tidy_case_name as _tidy_name)
 from Backend.drafting.content import iter_blocks
 
 #: A statute reference: one or more sections, then the enactment they are of.
@@ -71,29 +72,6 @@ _ARTICLE = re.compile(r"\bArticles?\s+(\d{1,3}[A-Z]?)\b")
 #: pattern must allow a trailing `.` — "v." and initials like "S.C." need it —
 #: so a sentence-ending stop is captured too, and "…Union of India" and
 #: "…Union of India." were filed as two different authorities.
-_KEEPS_ITS_STOP = re.compile(r"\b(?:[A-Z]|Ltd|Pvt|Co|Anr|Ors|Inc|Corp|Govt|Sons|Bros)\.$")
-
-
-#: Words a pleading puts *before* a case name. The shared pattern matches a run
-#: of capitalised words, so a sentence beginning "See Maneka Gandhi v. …" hands
-#: back "See Maneka Gandhi" as the petitioner — and the same authority then
-#: appears twice in the table under two names.
-_SIGNAL = re.compile(
-    r"^(?:See(?:\s+also)?|In|Per|Also|And|Cf\.?|Followed(?:\s+in)?|Applied(?:\s+in)?|"
-    r"Relying\s+on|Reliance\s+on|Citing|Compare|Accord)\s+",
-    re.IGNORECASE,
-)
-
-
-def _tidy_name(name: str) -> str:
-    """A case name without the sentence's own punctuation or lead-in."""
-    cleaned = re.sub(r"\s+", " ", name).strip().rstrip(",;:")
-    cleaned = _SIGNAL.sub("", cleaned).strip()
-    if cleaned.endswith(".") and not _KEEPS_ITS_STOP.search(cleaned):
-        cleaned = cleaned[:-1].rstrip()
-    return cleaned
-
-
 def _label(block: dict[str, Any]) -> str:
     """Where a block sits, as a reader would cite it."""
     number = block.get("number")
@@ -118,12 +96,20 @@ def collect(content: str) -> dict[str, list[dict[str, Any]]]:
             continue
         where = _label(block)
 
-        for found in _CASE_NAME.finditer(text):
+        hits = list(_CASE_NAME.finditer(text))
+        for position, found in enumerate(hits):
+            # A span that swallowed a court's own heading is not a case name.
+            if not (_is_party_name(found.group(1)) and _is_party_name(found.group(2))):
+                continue
+            # ⚠️ A citation belongs to a name only while no other name stands
+            # between them, or this table cites one judgment's reporter
+            # reference against another judgment's name.
+            next_name = hits[position + 1].start() if position + 1 < len(hits) else len(text)
             name = _tidy_name(found.group(0))
             entry = cases.setdefault(name.lower(), {"name": name, "citations": [], "at": []})
             # A citation within the same block is this case's, which is how a
             # pleading writes one: "X v. Y, (2020) 4 SCC 1".
-            tail = text[found.end(): found.end() + 80]
+            tail = text[found.end(): min(found.end() + 80, next_name)]
             cited = _CITATION.search(tail)
             if cited:
                 reported = re.sub(r"\s+", " ", cited.group(0)).strip()
