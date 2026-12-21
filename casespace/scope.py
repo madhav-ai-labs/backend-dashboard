@@ -172,6 +172,41 @@ def document_index(matter: Resource, ids: Sequence[int]) -> dict[int, dict[str, 
     return {int(r["id"]): dict(r) for r in rows}
 
 
+def document_text(matter: Resource, document_id: int) -> str:
+    """The whole extracted text of one of the matter's documents.
+
+    ⚠️ **This exists because the stored passages have no line breaks.** Measured
+    21 December 2026, every chunk on this database holds zero newlines — the
+    chunker normalises whitespace — so a paper whose text carries 92 to 137 line
+    breaks has none in its passages. A reader that works line by line (a heading
+    and the list under it, `extraction.listed_under`) can therefore see nothing
+    in a pack and must read the document's own text.
+
+    ⛔ **The caller must already have authorized this document.** It is scoped to
+    the matter and the organization, and that is all this does: it is the door
+    the leakage check allows, not a permission check. `reading.scan` proves the
+    document readable with `scope.documents(uids=[…])` before it gets here.
+    """
+    row = fetch_one("SELECT extracted_text FROM workspace_documents WHERE id = %s AND matter_id = %s "
+                    "AND organization_id = %s AND is_deleted = false",
+                    [int(document_id), matter.id, matter.org_id])
+    return str((row or {}).get("extracted_text") or "")
+
+
+def document_states(matter: Resource) -> list[dict[str, Any]]:
+    """Just enough of each of the matter's documents to say how far reading got.
+
+    Three columns, no title, no uid and no text: the caller turns these into
+    counts so a section whose list is empty can tell "nothing has been read yet"
+    from "the papers were read and held none of this kind". Those are different
+    facts and a lawyer acts differently on each.
+    """
+    return [dict(r) for r in fetch_all(
+        "SELECT extraction_status, mime_type, metadata FROM workspace_documents "
+        "WHERE matter_id = %s AND organization_id = %s AND is_deleted = false "
+        "AND retention_state <> 'archived'", [matter.id, matter.org_id])]
+
+
 def _snippet(text: str, needle: str, width: int = 220) -> str:
     """The stretch of a passage around the first word of the query found in it."""
     flat = " ".join(str(text or "").split())
