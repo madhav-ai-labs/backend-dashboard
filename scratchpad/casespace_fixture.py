@@ -40,15 +40,28 @@ def pdf(pages: Sequence[str]) -> bytes:
         page = writer.add_blank_page(width=595, height=842)
         if not text:
             continue
-        lines, words, current = [], text.split(), ""
-        for word in words:
-            if len(current) + len(word) + 1 > 85:
+        # ⚠️ **A newline the author wrote is kept, and that matters to what can
+        # be tested at all.** This used to be `text.split()` over the whole page,
+        # which flattened every line break and re-wrapped at 85 characters -- so
+        # a fixture could not represent a heading on its own line, while a real
+        # PDF's extracted text on this database carries 92 to 137 of them. Any
+        # reader that works line by line (`extraction.listed_under`) therefore
+        # found nothing in a fixture and everything in production, which is the
+        # worst direction for a test to be wrong in. Long lines still wrap.
+        lines: list[str] = []
+        for paragraph in (text or "").split("\n"):
+            if not paragraph.strip():
+                lines.append("")
+                continue
+            current = ""
+            for word in paragraph.split():
+                if len(current) + len(word) + 1 > 85:
+                    lines.append(current)
+                    current = word
+                else:
+                    current = f"{current} {word}".strip()
+            if current:
                 lines.append(current)
-                current = word
-            else:
-                current = f"{current} {word}".strip()
-        if current:
-            lines.append(current)
         body = "BT /F1 10 Tf 40 800 Td 13 TL " + " ".join(f"({_escape(line)}) Tj T*" for line in lines) + " ET"
         stream = DecodedStreamObject()
         stream.set_data(body.encode("latin-1", errors="replace"))
