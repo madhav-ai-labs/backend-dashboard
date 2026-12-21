@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import secrets
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -476,24 +477,90 @@ def embed_document(document_uid: str) -> dict[str, Any]:
                      [doc["id"]])
     reason = None
     vectors = None
+    windows: list[int] = []
     if not rows:
         reason = "no_text"
     elif not get_settings().enable_embeddings:
         reason = "switched_off"
     else:
-        from Backend.retrieval.embedder import embed_texts_batch
+        from Backend.retrieval.embedder import embed_texts_windowed
 
-        vectors = embed_texts_batch([r["chunk_text"] for r in rows])
-        if vectors is None:
+        done = embed_texts_windowed([r["chunk_text"] for r in rows])
+        if done is None:
             reason = "model_unavailable"
+        else:
+            vectors, windows = done
     model = get_settings().embedding_model if vectors else None
+    # How many windows each passage had to be read in. A passage longer than the
+    # model's window is read in several and pooled, rather than cut off at the
+    # window and the rest silently dropped -- see `retrieval/embedder.py`. The
+    # count is stored so a passage indexed whole can be told from one indexed
+    # before that was true, which no reader could otherwise see.
+    widest = max(windows) if vectors and windows else 1
+    pooled = sum(1 for n in (windows if vectors else []) if n > 1)
     with db_cursor(commit=True) as cur:
         for row, vector in zip(rows, vectors or []):
             cur.execute("UPDATE workspace_document_chunks SET embedding_json = %s, embedding_model = %s WHERE id = %s",
                         [as_jsonb(vector), model, row["id"]])
         _set_processing(cur, int(doc["id"]), {"embedded": len(vectors or []), "embedding_model": model,
-                                              "embedding_skipped": reason, "indexed_at": _now()})
-    return {"embedded": len(vectors or []), "skipped": reason}
+                                              "embedding_skipped": reason, "indexed_at": _now(),
+                                              "embedding_pooled": pooled, "embedding_widest": widest})
+    return {"embedded": len(vectors or []), "skipped": reason, "pooled": pooled, "widest": widest}
+
+
+def indexed_passages(*, matter_uid: str | None = None) -> list[dict[str, Any]]:
+    """Every passage of a matter's documents that carries a vector.
+
+    For maintenance that has to re-index them — `scripts/embedding_rewindow.py`
+    rewrites the vectors of passages embedded before a long one was read in
+    windows rather than truncated at the model's window.
+
+    ⛔ **It lives here because chunks are read in three places and this is one of
+    them.** `authz_leakage_check` holds `workspace_document_chunks` to
+    `documents/service.py`, `admin/service.py` and `casespace/scope.py`, which is
+    tighter than the rule on documents generally and deliberately so: a chunk is
+    the document's text. A maintenance script does not need to know the table's
+    shape, and adding it to that set to save a function would have widened the
+    narrowest rule in the file.
+
+    ⚠️ **No principal is checked, and no caller may serve this to a reader.** It
+    is the same standing as `scripts/authz_backfill.py`: a hand-run maintenance
+    read over every organization at once. `casespace/scope.py` is the door a
+    *reader's* passages come through.
+    """
+    where = "c.embedding_json IS NOT NULL AND d.is_deleted = false"
+    params: list[Any] = []
+    if matter_uid:
+        where += " AND m.matter_uid::text = %s"
+        params.append(matter_uid)
+    return [dict(r) for r in fetch_all(
+        "SELECT c.id, c.chunk_text, c.embedding_model, c.token_count, d.document_uid::text AS document_uid "
+        "FROM workspace_document_chunks c "
+        "JOIN workspace_documents d ON d.id = c.document_id "
+        "LEFT JOIN workspace_matters m ON m.id = c.matter_id "
+        f"WHERE {where} ORDER BY c.id", params)]
+
+
+def indexed_passage_models() -> list[dict[str, Any]]:
+    """How many indexed passages stand under each embedding model name."""
+    return [dict(r) for r in fetch_all(
+        "SELECT embedding_model, count(*) AS n FROM workspace_document_chunks "
+        "WHERE embedding_model IS NOT NULL AND embedding_json IS NOT NULL "
+        "GROUP BY embedding_model ORDER BY 1")]
+
+
+def store_passage_vectors(pairs: Sequence[tuple[int, list[float]]], model: str) -> int:
+    """Write recomputed vectors onto passages, and change nothing else.
+
+    `embedding_json` and `embedding_model` only — no passage text, no
+    `chunk_index`, no page number. A fact or a record that cites a passage goes
+    on citing the same one.
+    """
+    with db_cursor(commit=True) as cur:
+        for chunk_id, vector in pairs:
+            cur.execute("UPDATE workspace_document_chunks SET embedding_json = %s, embedding_model = %s "
+                        "WHERE id = %s", [as_jsonb(vector), model, int(chunk_id)])
+    return len(pairs)
 
 
 def timeline_candidates(document_uid: str) -> dict[str, Any]:
