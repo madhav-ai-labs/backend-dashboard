@@ -142,12 +142,19 @@ def listing(matter_uid: str, *, role: str | None = None, kind: str | None = None
         rows = [r for r in rows if needle in r["normalized_name"]
                 or any(needle in normalise(a) for a in (r.get("aliases") or []))]
     page = rows[offset:offset + limit]
+    # Counted over every visible row, not the page, so the overview can say
+    # how many people read from the papers are still unchecked without a
+    # second query of its own.
+    by_status: dict[str, int] = {}
+    for r in rows:
+        by_status[r["status"]] = by_status.get(r["status"], 0) + 1
     out = []
     for r in page:
         view = _view(r, docs)
         view["possible_duplicates"] = _duplicates(r, current) if r["standing"] == "current" else []
         out.append(view)
     return {"results": out, "total": len(rows), "has_more": offset + len(page) < len(rows),
+            "by_status": by_status,
             "may_edit": guard.check("section.edit", res.section(matter, SECTION), who=p).allowed}
 
 
