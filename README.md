@@ -1086,6 +1086,72 @@ document's `processing` says which have happened.
   `order_from_document` now also accepts a paper whose own opening says it is an order
   (`classifier.reads_as_order`), so being misfiled is recoverable; a lawyer's own `document_type`
   still wins over all of it.
+  ⚠️ **The body rules are two tiers and flattening them back into one list reintroduces the defect**
+  (21 Dec 2026). A single priority-ordered list lets a *weak* match for an earlier kind beat a
+  *strong* match for a later one: "AFFIDAVIT\n\nI, the deponent, say that the application under
+  section 438 was filed" was typed `petition`, because `petition` is tested before `affidavit` and
+  "application under section" matched — while the paper's own heading said AFFIDAVIT three words
+  earlier. Tier 1 is **what the paper calls itself** (its own heading, a spelt-out heading, a decided
+  matter's cause title: `coram` *and* `decided on`, which four judgments here carry and no petition
+  does); tier 2 is **what it merely contains**. `reads_as_order` consults **tier 1 only** — a
+  `\bdecree\b` in a petition's prose is enough to prefer `court_order` among candidates and nowhere
+  near enough to record an order nobody filed.
+  **A dry-run report of what the current rules make of every stored document** is
+  `scripts/document_reclassify.py`: it reports the label *and* whether the order writer would now
+  fire, never touches a lawyer-set type, and `--apply` writes only `workspace_documents.document_type`
+  and creates no records. Measured after the tier split: 3 of 12 documents became order-eligible,
+  all three misnamed judgment fixtures.
+- **What reading writes** (`casespace/reading.py::scan`, the rules pass; 21 Dec 2026).
+  Beyond facts, people, timeline events, contradictions, gaps and orders, the pass now records:
+  - **Authorities a paper cites** (`extraction.citations_from`), using the **shared**
+    `CASE_NAME`/`CITATION` from `utils/text.py` — the same patterns the drafting table of authorities
+    reads a document's own words with, so there is one answer to "what is a citation". Recorded as
+    `to_review`/`extracted`/`origin=document`, with the sentence it came from and no `case_uid`:
+    **"cited in the papers" is not relied on, not binding, not good law and not verified.** Measured
+    over the 12 real documents here: **50 distinct authorities**, self-references excluded.
+    ⚠️ **A span containing a court is not a party, and that is what stops a paper proposing itself.**
+    A judgment's text reads "SUPREME COURT OF INDIA\nKesavananda Bharati v. State of Kerala" and the
+    newline joins as a space, so the petitioner comes back as "SUPREME COURT OF INDIA Kesavananda
+    Bharati" — the paper's own cause title. Four of twelve did exactly that. `is_party_name` refuses
+    a party holding a court word **or two-or-more all-capitals words**: the second test is needed
+    because `CASE_NAME` caps a party at six words, so a long all-caps heading pushes "COURT" outside
+    it. Measured, a heading-absorbed span carries two or three such words and a real party nought or
+    one ("ADM Jabalpur", "MS Daphira Wallang" are the only names with any, and both have one).
+    ⚠️ **A citation belongs to a name only while no other name stands between them.** Without that
+    bound, "…Kharak Singh v. State of U.P. The respondent cited Maneka Gandhi v. Union of India, AIR
+    1978 SC 597" files Maneka Gandhi's reporter reference under Kharak Singh. The drafting table had
+    the same flaw and it is fixed in the shared path.
+  - **Evidence and issues a paper lists under its own heading** (`extraction.listed_under`):
+    `EVIDENCE_HEADINGS` (list of witnesses, list of documents, property seized, documents relied
+    upon, annexures) and `ISSUE_HEADINGS` (questions for consideration, points for determination,
+    substantial questions of law). Written as `suggested`, with the printed heading in the record's
+    body. **Madhav does not frame an issue**: a *ground* a party urges is deliberately not read as
+    one, because an issue is what a court must decide. An unmarked line ends a list, so prose
+    resuming under a heading records nothing.
+    ⚠️ **It reads `extracted_text`, never the passages, and that is not a convenience.** Measured,
+    **every chunk on this database holds zero newlines** — the chunker normalises whitespace, so a
+    paper whose text carries 92–137 line breaks has none in its stored passages. A heading is a line,
+    so a reader given passages can never see one and would silently record nothing for ever.
+    ⛔ **No document on this deployment carries any of these headings** (zero for every one but
+    "annexure", in three), so both readers are **verified in shape against written fixtures, not
+    against a real filing**. Do not widen either vocabulary on a guess.
+    ⚠️ `scratchpad/casespace_fixture.py::pdf` **keeps a newline the author wrote** (changed 21 Dec
+    2026). It used to `text.split()` the whole page and re-wrap at 85 characters, so a fixture could
+    not represent a heading on its own line while a real PDF always does — a line-based reader then
+    found nothing in a test and everything in production, the worst direction for a test to be wrong.
+  - ⛔ **No OCR claim anywhere.** A paper whose pages hold no text layer is `no_text`, and these
+    readers see nothing in it.
+- **A listing on the order's own date is the hearing it came out of, not the next one** (21 Dec
+  2026). There is still exactly one hearing writer (`ensure_scheduled`, reached through
+  `facts.after_apply("next_hearing_date")`) and no second was added. What changed is the reading:
+  `order_from_document` compares the listing it found to the paper's **own** date and records a
+  listing at or before it as `last_hearing_date`. Measured, the one document on this database stating
+  a listing is an order of 13 November 2024 reading "Listed on 13.11.2024" — its own hearing; read as
+  a next date it schedules a hearing two years past and presents it as the matter's next confirmed
+  one. Where the paper carries no date of its own, future and past cannot be established and the
+  reading is left alone.
+  ⛔ **Cause lists and listing notices were not added**, because no document of either kind exists
+  here and the specification conditions widening on real examples.
 - **Details.** `PATCH /documents/{uid}` takes `document_type` (25 types) and `details`: date,
   source, author, description, tags. A type a lawyer set is not replaced when the document is read
   again.
@@ -1141,6 +1207,22 @@ vocabulary: a hearing is `scheduled`, `held`, `adjourned` or `cancelled`; a cont
   a matter's navigation needs in one read — which is the point: six sections each asking for their
   own count is six reads, and the frontend's alternative was counting the pre-CaseSpace
   `workspace_matters.metadata` arrays, which disagreed with the screens.
+- **A listing also counts by status and carries the papers' read state** (`by_status`, `reading`),
+  added 21 Dec 2026. `reading` is counts only — `documents`, `read`, `working`, `incomplete`,
+  `unreadable`, `unread` — and never a document's name, because a record section is not a place that
+  may name a paper the reader cannot open. ⚠️ **It rides on this response instead of being fetched
+  per section**: nine sections asking separately is nine requests against `DB_MAXCONN` of 10, which
+  presents as "Could not reach the Madhav API" and reads exactly like a dead backend.
+  ⚠️ **`indexed` is stored and searchable and NOT read**, which is why `unread` exists: measured on
+  the dev matter, all six documents are `indexed` and none is read, working, incomplete or
+  unreadable — so a section asking "why am I empty?" got no answer from the other four.
+  `known: false` where the reader may not see the documents; the section then says nothing about
+  them.
+- **Seven of the nine kinds now have a writer** (was six until 21 Dec 2026). `authority`, `evidence`
+  and `issue` are written by the rules pass over an uploaded paper — see "What reading writes" under
+  CaseSpace: documents. `argument` has **no automatic writer and is not to be given one**: an
+  argument is the lawyer's composition, and `research/transfer.py::to_argument` attaches an
+  authority to an argument that already exists rather than making one.
 - **Old matters' arrays have a backfill, and it is applied by hand.**
   `scripts/casespace_records_backfill.py` reads `workspace_matters.metadata` (schema-v4, read-only
   here) and writes only `matter_records`; `--apply` writes, the default prints the plan. It is
