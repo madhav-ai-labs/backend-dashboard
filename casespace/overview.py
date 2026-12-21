@@ -22,7 +22,7 @@ from typing import Any
 
 from Backend.authz import guard, resources as res
 from Backend.authz.principal import Principal
-from Backend.casespace import contradictions, facts, history, proposals, records
+from Backend.casespace import contradictions, entities, facts, history, proposals, records
 from Backend.db import fetch_one, to_jsonable
 
 #: A hearing this close is said to be approaching.
@@ -85,6 +85,32 @@ def overview(matter_uid: str, *, who: Principal | None = None) -> dict[str, Any]
         attention.append({"kind": "review", "weight": 70, "count": pending["total"],
                           "text": f"{_plural(pending['total'], 'suggestion is', 'suggestions are')} waiting for "
                                   "your review."})
+
+    # -- what reading recorded, waiting to be checked ------------------------------
+    # ⚠️ **These two are the only things an upload fills that nothing told the
+    # lawyer about.** Everything else reading produces either arrives as a
+    # proposal (counted above) or is a fact in a section. A person and a record
+    # read from a paper are written straight into the matter as `suggested` --
+    # already listed, already carrying "This is right" / reject -- so a reader
+    # who never opens People or Evidence never learns there is anything to
+    # check. Measured 19 Dec 2026, one matter here held **31 suggested people**
+    # in exactly that state, which is why they were all still unconfirmed.
+    #
+    # ⚠️ Both are counted, never confirmed or rejected here: this says a number
+    # and points at the screen that can act.
+    if can("people"):
+        people_status = entities.listing(matter_uid, limit=1, who=p).get("by_status") or {}
+        waiting = people_status.get("suggested", 0) + people_status.get("extracted", 0)
+        if waiting:
+            attention.append({"kind": "people", "weight": 45, "count": waiting,
+                              "text": f"{_plural(waiting, 'person Madhav read', 'people Madhav read')} from the "
+                                      f"papers {'has' if waiting == 1 else 'have'} not been checked."})
+    record_status = records.listing(matter_uid, limit=1, who=p).get("by_status") or {}
+    pending_records = record_status.get("suggested", 0) + record_status.get("extracted", 0)
+    if pending_records:
+        attention.append({"kind": "records", "weight": 35, "count": pending_records,
+                          "text": f"{_plural(pending_records, 'entry', 'entries')} Madhav recorded from the papers "
+                                  f"{'is' if pending_records == 1 else 'are'} waiting to be checked."})
 
     # -- contradictions and gaps -------------------------------------------------
     review = None
