@@ -58,6 +58,7 @@ from Backend.casespace import fields
 from Backend.casespace.context import ContextPack
 from Backend.casespace.facts import Candidate
 from Backend.llm import prompt_safety
+from Backend.utils.text import CASE_NAME, CITATION, is_party_name, tidy_case_name
 
 PROMPT_VERSION = "matter-reading-3"
 STYLE = "matter_reading"
@@ -157,6 +158,197 @@ def rule_candidates(passages: Sequence[dict[str, Any]]) -> list[Candidate]:
             if m := _COURT.search(head):
                 name = " ".join(m[1].replace("HON'BLE ", "").replace("HONBLE ", "").split()).title()
                 add(_rule(passage, "court", name.replace(" Of ", " of "), m.start(), m.end()))
+    return out
+
+
+def citations_from(passages: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The authorities a paper prints, read by rule and nothing else.
+
+    ### What this is, and the sentence that bounds it
+
+    **"Cited in the papers."** Not relied on, not binding, not good law, not
+    relevant to any proposition, and not verified — an authority is here because
+    the document printed its name, and for no other reason. The corpus is never
+    consulted: whether the judgment exists, says what the paper claims, or has
+    since been overruled are all different questions belonging to the research
+    side, which can actually read it.
+
+    ### Why it reuses the shared patterns
+
+    `CASE_NAME` and `CITATION` live in `utils/text.py` because the drafting
+    engine's table of authorities already reads a document's own words with
+    them. A second pair of regexes would be two answers to "what is a citation",
+    which is how the two halves of one product come to disagree.
+
+    ### Three refusals, each measured rather than guessed
+
+    - ⚠️ **A span containing a court is not a party.** A judgment's text reads
+      "SUPREME COURT OF INDIA\\nKesavananda Bharati v. State of Kerala" and the
+      newline joins as a space, so the petitioner comes back as "SUPREME COURT
+      OF INDIA Kesavananda Bharati" — the paper's *own* cause title, mangled.
+      Four of the twelve documents on this database did that. `is_party_name`
+      refuses it, which is also what stops a paper proposing itself.
+    - ⚠️ **A name is kept only once per document**, on a normalised key, while
+      the **printed** text is what is recorded. The same authority appears many
+      times in a long pleading, and recording each appearance would bury the
+      matter in duplicates of one judgment.
+    - **A citation is attached only when it sits beside the name it belongs
+      to**, within `_CITE_TAIL` characters, which is how a pleading writes one:
+      "X v. Y, (2020) 4 SCC 1". A reporter reference further away belongs to
+      some other sentence, so it is left alone rather than guessed at.
+
+    Returns one entry per distinct authority, carrying the passage it was read
+    from so the lawyer can see the sentence.
+    """
+    found: dict[str, dict[str, Any]] = {}
+    for passage in passages:
+        text = str(passage.get("text") or "")
+        hits = list(CASE_NAME.finditer(text))
+        for position, m in enumerate(hits):
+            # ⚠️ **A citation belongs to a name only while no other name stands
+            # between them**, so the tail stops at the next case name however
+            # near it is. Without this, "…Kharak Singh v. State of U.P. The
+            # respondent cited Maneka Gandhi v. Union of India, AIR 1978 SC 597"
+            # files Maneka Gandhi's reporter reference under Kharak Singh --
+            # a table of authorities that cites the wrong judgment for a
+            # proposition, which is worse than citing none.
+            next_name = hits[position + 1].start() if position + 1 < len(hits) else len(text)
+            if not (is_party_name(m.group(1)) and is_party_name(m.group(2))):
+                continue
+            name = tidy_case_name(m.group(0))
+            if not name or len(name) > 280:
+                continue
+            key = _norm(name)
+            entry = found.get(key)
+            if entry is None:
+                entry = found[key] = {
+                    "name": name, "citation": None,
+                    "document_id": passage.get("document_id"), "page": passage.get("page"),
+                    "chunk_index": passage.get("chunk_index"),
+                    "quote": _around(text, m.start(), m.end()), "key": key,
+                }
+            # The reporter reference a pleading prints right after the name.
+            if entry["citation"] is None:
+                tail = text[m.end(): min(m.end() + _CITE_TAIL, next_name)]
+                if cited := CITATION.search(tail):
+                    entry["citation"] = " ".join(cited.group(0).split())
+    return list(found.values())
+
+
+#: How far past a case name a reporter citation still belongs to it.
+_CITE_TAIL = 80
+
+
+# ---------------------------------------------------------------------------
+# Lists a paper makes of itself
+# ---------------------------------------------------------------------------
+#
+# ⚠️ **These read a list the document prints under its own heading, and that is
+# the whole of the licence.** A chargesheet lists the documents relied upon and
+# the witnesses; an FIR lists property seized. Reading such a list is reading.
+# Deciding what *counts* as evidence in a case, or what the issues in it are, is
+# the lawyer's analysis and is not attempted here or anywhere.
+#
+# ⛔ **Measured 21 December 2026, no document on this deployment carries any of
+# these headings** except "annexure", in three. So every assertion about them is
+# against fixtures written for the purpose, and that is stated rather than
+# hidden: these readers are verified in shape, not against real papers. Do not
+# widen the vocabulary on a guess — a heading belongs here when a real filing on
+# this database is shown to use it.
+
+#: Headings under which a paper lists material it relies on.
+EVIDENCE_HEADINGS: tuple[str, ...] = (
+    "list of documents", "list of witnesses", "property seized", "annexures",
+    "documents relied upon", "list of annexures",
+)
+
+#: Headings under which a paper states the questions it says arise.
+#:
+#: ⚠️ A prayer, a ground and a submission are **not** issues and are deliberately
+#: absent. A ground is what a party argues; an issue is what the court must
+#: decide, and conflating them would put a party's contention in the matter as
+#: though a court had framed it.
+ISSUE_HEADINGS: tuple[str, ...] = (
+    "questions for consideration", "question for consideration",
+    "questions that arise for consideration", "points for determination",
+    "point for determination", "issues for determination", "substantial questions of law",
+)
+
+#: A list item's own marker: "1.", "(a)", "iv)", "-", "•".
+_ITEM = re.compile(r"^\s*(?:\(?\s*(?:\d{1,2}|[ivxlc]{1,5}|[a-z])\s*[.)\]]|[-*\u2022\u25cf])\s+(?P<body>.+)$",
+                   re.IGNORECASE)
+
+
+def _heading_at(line: str, headings: Sequence[str]) -> str | None:
+    """The heading this line *is*, if it is one of them and nothing else.
+
+    ⚠️ **A line that merely contains the phrase is not a heading.** "The list of
+    documents relied upon was not filed with the petition" is a complaint about
+    a list, not a list, and treating it as one invents entries from the sentences
+    that happen to follow it. Same rule, and the same reason, as
+    `documents/classifier.py`.
+    """
+    bare = " ".join(re.sub(r"[^A-Za-z\s]", " ", line or "").split()).casefold()
+    if not bare:
+        return None
+    # Letters spaced out ("L I S T   O F   W I T N E S S E S") collapse to the
+    # phrase, which is why this compares a squeezed form as well.
+    squeezed = re.sub(r"\s+", "", bare)
+    for heading in headings:
+        want = heading.casefold()
+        if bare == want or squeezed == re.sub(r"\s+", "", want):
+            return heading
+    return None
+
+
+def listed_under(text: str, headings: Sequence[str],
+                 *, all_headings: Sequence[str] = ()) -> list[dict[str, Any]]:
+    """Entries a paper lists under one of `headings`, bounded by the next heading.
+
+    ⚠️ **This takes the document's own `extracted_text`, never the passages, and
+    that is not a convenience.** Measured 21 December 2026, **every chunk on this
+    database holds zero newlines** — the chunker normalises whitespace, so the
+    stored passages of a paper whose text carries 92 to 137 line breaks carry
+    none at all. A heading is a *line*, so a reader given passages can never see
+    one and would silently record nothing for ever. The structure survives only
+    in the document's own stored text, which `scope.document_text` serves.
+
+    `all_headings` is every heading the document might use, so a section stops at
+    a *peer* it was not itself looking for — without it, a "List of witnesses"
+    section would swallow the "Property seized" list that follows it.
+
+    Nothing is interpreted: a witness is not given an identity, an annexure is
+    not treated as proof of anything, and a line is kept in the paper's own
+    words.
+    """
+    peers = tuple(all_headings) or tuple(headings)
+    out: list[dict[str, Any]] = []
+    current: str | None = None
+    for line in str(text or "").splitlines():
+        if (found := _heading_at(line, peers)) is not None:
+            # A peer heading ends the section, including the same one again.
+            # The *printed* heading is kept, not the canonical one it matched:
+            # a lawyer looking for where a line came from is looking for the
+            # words on the page, which may be "LIST OF WITNESSES".
+            current = " ".join(line.split()).strip(" .:;-") if found in headings else None
+            continue
+        if current is None:
+            continue
+        stripped = line.strip()
+        if not stripped:
+            continue
+        item = _ITEM.match(line)
+        body = (item.group("body") if item else stripped).strip(" .;,")
+        # ⚠️ **An unmarked line ends the list.** A numbered or lettered line is a
+        # list entry; a bare sentence under the heading is the paper resuming
+        # prose, and reading on would record the rest of the page.
+        if item is None:
+            current = None
+            continue
+        if not (3 <= len(body) <= 400):
+            continue
+        out.append({"heading": current, "text": " ".join(body.split()),
+                    "quote": " ".join(stripped.split())[:400]})
     return out
 
 
