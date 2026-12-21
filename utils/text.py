@@ -25,8 +25,112 @@ CITATION = re.compile(r"\(?\b(?:19|20)\d{2}\)?\s+\d{1,2}\s+SCC\s+\d+|\bAIR\s+(?:
 #: `Kesavananda Bharati v. State of Kerala` — up to five capitalised words each
 #: side of the v. Deliberately case-sensitive: with IGNORECASE the `[A-Z]`
 #: classes match any letter and the pattern swallows ordinary prose.
-CASE_NAME = re.compile(r"\b([A-Z][A-Za-z.&'-]+(?:\s+[A-Z][A-Za-z.&'-]+){0,4})\s+(?:v\.?|vs\.?|versus)\s+"
+#: A case name as a judgment or a pleading prints it.
+#:
+#: ⚠️ **The two sides are deliberately not symmetric, and the asymmetry was a bug
+#: on the petitioner's side until 21 December 2026.** Only the respondent half
+#: allowed a lower-case connective, so a party name carrying one was cut at it:
+#: measured over every document on this database, "Union of India v. Rattan
+#: Malik" came out as "India v. Rattan Malik", "Jeeta and Anr. v. State of
+#: Punjab" as "Anr. v. State of Punjab", and "Tarlok and Others v. State of
+#: Haryana" as "Others v. State of Haryana" — **39 of 92 names were truncated**,
+#: and the drafting table of authorities has been printing them that way.
+#:
+#: `and`, `of` and `&` are therefore allowed on the left. ⚠️ **They are not
+#: allowed on the right, and that is measured rather than tidy**: adding `and`
+#: to the respondent half made "Rakesh Kumar Paul v. State of Assam" run on into
+#: "…and Om Prakash", swallowing the start of the next citation. With the left
+#: side alone, 53 spans are unchanged, 39 regain their prefix, and nothing else
+#: moves.
+CASE_NAME = re.compile(r"\b([A-Z][A-Za-z.&'-]+(?:\s+(?:of\s+|and\s+|&\s+)?[A-Z][A-Za-z.&'-]+){0,5})"
+                       r"\s+(?:v\.?|vs\.?|versus)\s+"
                        r"([A-Z][A-Za-z.&'-]+(?:\s+(?:of\s+)?[A-Z][A-Za-z.&'-]+){0,4})")
+
+
+#: A party name that still carries the sentence's own closing stop, where the
+#: stop belongs to the name ("Ltd.", "Anr.") rather than to the sentence.
+_KEEPS_ITS_STOP = re.compile(r"\b(?:[A-Z]|Ltd|Pvt|Co|Anr|Ors|Inc|Corp|Govt|Sons|Bros)\.$")
+
+#: Words a pleading puts *before* a case name. `CASE_NAME` matches a run of
+#: capitalised words, so a sentence beginning "See Maneka Gandhi v. …" hands back
+#: "See Maneka Gandhi" as the petitioner — and the same authority then appears
+#: twice under two names.
+_SIGNAL = re.compile(
+    r"^(?:See(?:\s+also)?|In|Per|Also|And|Cf\.?|Followed(?:\s+in)?|Applied(?:\s+in)?|"
+    r"Relying\s+on|Reliance\s+on|Citing|Compare|Accord)\s+",
+    re.IGNORECASE,
+)
+
+#: Words that mean the span is a court's own heading run together with what
+#: follows it, not a party's name.
+#:
+#: ⚠️ **This is what tells a paper's own cause title from an authority it cites,
+#: and without it every uploaded judgment proposes itself as its own
+#: authority.** Measured over every document on this database 21 December 2026:
+#: a judgment's extracted text reads "SUPREME COURT OF INDIA\nKesavananda
+#: Bharati v. State of Kerala", the newline joins as a space, and `CASE_NAME`
+#: returns **"SUPREME COURT OF INDIA Kesavananda Bharati"** as the petitioner.
+#: Four of the twelve documents did exactly that, and in each the span was both
+#: the paper's own matter *and* a mangled name. Rejecting a party that contains
+#: a court removes all four and keeps every genuinely cited authority — the
+#: judgments' own citations of Golaknath, Indira Gandhi, Gopalan, M. P. Sharma,
+#: Kharak Singh and ADM Jabalpur all survive.
+_IS_A_COURT = re.compile(r"\b(?:supreme\s+court|high\s+court|court\s+of|tribunal|bench\s+at|"
+                         r"jurisdiction|in\s+the\s+matter\s+of)\b", re.IGNORECASE)
+
+#: A word written in capitals, long enough not to be an initialism.
+#:
+#: ⚠️ **The court test alone is not enough, because `CASE_NAME` caps each party
+#: at six words and a long all-capitals court heading pushes the word "COURT"
+#: outside that window.** "IN THE HIGH COURT OF KERALA AT ERNAKULAM\\nSameer
+#: Padmanabhan v. State of Kerala" yields a petitioner of "OF KERALA AT
+#: ERNAKULAM Sameer Padmanabhan", which contains no court word at all. Counting
+#: capitals catches it: measured over every document here, a span that swallowed
+#: a heading carries **two or three** such words and a real party name carries
+#: **nought or one** — "ADM Jabalpur" and "MS Daphira Wallang" are the only
+#: names with any, and both have exactly one. Two is therefore the line, and it
+#: keeps those two.
+_SHOUTED = re.compile(r"\b[A-Z]{3,}\b")
+
+#: A word a sentence begins with, left hanging on the end of a party's name.
+#: "State of U.P. The respondent cited…" gives a respondent of "State of U.P.
+#: The", because the abbreviation's full stop does not end the pattern.
+_TRAILING_ARTICLE = re.compile(r"\s+(?:The|This|That|It|He|She|They|And|But|In|On|At)$")
+
+
+#: A reporter's abbreviation left hanging on the end of a party's name.
+#:
+#: The citation follows the name with no punctuation between often enough that
+#: the respondent absorbs its first word: measured here, "Inspector of Customs
+#: v. MS Daphira Wallang ILR 2010 KAR 190" gave a respondent of "MS Daphira
+#: Wallang ILR". Only the abbreviation is removed, never a word that could be
+#: part of a name, and only at the very end.
+_TRAILING_REPORTER = re.compile(r"\s+(?:ILR|SCC|AIR|SCR|INSC|JT|SCALE|CriLJ|Cri\.?L\.?J\.?)$", re.IGNORECASE)
+
+
+def tidy_case_name(name: str) -> str:
+    """A case name without the sentence's own punctuation, lead-in or reporter."""
+    cleaned = re.sub(r"\s+", " ", name or "").strip().rstrip(",;:")
+    cleaned = _SIGNAL.sub("", cleaned).strip()
+    cleaned = _TRAILING_REPORTER.sub("", cleaned).strip()
+    cleaned = _TRAILING_ARTICLE.sub("", cleaned).strip()
+    if cleaned.endswith(".") and not _KEEPS_ITS_STOP.search(cleaned):
+        cleaned = cleaned[:-1].rstrip()
+    return cleaned
+
+
+def is_party_name(side: str) -> bool:
+    """Whether one side of a `CASE_NAME` match reads as a party rather than a court.
+
+    Used to refuse a span that swallowed a court's heading. It answers a
+    question about *this* string only and consults nothing else, so both the
+    drafting table of authorities and a matter's document reader can ask it and
+    get the same answer.
+    """
+    text = (side or "").strip()
+    if not text or _IS_A_COURT.search(text):
+        return False
+    return len(_SHOUTED.findall(text)) < 2
 
 
 def normalize_query(text: str | None) -> str:
