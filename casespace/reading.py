@@ -95,7 +95,7 @@ def _people_from(cur, matter, candidates) -> int:
 def scan(matter_uid: str, document_uid: str, *, tenant) -> dict[str, Any]:
     """The rules pass over the whole document. One pack, never sent to a model."""
     scope = cs_scope.for_job(tenant, {"matter_uid": matter_uid}, "scan")
-    _document(scope, document_uid)
+    document = _document(scope, document_uid)
     pack = cs_context.assemble(scope, document_uids=[document_uid])
     total = _empty()
     candidates = extraction.rule_candidates(pack.passages)
@@ -106,12 +106,110 @@ def scan(matter_uid: str, document_uid: str, *, tenant) -> dict[str, Any]:
         order = found["order"]
         candidates += found["candidates"]
         total["people"] += _people_from(cur, scope.matter, candidates)
+        authorities = _authorities_from(cur, scope.matter, document_uid, pack.passages)
+        listed = _listed_from(cur, scope.matter, document_uid, document.get("id"))
     outcome = engine.submit(scope.matter, candidates, actor=None, batch_uid=batch_for(document_uid))
     _tally(total, outcome)
     found_now = contradictions.detect(scope.matter)
     return {**total, "passages": len(pack.passages), "batch_uid": outcome["batch_uid"],
             "order": order["record_uid"] if order else None, "contradictions": found_now["contradictions"],
-            "gaps": found_now["gaps"]}
+            "gaps": found_now["gaps"], "authorities": authorities, **listed}
+
+
+def _listed_from(cur, matter, document_uid: str, document_id: int | None) -> dict[str, int]:
+    """Evidence and issues a paper lists under its own headings.
+
+    ### Why these are records and not proposals
+
+    `matter_proposals` holds one kind, `fact`, and Review & Fixing is a queue of
+    *field values*. Every document-derived **record** — a timeline event, a
+    contradiction, a gap, an order — is written to `matter_records` with a
+    `status` saying how far it is to be trusted, and `RecordList` already draws
+    "This is right" / reject on anything `extracted` or `suggested`. So the
+    record store *is* the provisional store, with review already built, and
+    these go there: a second mechanism would make two document-derived kinds
+    behave unlike the other seven.
+
+    ### What `suggested` claims, and what it does not
+
+    ⚠️ **`suggested`, never `extracted`.** An order's date is in the paper's own
+    words; "that a line under this heading is a piece of evidence in this case"
+    is Madhav's reading of a list, and the lawyer may disagree with the reading
+    itself rather than only with the words. The same distinction
+    `_record_extras` already draws for a timeline event Madhav worded itself.
+
+    ⛔ **An issue is only ever one the paper states under its own heading.**
+    Nothing here reads the facts and frames a question; see `ISSUE_HEADINGS`.
+
+    ⚠️ **It reads the document's own text, not the pack, because a heading is a
+    line and the stored passages have none** — see `extraction.listed_under`. It
+    goes through `scope.document_text`, which is the one door a matter's papers
+    reach code by (`authz_leakage_check`); `_document` has already proved this
+    one readable in this matter, so nothing is widened.
+    """
+    counts = {"evidence": 0, "issues": 0}
+    if document_id is None:
+        return counts
+    text = cs_scope.document_text(matter, document_id)
+    if not text:
+        return counts
+    peers = extraction.EVIDENCE_HEADINGS + extraction.ISSUE_HEADINGS
+    for kind, headings, key, state in (
+            ("evidence", extraction.EVIDENCE_HEADINGS, "evidence", None),
+            ("issue", extraction.ISSUE_HEADINGS, "issues", "open"),
+    ):
+        for item in extraction.listed_under(text, headings, all_headings=peers):
+            mark = hashlib.sha256(f"{document_uid}|{kind}|{item['text'].casefold()}".encode("utf-8")).hexdigest()[:24]
+            row = records.insert(
+                cur, matter, kind, item["text"][:300], state=state,
+                # The paper's own heading, kept so a lawyer can see what Madhav
+                # read this off rather than only what it concluded.
+                body=f"Listed under \u201c{item['heading']}\u201d in this document.",
+                status="suggested", origin="document", method="rule",
+                # No page: `extracted_text` carries no page boundaries, and a
+                # page number guessed from a character offset would be a figure
+                # nothing measured. The quote is what locates it.
+                document_id=document_id, quote=item.get("quote"),
+                source_type="document", source_label=f"Listed under \u201c{item['heading']}\u201d",
+                dedupe_key=f"listed:{mark}", actor=None)
+            counts[key] += row is not None
+    return counts
+
+
+def _authorities_from(cur, matter, document_uid: str, passages) -> int:
+    """Record the authorities a paper prints. "Cited in the papers", and no more.
+
+    ⚠️ **`state="to_review"` and `status="extracted"` together are the whole
+    claim being made.** The paper printed this name; nobody has said it is
+    relied on, binding, good law, or relevant to anything. The kind's own
+    default state is already `to_review`, which is why no screen has to be told
+    to distrust these.
+
+    ⚠️ **`origin="document"` is what separates these from saved research.**
+    `research/transfer.py` writes an `authority` the lawyer *kept*, as
+    `user_provided`/`research`, and the two must stay tellable apart — one is a
+    lawyer's decision and the other is a regular expression's reading.
+
+    ⚠️ **The dedupe key is scoped to the document**, not to the matter, so two
+    papers that both cite one judgment each record it. That is deliberate: a
+    lawyer asking "where did this come from" gets an answer per paper, and
+    `records.insert` returns None for a repeat within one document.
+    """
+    written = 0
+    for cite in extraction.citations_from(passages):
+        title = cite["name"] if not cite["citation"] else f"{cite['name']}, {cite['citation']}"
+        row = records.insert(
+            cur, matter, "authority", title[:300], state="to_review",
+            status="extracted", origin="document", method="rule",
+            document_id=cite.get("document_id"), page_number=cite.get("page"), quote=cite.get("quote"),
+            source_type="document", source_label="Cited in this document",
+            dedupe_key=f"cited:{document_uid}:{cite['key']}"[:200], actor=None,
+            data={"citation": cite["citation"], "passage": cite.get("quote"),
+                  # Deliberately no `case_uid`: nothing here looked the judgment
+                  # up, and a uid would claim it had been found in the corpus.
+                  "source": "Cited in this document"})
+        written += row is not None
+    return written
 
 
 def _record_extras(scope: MatterScope, document_uid: str, got: dict[str, Any], model_name: str | None,
