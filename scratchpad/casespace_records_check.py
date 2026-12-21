@@ -187,6 +187,7 @@ try:
     A, B, C, D, E = (api.as_user(u, o) for u, o in ((alice, firm), (bob, firm), (carol, firm), (dave, firm),
                                                      (erin, firm_b)))
     base, other = f"/casespace/{m1.uid}", f"/casespace/{m2.uid}"
+    m3_base = f"/casespace/{m3.uid}"
 
     # ------------------------------------------------------------ vocabulary
     s.section("one vocabulary: the routes, the store and the schema agree")
@@ -603,6 +604,151 @@ try:
             and calendar(m1, h2["record_uid"])["starts_at"].date() == ORDER_NEXT
             and A.get(f"{base}/records", params={"kind": "hearing"}).json()["total"] == 2, moved)
 
+    s.section("the authorities a paper prints are recorded as cited, and nothing more")
+    # ⚠️ Every claim here is "cited in the papers". Nothing looked the judgment
+    # up, so there is no `case_uid`, no verification and no stance -- and the
+    # record must not read as though the lawyer relies on it.
+    CITES = (
+        "IN THE HIGH COURT OF KERALA AT ERNAKULAM\n\n"
+        "Sameer Padmanabhan v. State of Kerala\n\n"
+        "SYNOPSIS\n\n"
+        "The petitioner relies on Gurbaksh Singh Sibbia v. State of Punjab, AIR 1980 SC 1632 and on "
+        "Union of India v. Rattan Malik, (2009) 2 SCC 624. See also Kharak Singh v. State of U.P. "
+        "The respondent cited Maneka Gandhi v. Union of India, AIR 1978 SC 597 in reply. "
+        "The writ petition referred to above was dismissed and nothing further was done."
+    )
+    cited = upload(A, m3, "cited authorities.pdf", [CITES])
+    drain(firm)
+    auth = A.get(f"/casespace/{m3.uid}/records", params={"kind": "authority", "limit": 100}).json()["results"]
+    names = sorted(a["title"] for a in auth)
+    s.check("a case name printed with its reporter citation is recorded with both",
+            any(a["title"] == "Gurbaksh Singh Sibbia v. State of Punjab, AIR 1980 SC 1632" for a in auth), names)
+    # Its own full stop is kept, because "U.P." is the party's name and not the
+    # sentence's punctuation -- and no citation is attached, because the nearest
+    # one belongs to the case named after it.
+    s.check("and one printed without a citation is still recorded, by its name alone",
+            any(a["title"] == "Kharak Singh v. State of U.P." for a in auth), names)
+    s.check("several authorities in one passage are each recorded",
+            len([a for a in auth if " v. " in a["title"]]) >= 4, len(auth))
+    # ⚠️ The paper's own cause title is not an authority it cites. The extracted
+    # text joins the court's heading to the cause title, so the span comes back
+    # as "...HIGH COURT OF KERALA AT ERNAKULAM Sameer Padmanabhan" -- a party
+    # containing a court, which is refused.
+    s.check("the paper's own cause title is not recorded as an authority it cites",
+            not any("Kerala at Ernakulam" in a["title"] or "Sameer Padmanabhan" in a["title"] for a in auth), names)
+    s.check("and prose merely mentioning a writ petition records nothing",
+            not any("writ petition" in a["title"].lower() for a in auth), names)
+    one = next(a for a in auth if a["title"].startswith("Gurbaksh"))
+    # The view reports origin as `source.kind`; there is no top-level `origin`.
+    s.check("each carries the sentence it was read from, the document, and that a rule read it",
+            one["status"] == "extracted" and one["source"]["kind"] == "document" and one["method"] == "rule"
+            and one["state"] == "to_review" and one["source"].get("quote")
+            and "Sibbia" in one["source"]["quote"]
+            and one["source"]["document_uid"] == cited, one)
+    s.check("nothing claims the judgment was found, verified or relied on",
+            not one["data"].get("case_uid") and not one["data"].get("stance")
+            and one["data"].get("citation") == "AIR 1980 SC 1632", one["data"])
+    before_again = len(auth)
+    A.post(f"/documents/{cited}/read")
+    drain(firm)
+    s.check("reading the same paper again records each authority once, not twice",
+            len(A.get(f"{m3_base}/records", params={"kind": "authority", "limit": 100}).json()["results"])
+            == before_again, before_again)
+    s.check("and a paper that prints no authority records none",
+            not A.get(f"{other}/records", params={"kind": "authority"}).json()["results"])
+
+    s.section("a list a paper makes of itself is read, and only under its own heading")
+    # ⛔ **No document on this database carries any of these headings** (measured
+    # 21 Dec 2026: zero for "list of witnesses", "list of documents", "property
+    # seized", "questions for consideration", "points for determination"). These
+    # fixtures are therefore written for the purpose, and the readers are
+    # verified in shape rather than against a real filing. Said plainly rather
+    # than left for somebody to discover.
+    LISTS = (
+        "IN THE COURT OF THE CHIEF JUDICIAL MAGISTRATE, LUDHIANA\n"
+        "\n"
+        "LIST OF WITNESSES\n"
+        "1. Suresh Mehta, complainant, resident of Model Town.\n"
+        "2. Dr. Anita Rao, who examined the injured on 4 March 2026.\n"
+        "\n"
+        "PROPERTY SEIZED\n"
+        "(a) One mobile telephone, Samsung, recovered from the accused.\n"
+        "(b) Cash of Rs. 4,500 recovered from the premises.\n"
+        "\n"
+        "QUESTIONS FOR CONSIDERATION\n"
+        "1. Whether the arrest was made in accordance with Section 41 of the Code.\n"
+        "2. Whether the recovery is admissible having regard to Section 27.\n"
+        "\n"
+        "GROUNDS\n"
+        "1. That the order is contrary to law and ought to be set aside.\n"
+        "\n"
+        "The list of documents relied upon was not filed along with the petition, "
+        "and the petitioner undertakes to file it. This sentence is prose.\n"
+    )
+    listed_doc = upload(A, m3, "chargesheet with lists.pdf", [LISTS])
+    drain(firm)
+    ev = A.get(f"{m3_base}/records", params={"kind": "evidence", "limit": 100}).json()["results"]
+    iss = A.get(f"{m3_base}/records", params={"kind": "issue", "limit": 100}).json()["results"]
+    ev_titles = sorted(e["title"] for e in ev)
+    iss_titles = sorted(i["title"] for i in iss)
+    s.check("a witness the paper lists is recorded as evidence, in the paper's own words",
+            any(e["title"].startswith("Suresh Mehta, complainant") for e in ev), ev_titles)
+    s.check("and a list under a different heading is read as its own, not swallowed by the one above",
+            any(e["title"].startswith("One mobile telephone") for e in ev), ev_titles)
+    s.check("a question the paper says arises is recorded as an issue",
+            any("Section 41 of the Code" in i["title"] for i in iss), iss_titles)
+    # ⚠️ A ground is what a party argues; an issue is what a court must decide.
+    # Recording a ground as an issue states that a court framed a party's
+    # contention, which no paper here says.
+    s.check("but a ground a party urges is not recorded as an issue",
+            not any("contrary to law" in i["title"] for i in iss), iss_titles)
+    # ⚠️ A line that merely *contains* the phrase is not a heading. Same rule,
+    # and the same reason, as the document classifier's.
+    s.check("and a sentence merely mentioning a list does not start one",
+            not any("undertakes to file" in e["title"] or "This sentence is prose" in e["title"]
+                    for e in ev), ev_titles)
+    first = next(e for e in ev if e["title"].startswith("Suresh Mehta"))
+    s.check("each says which heading it was read from, and is offered rather than asserted",
+            first["status"] == "suggested" and first["source"]["kind"] == "document"
+            and first["source"]["document_uid"] == listed_doc and first["method"] == "rule"
+            and "LIST OF WITNESSES" in (first["body"] or ""), first)
+    s.check("an issue read from a paper is open, not resolved",
+            all(i["state"] == "open" for i in iss if "Section" in i["title"]), iss_titles)
+    counts = (len(ev), len(iss))
+    A.post(f"/documents/{listed_doc}/read")
+    drain(firm)
+    s.check("reading the paper again records each entry once",
+            (len(A.get(f"{m3_base}/records", params={"kind": "evidence", "limit": 100}).json()["results"]),
+             len(A.get(f"{m3_base}/records", params={"kind": "issue", "limit": 100}).json()["results"]))
+            == counts, counts)
+    s.check("and a paper with no such heading fills neither list",
+            not A.get(f"{other}/records", params={"kind": "evidence"}).json()["results"]
+            and not A.get(f"{other}/records", params={"kind": "issue"}).json()["results"])
+
+    s.section("the overview says what reading recorded is waiting to be checked")
+    # ⚠️ Everything reading writes straight into the matter arrives `suggested`
+    # or `extracted` — already listed, already carrying its own confirm control
+    # — so a lawyer who never opens the section never learns it is there. One
+    # matter on this database held 31 unchecked people for exactly that reason.
+    over3 = A.get(f"{m3_base}/overview").json()
+    rows = {a["kind"]: a for a in over3["attention"]}
+    s.check("an entry Madhav recorded from the papers is reported on the overview",
+            "records" in rows and rows["records"]["count"] >= len(ev) + len(iss),
+            sorted(rows))
+    s.check("and it says they are waiting to be checked, not that they are findings",
+            "waiting to be checked" in rows.get("records", {}).get("text", ""),
+            rows.get("records"))
+    # A confirmed record is not waiting for anything, so the count must fall.
+    was = rows["records"]["count"]
+    A.post(f"{m3_base}/records/{first['record_uid']}/confirm")
+    after = {a["kind"]: a for a in A.get(f"{m3_base}/overview").json()["attention"]}
+    s.check("confirming one takes it off the count",
+            after.get("records", {}).get("count", 0) == was - 1,
+            (was, after.get("records", {}).get("count")))
+    s.check("a listing reports how much of what it holds is still unchecked",
+            isinstance(A.get(f"{m3_base}/records", params={"limit": 1}).json().get("by_status"), dict)
+            and isinstance(A.get(f"{m3_base}/entities", params={"limit": 1}).json().get("by_status"), dict))
+
     s.section("a judgment nobody filed as one is still recorded as an order")
     # ⚠️ Every order assertion above uploads with `document_type="court_order"`
     # already set, which is the case that always worked. This is the case that
@@ -643,6 +789,48 @@ try:
             and fetch_one("SELECT standing, quote, document_id FROM matter_records WHERE record_uid::text = %s",
                           [theirs2[0]["record_uid"]]) == {"standing": "source_removed", "quote": None,
                                                           "document_id": None}, wiped)
+
+    s.section("a listing on the order's own date is the hearing it came out of, not the next one")
+    # ⚠️ **Measured on this database, the only paper stating a listing is an
+    # order of 13 November 2024 reading "Listed on 13.11.2024"** — its own
+    # hearing. Read as a next date it schedules a hearing two years past and
+    # presents it as the matter's next confirmed one. Nothing establishes
+    # future from past but the paper's own date, which is why this is read
+    # there and not in `ensure_scheduled`: a lawyer recording a hearing that
+    # has already happened is doing something legitimate.
+    m4 = fx.matter(firm, alice, "Past listing")
+    m4_base = f"/casespace/{m4.uid}"
+    backward = upload(A, m4, "Order with its own listing.pdf",
+                      [f"IN THE HIGH COURT\n\nORDER\n\nDated {long(H1)}. "
+                       f"Listed on {H1.strftime('%d.%m.%Y')}. Heard counsel. Adjourned."], "court_order")
+    drain(firm)
+    ctx4 = A.get(f"{m4_base}/context").json()
+    s.check("it is recorded as the last hearing, in the paper's own words",
+            ((field(ctx4, "last_hearing_date") or {}).get("value") or {}).get("status") == "extracted",
+            field(ctx4, "last_hearing_date"))
+    s.check("and nothing claims it is the next date",
+            not (field(ctx4, "next_hearing_date") or {}).get("value"),
+            field(ctx4, "next_hearing_date"))
+    s.check("so no hearing is scheduled on a date already past",
+            not [h for h in A.get(f"{m4_base}/records", params={"kind": "hearing"}).json()["results"]
+                 if h["state"] == "scheduled" and h["date_iso"] == H1.isoformat()],
+            A.get(f"{m4_base}/records", params={"kind": "hearing"}).json()["results"])
+    # The same paper, listing a date after its own, still reads as a next date.
+    m5 = fx.matter(firm, alice, "Forward listing")
+    upload(A, m5, "Order listing ahead.pdf",
+           [f"IN THE HIGH COURT\n\nORDER\n\nDated {long(H1)}. "
+            f"Listed on {ORDER_NEXT.strftime('%d.%m.%Y')}. Heard counsel. Adjourned."], "court_order")
+    drain(firm)
+    s.check("while a listing after the order's own date is still the next hearing",
+            ((field(A.get(f"/casespace/{m5.uid}/context").json(), "next_hearing_date")
+              or {}).get("value") or {}).get("status") == "extracted",
+            field(A.get(f"/casespace/{m5.uid}/context").json(), "next_hearing_date"))
+    s.check("and a hearing is scheduled on it",
+            any(h["date_iso"] == ORDER_NEXT.isoformat() for h in
+                A.get(f"/casespace/{m5.uid}/records", params={"kind": "hearing"}).json()["results"]))
+    s.check("reading the backward paper again changes nothing",
+            (A.post(f"/documents/{backward}/read") is not None and drain(firm) is not None
+             and not (field(A.get(f"{m4_base}/context").json(), "next_hearing_date") or {}).get("value")))
 
     s.section("reading a document: events and people, checked against the passage")
     fir_uid = upload(A, m1, "FIR 77 of 2026.pdf", [FIR], "fir")
@@ -933,7 +1121,7 @@ try:
                         "WHERE organization_id = %s AND event_type IN ('MATTER_RECORD_CHANGED', 'MATTER_ENTITY_CHANGED', "
                         "'MATTER_LINK_CHANGED')", [firm.id])
     s.check("every change wrote an audit event carrying the matter, and none carries a title, a name or a passage",
-            len(events_) > 30 and all(e["matter_id"] in (m1.id, m2.id, m3.id) for e in events_)
+            len(events_) > 30 and all(e["matter_id"] in (m1.id, m2.id, m3.id, m4.id, m5.id) for e in events_)
             and not re.search(r"Rohan|Vijay|arrest|Saket|rejoinder|CCTV", str([e["metadata"] for e in events_])),
             len(events_))
     s.check("someone outside the matter cannot read its history", st(E.get(f"{base}/history")) == 404)
