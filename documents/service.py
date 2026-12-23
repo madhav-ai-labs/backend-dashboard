@@ -101,8 +101,17 @@ _STATE_LABELS = {
     "failed": "This file could not be opened.",
     "stored": "Kept on the file. This kind of file is not read for its text.",
     "no_text": "A scan — no text in it to search. Kept on the file.",
-    "partial": "Read in part — some pages are scans.",
-    "indexed": "Read. Its text can be searched.",
+    # ⚠️ **Neither of these two may say "Read", and saying it was a real defect.**
+    # `indexed` is stored and searchable and **not** read; `partial` is about how
+    # much of the paper's *text* came out, not about Madhav reading it. An
+    # earlier pass here reworded `indexed` to "Read. Its text can be searched."
+    # and the contradiction showed up in a browser within the hour: the Documents
+    # screen called all six papers "Read." while every record section said those
+    # same six "have not been read yet". Both were true in their own vocabulary
+    # and flatly contradictory in English. Only `read`, `reading` and
+    # `partly_read` below are about reading.
+    "partial": "Part of its text is on the file — some pages are scans.",
+    "indexed": "On the file and searchable. Not yet read for what it says.",
     "reading": "Madhav is going through it.",
     "read": "Read.",
     "partly_read": "Madhav read part of it.",
