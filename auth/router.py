@@ -26,6 +26,7 @@ from Backend.authz.principal import CONTEXT_COOKIE, ensure_personal_context
 from Backend.config import get_settings
 from Backend.db import as_jsonb, db_cursor, execute, fetch_one
 from Backend.auth import events as auth_events
+from Backend.messaging import outbox
 from Backend.policies import service as policies
 from Backend.security.request_context import get_request_id
 from Backend.services.audit import audit_event
@@ -474,13 +475,25 @@ def session():
     whether it needs to show the sign-in screen, so it must be answerable
     without a session. `auth_disabled` tells the client that sign-in is not
     being enforced on this deployment.
+
+    `email_delivery` is here for the same reason, and is read by the
+    confirm-your-email screen. ⚠️ **That screen said "We sent a message to
+    <address>" on a deployment with no `SMTP_HOST`, where no code can ever
+    arrive** — so a new account could not be confirmed from the screen at all,
+    and the product had sent somebody looking for a message it never wrote. The
+    fact belongs on this route rather than on the register response because that
+    screen is also reached directly and after a resend, and this is the one call
+    it can make without a session.
     """
     ctx = current_context_or_none()
+    settings = get_settings()
     if not ctx:
-        return {"authenticated": False, "auth_disabled": get_settings().auth_disabled}
+        return {"authenticated": False, "auth_disabled": settings.auth_disabled,
+                "email_delivery": outbox.smtp_configured()}
     return {
         "authenticated": True,
-        "auth_disabled": get_settings().auth_disabled,
+        "auth_disabled": settings.auth_disabled,
+        "email_delivery": outbox.smtp_configured(),
         "user_uid": ctx.get("user_uid"),
         "email": ctx.get("user_email"),
         "session_uid": ctx.get("session_uid"),
