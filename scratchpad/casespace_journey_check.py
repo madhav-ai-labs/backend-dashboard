@@ -299,7 +299,7 @@ try:
             [(e["type"], e["date_iso"], e.get("time")) for e in tl["entries"]])
     over = A.get(f"{base}/overview").json()
     s.check("the overview says what is waiting to be confirmed, in a sentence",
-            any("read from documents" in a["text"] and "not been confirmed" in a["text"] for a in over["attention"])
+            any("taken from the papers" in a["text"] and "unconfirmed" in a["text"] for a in over["attention"])
             and over["documents"]["total"] == 5, [a["text"] for a in over["attention"]])
 
     s.section("the lawyer reviews and confirms what matters")
