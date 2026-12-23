@@ -5,9 +5,12 @@
     Backend\\.venv\\Scripts\\python.exe -m Backend.scripts.embedding_rewindow --matter <uid>
 
 `model.encode` truncates a text longer than the model's window and says nothing.
-Measured 22 December 2026 on this database: **154 of 281 matter passages (54.8%)
-are longer than the 256-token window**, the longest 687 tokens, and 15,356
-tokens in all sat outside the index. `retrieval/embedder.py` now reads a long
+Measured 22 December 2026 on this database: of the **261 passages that carry a
+vector, 139 (53.3%)** are longer than the 256-token window, the longest 687
+tokens, and 10,901 tokens in all sat outside the index. (Counted over all 281
+passage rows, vector or not, it is 154 of 281 — 54.8%. This script reports the
+first population, because the second includes 20 rows that were never embedded
+at all.) `retrieval/embedder.py` now reads a long
 passage in overlapping windows and pools them, so a passage embedded from today
 is indexed whole -- but the rows already written are still the truncated ones,
 and nothing about a truncated vector looks wrong. This rewrites them.
