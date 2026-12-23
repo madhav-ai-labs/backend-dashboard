@@ -808,6 +808,43 @@ def database_sections(r: Report) -> None:
         r.check("the cause is recorded as a type name only",
                 all((x["last_error"] or "") == "TimeoutError" for x in rows_after),
                 sorted({x["last_error"] for x in rows_after}))
+        # -----------------------------------------------------------
+        # Appended at the END, never mid-file: a section inserted higher up
+        # consumes the scripted answers the later ones expect.
+        r.section("[13] Dispatched with nobody to tell: the premise the Client screen reads")
+        # ⚠️ **The frontend derives "Sent" from the delivery rows, not from the
+        # event state**, because `_claim_events` marks every due event
+        # `dispatched` before `dispatch_one` looks for a recipient. On a matter
+        # with no client that produced a green "Sent" chip over an event that
+        # reached nobody, which a lawyer would keep as proof the client knew the
+        # date. `lib/client-comms-data.ts::updateStateMeta` tells the cases apart
+        # by one fact: **no client recorded means no client delivery row at
+        # all**, which `dispatch_one` does deliberately rather than writing a
+        # suppressed row addressed to nobody. That is a premise of the screen
+        # now, so it is asserted here rather than left to a comment.
+        matter_c = fx.matter(firm_a, owner_a, "Client comms C", classification="client_shareable")
+        with db_cursor(commit=True) as cur:
+            silent = events.emit(cur, event_type="hearing.date_set", matter=matter_c,
+                                 actor=fx.principal(owner_a, firm_a),
+                                 payload={"case_ref": "FX/3", "hearing_date": "2027-03-04"},
+                                 send_now=True)
+        r.check("an event is written even with no client on the matter", bool(silent), silent)
+        r.check("...and the matter really has no client",
+                clients.for_matter_id(matter_c.matter_id) is None)
+
+        orchestrator.dispatch_due()
+        c_rows = fetch_all(
+            "SELECT recipient_kind, state, suppression_reason FROM notification_deliveries "
+            "WHERE event_id = %s", [silent["id"]])
+        r.check("the event is still marked dispatched -- it was picked up, not delivered",
+                (fetch_one("SELECT state FROM notification_events WHERE id = %s",
+                           [silent["id"]]) or {}).get("state") == "dispatched")
+        r.check("NO client delivery row exists, which is what the screen reads",
+                not any(x["recipient_kind"] == "client" for x in c_rows),
+                [(x["recipient_kind"], x["state"], x["suppression_reason"]) for x in c_rows])
+        r.check("...and the firm's own people were told regardless",
+                any(x["recipient_kind"] == "user" for x in c_rows),
+                [x["recipient_kind"] for x in c_rows])
     finally:
         _purge(fx)
         fx.cleanup()
