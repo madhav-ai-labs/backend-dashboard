@@ -134,32 +134,48 @@ def _apple_dependency_missing() -> bool:
 
 
 def provider_state(provider: str) -> Dict[str, Any]:
-    """`{provider, configured, reason}` — what the sign-in screen asks for.
+    """`{provider, configured, reason, detail}` — what the sign-in screen asks for.
 
     The frontend enables a button from this rather than from a hard-coded list,
     so adding credentials lights it up with no code change, and a provider that
     cannot work says so in words the screen can show.
+
+    ⚠️ **`reason` is read by a visitor who is not signed in, so it names no
+    package, file or setting.** It used to: Apple's read "it needs the
+    'cryptography' package to sign Apple's client secret, which is not
+    installed", and the sign-in and register pages printed that sentence to
+    anybody who opened them. A stranger cannot act on it, it describes this
+    deployment's innards, and it reads as something broken rather than something
+    switched off.
+
+    **`detail` carries the operator's half**, which is why this is a split and
+    not a deletion — the distinction is worth keeping and only one side of it
+    belongs on a public page. Same shape as the document reader's `reason`
+    against `missing`, and for the same reason.
     """
     if provider not in PROVIDERS:
         raise OAuthError("unknown_provider", f"Unknown sign-in provider: {provider!r}", status=404)
     s = get_settings()
     if provider == GOOGLE:
         if s.google_oauth_client_id and s.google_oauth_client_secret:
-            return {"provider": provider, "configured": True, "reason": None}
+            return {"provider": provider, "configured": True, "reason": None, "detail": None}
         return {"provider": provider, "configured": False,
-                "reason": "Google sign-in is not set up on this deployment."}
+                "reason": "Google sign-in is not set up on this deployment.",
+                "detail": "Set GOOGLE_OAUTH_CLIENT_ID and GOOGLE_OAUTH_CLIENT_SECRET."}
 
     # Apple. Dependency first: it is the one that cannot be fixed with a value.
     if _apple_dependency_missing():
         return {"provider": provider, "configured": False,
-                "reason": "Apple sign-in cannot run on this deployment: it needs the "
-                          "'cryptography' package to sign Apple's client secret, which is "
-                          "not installed."}
+                "reason": "Apple sign-in is not available on this deployment.",
+                "detail": "It needs the 'cryptography' package to sign Apple's client "
+                          "secret, which is not installed. No credential will fix this."}
     if s.apple_oauth_service_id and s.apple_oauth_team_id and s.apple_oauth_key_id \
             and s.apple_oauth_private_key:
-        return {"provider": provider, "configured": True, "reason": None}
+        return {"provider": provider, "configured": True, "reason": None, "detail": None}
     return {"provider": provider, "configured": False,
-            "reason": "Apple sign-in is not set up on this deployment."}
+            "reason": "Apple sign-in is not set up on this deployment.",
+            "detail": "Set APPLE_OAUTH_SERVICE_ID, APPLE_OAUTH_TEAM_ID, APPLE_OAUTH_KEY_ID "
+                      "and APPLE_OAUTH_PRIVATE_KEY."}
 
 
 def all_provider_states() -> list[Dict[str, Any]]:
