@@ -84,16 +84,28 @@ class DocumentError(Exception):
 READING_STATES: tuple[str, ...] = ("not_applicable", "not_started", "queued", "reading", "read", "partly_read",
                                    "waiting", "not_queued")
 
+#: What a lawyer is told about a paper of theirs.
+#:
+#: ⚠️ **These are read by a lawyer, not by an engineer**, and until 23 Dec 2026
+#: they did not sound like it. Four of the nine opened with "Processed." --
+#: which tells a lawyer nothing about their own case -- and two said a page had
+#: "no text layer", which is a term out of the PDF format and means nothing at a
+#: desk. A scanned page is a **scan**: that is the word, and what follows from it
+#: is that its words cannot be searched until somebody types them.
+#:
+#: The distinctions underneath are real and are kept. "Kept but not read",
+#: "read in part" and "read" are three different states of a lawyer's paper and
+#: they act differently on each; only the words changed.
 _STATE_LABELS = {
-    "processing": "Being processed.",
-    "failed": "This document could not be read.",
-    "stored": "Stored. This kind of file is kept and can be opened, but is not read.",
-    "no_text": "Stored. It has no text layer, so nothing in it could be read.",
-    "partial": "Partly read. Some pages have no text layer.",
-    "indexed": "Processed. Its text can be searched.",
-    "reading": "Processed. Madhav is reading it.",
-    "read": "Processed and read.",
-    "partly_read": "Processed. Madhav read part of it.",
+    "processing": "Being opened.",
+    "failed": "This file could not be opened.",
+    "stored": "Kept on the file. This kind of file is not read for its text.",
+    "no_text": "A scan — no text in it to search. Kept on the file.",
+    "partial": "Read in part — some pages are scans.",
+    "indexed": "Read. Its text can be searched.",
+    "reading": "Madhav is going through it.",
+    "read": "Read.",
+    "partly_read": "Madhav read part of it.",
 }
 
 
