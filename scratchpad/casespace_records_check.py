@@ -481,7 +481,7 @@ try:
     s.check("deleting a hearing removes its calendar entry", calendar(m1, spare["record_uid"]) is None)
     over = A.get(f"{base}/overview").json()
     s.check("the overview says a hearing has passed with no outcome recorded",
-            "1 hearing has passed without an outcome being recorded." in [a["text"] for a in over["attention"]]
+            "1 hearing has gone by with nothing recorded of what happened." in [a["text"] for a in over["attention"]]
             and over["next_hearing"] is None, [a["text"] for a in over["attention"]])
 
     s.section("what happened at a hearing: laid out for review, saved as reviewed")
@@ -732,7 +732,7 @@ try:
     # matter on this database held 31 unchecked people for exactly that reason.
     over3 = A.get(f"{m3_base}/overview").json()
     rows = {a["kind"]: a for a in over3["attention"]}
-    s.check("an entry Madhav recorded from the papers is reported on the overview",
+    s.check("an entry taken from the papers is reported on the overview",
             "records" in rows and rows["records"]["count"] >= len(ev) + len(iss),
             sorted(rows))
     s.check("and it says they are waiting to be checked, not that they are findings",
@@ -1080,9 +1080,11 @@ try:
     over = A.get(f"{base}/overview").json()
     texts = [a["text"] for a in over["attention"]]
     s.check("it says what needs attention, most pressing first",
-            "1 detail has sources that disagree." in texts and "1 potential contradiction to review." in texts
-            and any(t.endswith("identified.") for t in texts)
-            and texts.index("1 detail has sources that disagree.") < texts.index("1 potential contradiction to review."),
+            "The papers disagree about one detail of this matter." in texts
+            and "1 potential contradiction to look at." in texts
+            and any(t.endswith("in the papers.") for t in texts)
+            and (texts.index("The papers disagree about one detail of this matter.")
+                 < texts.index("1 potential contradiction to look at.")),
             texts)
     s.check("with the documents, the recent order, the open issue and what happened lately",
             over["documents"]["total"] >= 5 and [o["record_uid"] for o in over["recent_orders"]] == [order["record_uid"]]
