@@ -179,10 +179,16 @@ try:
     s.check("the route, the service and the schema name the same document types",
             tuple(caps["types"]) == documents.DOCUMENT_TYPES
             and set(typing.get_args(documents_router.DocumentType)) == set(documents.DOCUMENT_TYPES))
+    # ⚠️ Two audiences, two fields, and the assertion is that neither is empty.
+    # `reason` is the lawyer's: what it means for their paper. `missing` is the
+    # operator's: what to install. It used to be one field saying "pytesseract,
+    # Pillow are not installed", so the only sentence available to a screen was
+    # the one written for an engineer -- asserting on "not installed" pinned it
+    # that way.
     s.check("it says whether scanned pages can be read here, and why not",
             caps["ocr"]["available"] == ocr.available()
-            and (caps["ocr"]["available"] or "not installed" in caps["ocr"]["reason"]
-                 or "switched off" in caps["ocr"]["reason"]), caps["ocr"])
+            and (caps["ocr"]["available"]
+                 or (len(caps["ocr"]["reason"] or "") > 20 and caps["ocr"]["missing"])), caps["ocr"])
     s.check("and whether meaning-based search and reading are on",
             caps["semantic_search"] == bool(settings.enable_embeddings) and caps["reading"] == bool(settings.enable_llm))
 
@@ -202,10 +208,19 @@ try:
             and all(how == "succeeded" for _, how in ended), ended)
     doc = A.get(f"/documents/{uid}").json()
     p = doc["processing"]
-    s.check("a page with no text layer makes the document partly read, not read",
+    s.check("a scanned page makes the document partly read, not read",
             p["state"] == "partial" and p["pages"] == 3 and p["pages_without_text"] == 1, p)
-    s.check("and where no OCR engine is installed the label says so",
-            ocr.available() or "cannot be read on this deployment" in p["label"], p["label"])
+    # ⚠️ The sentence a lawyer reads, asserted as a sentence a lawyer could
+    # have written. It used to be "cannot be read on this deployment: pytesseract,
+    # Pillow are not installed" -- package names on the screen of somebody reading
+    # a bail petition. The install detail is still reported, in `missing`, which is
+    # where whoever runs the machine looks.
+    s.check("and where a scan cannot be read, the label says so in words a lawyer would use",
+            ocr.available() or ("scan" in p["label"] and "cannot be read" in p["label"]), p["label"])
+    s.check("and the package names are reported for the operator, not printed at the lawyer",
+            ocr.available() or (ocr.status()["missing"]
+                                and not any(m in p["label"] for m in ocr.status()["missing"])),
+            ocr.status()["missing"])
     chunks = A.get(f"/documents/{uid}/chunks").json()["chunks"]
     s.check("each passage carries the page it is on", [c["page_number"] for c in chunks] == [1, 3], chunks)
     stored = fetch_one("SELECT metadata FROM workspace_documents WHERE document_uid::text = %s", [uid])["metadata"]
