@@ -61,8 +61,8 @@ def overview(matter_uid: str, *, who: Principal | None = None) -> dict[str, Any]
         unrecorded = [r for r in dated if r["occurred_on"] < today and r["state"] == "scheduled"]
         if unrecorded:
             attention.append({"kind": "hearing", "weight": 80, "count": len(unrecorded),
-                              "text": f"{_plural(len(unrecorded), 'hearing has', 'hearings have')} passed without "
-                                      "an outcome being recorded."})
+                              "text": f"{_plural(len(unrecorded), 'hearing has', 'hearings have')} gone by with "
+                                      "nothing recorded of what happened."})
 
     # -- context ----------------------------------------------------------------
     context = None
@@ -72,19 +72,19 @@ def overview(matter_uid: str, *, who: Principal | None = None) -> dict[str, Any]
         if got["counts"]["conflicting"]:
             n = got["counts"]["conflicting"]
             attention.append({"kind": "context", "weight": 90, "count": n,
-                              "text": f"{_plural(n, 'detail has', 'details have')} sources that disagree."})
+                              "text": ("The papers disagree about one detail of this matter." if n == 1
+                                       else f"The papers disagree about {n} details of this matter.")})
         if got["counts"]["unconfirmed"]:
             n = got["counts"]["unconfirmed"]
             attention.append({"kind": "context", "weight": 30, "count": n,
-                              "text": f"{_plural(n, 'detail', 'details')} read from documents "
-                                      f"{'has' if n == 1 else 'have'} not been confirmed."})
+                              "text": ("One detail taken from the papers is still unconfirmed." if n == 1
+                                       else f"{n} details taken from the papers are still unconfirmed.")})
 
     # -- review queue -------------------------------------------------------------
     pending = proposals.listing(matter_uid, status="pending", limit=1, who=p)["pending"]
     if pending["total"]:
         attention.append({"kind": "review", "weight": 70, "count": pending["total"],
-                          "text": f"{_plural(pending['total'], 'suggestion is', 'suggestions are')} waiting for "
-                                  "your review."})
+                          "text": f"{_plural(pending['total'], 'suggestion is', 'suggestions are')} waiting for you."})
 
     # -- what reading recorded, waiting to be checked ------------------------------
     # ⚠️ **These two are the only things an upload fills that nothing told the
@@ -103,14 +103,14 @@ def overview(matter_uid: str, *, who: Principal | None = None) -> dict[str, Any]
         waiting = people_status.get("suggested", 0) + people_status.get("extracted", 0)
         if waiting:
             attention.append({"kind": "people", "weight": 45, "count": waiting,
-                              "text": f"{_plural(waiting, 'person Madhav read', 'people Madhav read')} from the "
-                                      f"papers {'has' if waiting == 1 else 'have'} not been checked."})
+                              "text": ("One name taken from the papers has not been checked." if waiting == 1
+                                       else f"{waiting} names taken from the papers have not been checked.")})
     record_status = records.listing(matter_uid, limit=1, who=p).get("by_status") or {}
     pending_records = record_status.get("suggested", 0) + record_status.get("extracted", 0)
     if pending_records:
         attention.append({"kind": "records", "weight": 35, "count": pending_records,
-                          "text": f"{_plural(pending_records, 'entry', 'entries')} Madhav recorded from the papers "
-                                  f"{'is' if pending_records == 1 else 'are'} waiting to be checked."})
+                          "text": ("One entry taken from the papers is waiting to be checked." if pending_records == 1
+                                   else f"{pending_records} entries taken from the papers are waiting to be checked.")})
 
     # -- contradictions and gaps -------------------------------------------------
     review = None
@@ -119,10 +119,10 @@ def overview(matter_uid: str, *, who: Principal | None = None) -> dict[str, Any]
         if review["potential"]:
             attention.append({"kind": "contradictions", "weight": 60, "count": review["potential"],
                               "text": f"{_plural(review['potential'], 'potential contradiction', 'potential contradictions')}"
-                                      " to review."})
+                                      " to look at."})
         if review["gaps_open"]:
             attention.append({"kind": "gaps", "weight": 40, "count": review["gaps_open"],
-                              "text": f"{_plural(review['gaps_open'], 'possible gap', 'possible gaps')} identified."})
+                              "text": f"{_plural(review['gaps_open'], 'possible gap', 'possible gaps')} in the papers."})
 
     # -- documents ----------------------------------------------------------------
     documents = None
@@ -140,7 +140,7 @@ def overview(matter_uid: str, *, who: Principal | None = None) -> dict[str, Any]
         unread = states.get("partial", 0) + states.get("no_text", 0) + states.get("failed", 0)
         if unread:
             attention.append({"kind": "documents", "weight": 50, "count": unread,
-                              "text": f"{_plural(unread, 'document', 'documents')} could not be fully read."})
+                              "text": f"{_plural(unread, 'document', 'documents')} could not be read right through."})
 
     # -- tasks --------------------------------------------------------------------
     tasks = None
