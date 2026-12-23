@@ -46,8 +46,16 @@ def _has(module: str) -> bool:
 
 def status() -> dict[str, Any]:
     """Whether a scanned page can be read here, and if not, what is missing."""
+    # ⚠️ **`reason` is read by a lawyer, so it says what it means for their
+    # paper, not what is missing from the machine.** It used to read "Scanned
+    # pages cannot be read on this deployment: pytesseract, Pillow are not
+    # installed" -- package names and the word "deployment" on the screen of
+    # somebody reading a bail petition. What a lawyer needs to know is that a
+    # scan holds no text to search and that typing it out is the way in.
+    # `missing` carries the install detail for whoever runs the machine.
     if (os.environ.get("OCR_ENGINE") or "").strip().lower() in ("off", "none", "false", "0"):
-        return {"available": False, "engine": None, "pdf": False, "reason": "OCR is switched off on this deployment."}
+        return {"available": False, "engine": None, "pdf": False, "missing": ["switched off"],
+                "reason": "Reading text out of scans is switched off on this system."}
     missing = []
     if shutil.which("tesseract") is None:
         missing.append("the Tesseract program")
@@ -56,12 +64,12 @@ def status() -> dict[str, Any]:
     if not _has("PIL"):
         missing.append("Pillow")
     if missing:
-        return {"available": False, "engine": None, "pdf": False,
-                "reason": "Scanned pages cannot be read on this deployment: " + ", ".join(missing)
-                          + (" is" if len(missing) == 1 else " are") + " not installed."}
+        return {"available": False, "engine": None, "pdf": False, "missing": missing,
+                "reason": "Text cannot be read out of a scan on this system."}
     pdf = _has("pypdfium2")
     return {"available": True, "engine": ENGINE, "pdf": pdf,
-            "reason": "" if pdf else "Scanned images can be read; scanned PDFs need pypdfium2 as well."}
+            "missing": [] if pdf else ["pypdfium2"],
+            "reason": "" if pdf else "Text can be read out of a scanned image, but not out of a scanned PDF."}
 
 
 def available() -> bool:
