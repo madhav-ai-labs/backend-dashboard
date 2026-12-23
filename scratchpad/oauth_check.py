@@ -239,10 +239,17 @@ def main_live() -> int:
               "not set up" in str(states.get("google", {}).get("reason", "")),
               str(states.get("google", {}).get("reason")))
         # The distinction this whole posture rests on: Apple cannot run here at
-        # all, and says so by naming the dependency rather than the credential.
-        check("apple's reason names the missing dependency, not a missing credential",
-              "cryptography" in str(states.get("apple", {}).get("reason", "")),
-              str(states.get("apple", {}).get("reason")))
+        # all, and the dependency is named rather than the credential.
+        # ⚠️ It is named in `detail`, NOT in `reason` -- `reason` is printed on
+        # the public sign-in and register pages, where naming a Python package
+        # tells a stranger something they cannot act on about this deployment's
+        # innards. The claim here is the distinction, not which field carries
+        # it, so this reads `detail` and additionally asserts the leak is shut.
+        apple = states.get("apple", {})
+        check("apple names the missing dependency, not a missing credential",
+              "cryptography" in str(apple.get("detail", "")), str(apple.get("detail")))
+        check("...and its public reason names no package",
+              "cryptography" not in str(apple.get("reason", "")), str(apple.get("reason")))
 
     section("start and callback refuse by name while unconfigured")
     with httpx.Client(base_url=BASE, timeout=30.0, follow_redirects=False) as c:
@@ -360,6 +367,7 @@ def _in_process() -> None:
         st = oauth.provider_state("google")
         check("google now reports configured: true", st["configured"] is True, str(st))
         check("and carries no reason when configured", st["reason"] is None, str(st))
+        check("...nor an operator detail", st["detail"] is None, str(st))
         # With credentials in hand the next gate is the schema, which is the
         # ordering the two different 503s exist to express. Once the schema IS
         # applied there is no gate left and begin() must hand back a real
