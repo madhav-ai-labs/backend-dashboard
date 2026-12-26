@@ -93,10 +93,16 @@ def plan(case_uids: list[str]) -> dict:
 def apply(case_uids: list[str]) -> int:
     # One statement: a half-deleted judgment would serve some wrong tabs and
     # regenerate others, which is harder to reason about than either state.
-    return execute(
-        "DELETE FROM research_analyses WHERE case_uid::text = ANY(%s)",
+    #
+    # RETURNING is here for the count, and it is not decoration: `db.execute`
+    # hands back `None` for a write with no RETURNING clause, so this used to
+    # report "Deleted None row(s)." after a delete that had in fact worked --
+    # which reads exactly like a delete that did nothing.
+    rows = execute(
+        "DELETE FROM research_analyses WHERE case_uid::text = ANY(%s) RETURNING analysis_uid",
         [case_uids],
     )
+    return len(rows or [])
 
 
 def main() -> int:
