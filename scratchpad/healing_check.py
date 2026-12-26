@@ -684,5 +684,83 @@ finally:
     cleanup()
     print(f"\n  cleaned up ({fetch_one('SELECT count(*) AS n FROM metadata_correction_candidates WHERE case_uid = %s', [UID])['n']} corrections left)")
 
+# ===========================================================================
+# Appended at the END deliberately: a section inserted mid-file consumes the
+# canned answers the sections above depend on.
+print("\n[14] The corpus review queue is platform work, and refuses everyone else")
+
+# Aryan's objection, asserted rather than assumed. The six routes that CHANGE a
+# correction were guarded from the start; the three that merely READ the queue
+# were not, so any signed-in lawyer could list every pending correction to the
+# shared corpus and open each one. Nothing could be written through them, but
+# the queue names the judgment, the field in doubt, the current value and what
+# was proposed instead -- and this module's own docstring says the capability
+# goes to the platform team "never to an organization's owner".
+#
+# A non-platform caller is simulated at the decision point: `require_capability`
+# is the one thing every guard here funnels through, and both `_may_read` and
+# `_reviewer` import it inside the function, so patching the module attribute
+# reaches them.
+import Backend.authz.guard as _guard  # noqa: E402
+
+from fastapi.testclient import TestClient  # noqa: E402
+
+from Backend.main import app  # noqa: E402
+
+_real_require = _guard.require_capability
+
+
+class _Refused:
+    """The shape `AccessDenied` needs: it does `super().__init__(decision.reason)`.
+
+    Passing a bare string raises AttributeError inside the handler and the route
+    answers 500, which looks exactly like the guard not being there at all --
+    the first version of this section did that and reported nine false failures.
+    """
+
+    allowed = False
+    reason = "not platform staff"
+
+
+def _deny_corpus_review(capability, *a, **kw):
+    if capability == "platform.corpus.review":
+        raise _guard.AccessDenied(_Refused(), not_found=False)
+    return _real_require(capability, *a, **kw)
+
+
+_guard.require_capability = _deny_corpus_review
+try:
+    c = TestClient(app, raise_server_exceptions=False)
+    zero = "00000000-0000-0000-0000-000000000000"
+    refused = [
+        ("GET", "/healing/corrections", lambda: c.get("/healing/corrections")),
+        ("GET", "/healing/corrections/{uid}", lambda: c.get(f"/healing/corrections/{zero}")),
+        ("GET", "/healing/queue/stats", lambda: c.get("/healing/queue/stats")),
+        ("POST", "/healing/corrections/{uid}/approve", lambda: c.post(f"/healing/corrections/{zero}/approve")),
+        ("POST", "/healing/corrections/{uid}/reject", lambda: c.post(f"/healing/corrections/{zero}/reject")),
+        ("POST", "/healing/corrections/{uid}/investigate", lambda: c.post(f"/healing/corrections/{zero}/investigate")),
+        ("POST", "/healing/corrections/{uid}/revert", lambda: c.post(f"/healing/corrections/{zero}/revert")),
+        ("POST", "/healing/cases/{uid}/verify", lambda: c.post(f"/healing/cases/{UID}/verify")),
+        ("POST", "/healing/queue/requeue", lambda: c.post("/healing/queue/requeue", json={"status": "retryable"})),
+    ]
+    for method, name, call in refused:
+        got = call().status_code
+        # 403 is the claim. A 404 would also deny, but it would deny by pretending
+        # the route is absent, and these routes are not secret -- the queue is.
+        check(f"{method} {name} is refused", got == 403, f"HTTP {got}")
+
+    # The one deliberate exception, and it must keep working: the metadata chip
+    # beside a judgment is shown to every reader and answers only about the one
+    # judgment in front of them.
+    chip = c.get(f"/healing/cases/{UID}")
+    check("the per-judgment metadata chip still answers a lawyer", chip.status_code == 200,
+          f"HTTP {chip.status_code}")
+finally:
+    _guard.require_capability = _real_require
+
+# And the guard is back, so a platform reader is served again.
+check("restoring the guard restores platform access",
+      TestClient(app).get("/healing/corrections").status_code == 200)
+
 print("\n" + ("ALL PASS" if FAIL == 0 else f"{FAIL} FAILED") + f" ({PASS} passed)")
 sys.exit(0 if FAIL == 0 else 1)
