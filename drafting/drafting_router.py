@@ -20,7 +20,9 @@ from Backend.llm import prompt_safety
 from Backend.orchestration.versions import rule_versions
 from Backend.llm.adapter import generate_llm_completion, stream_llm_completion
 from Backend.llm.scheduler import P1
-from Backend.drafting import content as content_layer, format_spec, refine, review, statutory
+from Backend.drafting import (
+    content as content_layer, format_spec, particulars, refine, review, statutory,
+)
 from Backend.drafting.analyzer import analyze_draft
 from Backend.drafting.template_matcher import get_suggestions, is_acceptable, resolve_template
 from Backend.drafting.templates_registry import (
@@ -31,6 +33,7 @@ from Backend.drafting.templates_registry import (
     TEMPLATES,
     TONE_INSTRUCTIONS,
     formatting_rules,
+    prayer_plan,
     taxonomy,
 )
 from Backend.drafting.pdf_export import export_draft_pdf
@@ -72,11 +75,21 @@ _VALID_LANGUAGES = {"english", "hindi", "kannada", "marathi", "tamil", "telugu",
 
 
 class DraftInputField(BaseModel):
-    """One answered field. Mirrors `DraftInputField` in lib/drafting-data.ts."""
+    """One collected field. Mirrors `DraftInputField` in lib/drafting-data.ts.
+
+    `answered` is False only for a Yes/No the lawyer never pressed, and it
+    defaults to True so an older client is read exactly as before.
+
+    ⛔ Do not collapse this back into `value`. A bool has two states and the
+    question has three, and the missing one is the dangerous one: an unpressed
+    "Any previous bail application?" used to arrive as False and the draft swore
+    on oath that none had been made, where there had been four.
+    """
 
     id: str
     label: str
     value: Union[str, list[str], bool] = ""
+    answered: bool = True
 
 
 class DraftInputSection(BaseModel):
@@ -97,6 +110,11 @@ class DraftInputs(BaseModel):
     document: dict[str, Any] = Field(default_factory=dict)
     sections: list[DraftInputSection] = Field(default_factory=list)
     advocate: Optional[list[DraftInputField]] = None
+    #: The client's own particulars, lifted out of whichever person section the
+    #: lawyer identified as their client. Shaped like `advocate` for the same
+    #: reason: the backend cannot tell which person block is the client, and
+    #: guessing it from a name match is how the parties came to be swapped.
+    client: Optional[list[DraftInputField]] = None
 
 
 class DraftRequest(BaseModel):
@@ -221,13 +239,27 @@ def _value_text(value: Union[str, list[str], bool, None]) -> str:
     return "" if value is None else str(value)
 
 
+#: What the prompt says about a question the lawyer did not answer. A sentence,
+#: not a blank, because a blank is the thing the model fills in.
+NOT_ANSWERED = "NOT ANSWERED"
+
+
 def _flatten_inputs(inputs: DraftInputs) -> dict[str, Union[str, list[str], bool]]:
+    """The answers, by field id.
+
+    ⚠️ An unanswered field is left OUT rather than carried with a placeholder.
+    This feeds `_absorb_inputs`, which fills `party_name`, `fir_number` and the
+    rest of the request's own slots -- so a sentinel value here would be written
+    into those slots and reach the draft as though it were the answer.
+    """
     flat: dict[str, Union[str, list[str], bool]] = {}
     for section in inputs.sections:
         for field_ in section.fields:
-            flat[field_.id] = field_.value
+            if field_.answered:
+                flat[field_.id] = field_.value
     for field_ in inputs.advocate or []:
-        flat[field_.id] = field_.value
+        if field_.answered:
+            flat[field_.id] = field_.value
     return flat
 
 
@@ -263,12 +295,123 @@ def _absorb_inputs(payload: DraftRequest) -> DraftRequest:
     return payload.model_copy(update=update) if update else payload
 
 
+def _never_invent() -> str:
+    """Rule 5's list, read from `particulars` so there is one copy of it."""
+    kinds = particulars.NEVER_INVENT
+    return ", ".join(kinds[:-1]) + f", or {kinds[-1]}"
+
+
+#: What the client is called, by document class. A bail applicant is not a
+#: petitioner and a plaintiff is neither, and getting the word wrong in the one
+#: block that states the particulars reads as carelessness about the
+#: particulars. "CLIENT" is the honest answer for the documents with no court
+#: and therefore no procedural role -- a legal notice names no petitioner.
+_ROLE_BY_CLASS: dict[str, str] = {
+    "application": "APPLICANT",
+    "petition": "PETITIONER",
+    "writ": "PETITIONER",
+    "revision": "PETITIONER",
+    "appeal": "APPELLANT",
+    "complaint": "COMPLAINANT",
+    "affidavit": "DEPONENT",
+    "notice": "CLIENT",
+    "reply": "CLIENT",
+    "agreement": "CLIENT",
+    "memorandum": "CLIENT",
+}
+
+#: Where the class cannot settle it. `pleading` covers a plaint and a written
+#: statement, whose clients are on opposite sides of the cause title.
+_ROLE_BY_KEY: dict[str, str] = {
+    "plaint": "PLAINTIFF",
+    "written_statement": "DEFENDANT",
+    "counter_claim": "DEFENDANT",
+}
+
+
+def _party_role(tmpl: dict[str, Any], template_key: str = "") -> str:
+    by_key = _ROLE_BY_KEY.get(template_key)
+    if by_key:
+        return by_key
+    return _ROLE_BY_CLASS.get(str(tmpl.get("document_class") or ""), "PETITIONER")
+
+
+def _field_text(field_: DraftInputField) -> str:
+    """What one collected field says, including that it says nothing."""
+    return NOT_ANSWERED if not field_.answered else _value_text(field_.value)
+
+
+#: What an unanswered question becomes in the finished draft.
+#:
+#: ⚠️ Keep it to capital letters and spaces. `analyzer.py`'s blanks check matches
+#: `[<letters spaces . _ ->]` of 3 to 40 characters, so this reaches the checks
+#: panel -- and a placeholder carrying a colon or a question mark silently would
+#: not. That is why the question is named in the sentence AROUND the bracket
+#: rather than inside it.
+UNCONFIRMED = "[NOT CONFIRMED]"
+
+
+def _open_questions(inputs: Optional[DraftInputs]) -> list[str]:
+    """The labels of every question the lawyer left unanswered."""
+    if not inputs:
+        return []
+    return [f.label for section in inputs.sections for f in section.fields if not f.answered]
+
+
+def _open_questions_block(inputs: Optional[DraftInputs]) -> str:
+    """Tell the model what to WRITE where a question has no answer.
+
+    ⛔ Naming the rule was not enough, and this is measured rather than assumed.
+    With "NOT ANSWERED" in the facts and a rule saying it is neither a yes nor a
+    no, a real generation still produced "The petitioner submits that no
+    charge-sheet has been filed as of the date of this application." The reason
+    is the same one that defeated the no-invention rules: the template makes
+    "Investigation Status and Charge-Sheet Position" a mandatory section, so the
+    model must write something there, and with no fact to write it wrote the one
+    that helps the application.
+
+    So the sentence is supplied, exactly as the verification clause is. A model
+    reproduces a given form of words; it does not reliably obey a prohibition
+    about a section it is simultaneously required to fill.
+    """
+    labels = _open_questions(inputs)
+    if not labels:
+        return ""
+    lines = [
+        f"QUESTIONS THE LAWYER HAS NOT ANSWERED -- {len(labels)} of them:",
+        *(f"  - {label}" for label in labels),
+        "",
+        "For each of these the document MUST record that the position is unconfirmed,",
+        "and MUST NOT state it either way -- not as a fact, not as a submission, and not",
+        "as an inference. Name the question in a sentence of your own and end that",
+        f"sentence with {UNCONFIRMED}, exactly so, for example:",
+        f'  "The position as to whether a charge-sheet has been filed is {UNCONFIRMED}."',
+        "Do not argue from the gap in either direction. Do not omit the point: a section",
+        "the lawyer must come back to is the only honest thing a draft can say here.",
+        "",
+        "THIS OVERRIDES THE MANDATORY STRUCTURE BELOW. Where a mandatory section's own",
+        "subject is one of the questions above, that section consists of the unconfirmed",
+        "sentence and NOTHING ELSE -- no submission, no argument built on it, and no",
+        "second sentence stating the position after all. A short section is correct here.",
+        "Any argument elsewhere in the document that depends on the answer must be written",
+        "conditionally, in terms of what follows IF the position is confirmed.",
+    ]
+    return "\n".join(lines)
+
+
 def _inputs_block(inputs: DraftInputs) -> str:
-    """The structured answers, as labelled sections for the prompt."""
+    """The structured answers, as labelled sections for the prompt.
+
+    An unanswered question is carried, not dropped. Dropping it leaves the model
+    to decide the point from nothing, and the rules below tell it to finish every
+    section -- which is how a blank "charge-sheet filed?" became "No charge-sheet
+    has been filed" in one paragraph and a final report dated 31 March 2021 in
+    the next.
+    """
     lines: list[str] = []
     for section in inputs.sections:
-        rendered = [f"- {f.label}: {_value_text(f.value)}"
-                    for f in section.fields if _value_text(f.value).strip()]
+        rendered = [f"- {f.label}: {_field_text(f)}"
+                    for f in section.fields if _field_text(f).strip()]
         if rendered:
             lines.append(section.title.upper())
             lines.extend(rendered)
@@ -457,9 +600,26 @@ def build_draft_prompt(
     facts = _inputs_block(req.inputs) if req.inputs else ""
     facts = facts or req.instructions
 
+    # The client's own particulars, and the verification clause already built
+    # from them. See `particulars.py` for why the clause arrives finished rather
+    # than as a rule the model is asked to obey.
+    particulars_block = (
+        "\n" + particulars.block(req.inputs.client, role=_party_role(tmpl, template_key))
+        if req.inputs and req.inputs.client else ""
+    )
+    open_block = _open_questions_block(req.inputs)
+    open_block = f"\n{open_block}\n" if open_block else ""
+
     return f"""You are Madhav -- the drafting intelligence of Madhav.ai -- modelled on a Senior Advocate with 25+ years of court experience across district courts, High Courts, and the Supreme Court of India.
 
-Your task is to generate a COMPLETE, COURT-READY {tmpl['title']} that could be filed as-is (after filling placeholders).
+Your task is to generate a complete, properly structured {tmpl['title']} for an advocate to read, settle and file.
+
+Two different things are called "complete", and only one of them is yours. Every
+section must be WRITTEN OUT IN FULL -- that is yours. Every particular must be
+SUPPLIED -- that is not, and where the form is silent the placeholder is the
+finished answer. A draft carrying visible blanks is done. A draft carrying
+plausible particulars nobody gave you is worse than an unfinished one, because
+the blank would have been noticed.
 
 ================================================
 DOCUMENT TYPE: {tmpl['title']}
@@ -474,10 +634,11 @@ PARTIES:
 - Respondent / Opposite Party / Defendant: {req.opposite_party or '[TO BE SPECIFIED]'}
 - Court: {req.court or '[TO BE SPECIFIED]'}
 - Jurisdiction / State: {req.jurisdiction or 'India'}
-{_advocate_block(req)}
+{_advocate_block(req)}{particulars_block}
 
 FACTS AND INSTRUCTIONS (use as the factual core -- expand with legal framing):
 {facts}
+{open_block}
 
 RELIEF SOUGHT:
 {req.relief_sought or '[TO BE SPECIFIED BASED ON THE FACTS ABOVE]'}
@@ -495,14 +656,18 @@ RELIEF SOUGHT:
 ================================================
 {_section_plan(tmpl)}
 ================================================
+{prayer_plan(template_key)}
+================================================
 NON-NEGOTIABLE COMPLETION AND AUTHORITY RULES:
 1. Finish every mandatory section, including the final prayer and verification; never stop at a heading.
 2. Use a clear markdown `##` heading for each mandatory section.
 3. Do not invent, paraphrase, or name any case authority. Use only authorities supplied above in CASE CITATIONS or RETRIEVED SUPPORTING MATERIAL. If none are supplied, state that verified authorities are to be inserted by counsel.
 4. Do not invent statutes, section numbers, procedural facts, FIR details, dates, or evidentiary claims.
-5. Start the pleading with the cause title, then `MOST RESPECTFULLY SHOWETH:`. This is a lawyer-reviewed draft, not a representation that the document is ready to file.
+5. Do not invent any personal particular. Specifically, never supply {_never_invent()}. Every one of these is sworn to in the verification, so a plausible guess is a false statement on oath. Where the form is silent, write the placeholder.
+6. "{NOT_ANSWERED}" beside a question means the lawyer has not answered it. It is NOT a "no" and NOT a "yes". Do not resolve it, do not argue from it in either direction, and do not leave the point out: say in the relevant section that the position is to be confirmed, and write it so a reader cannot mistake it for a fact either way.
+7. Start the pleading with the cause title, then `MOST RESPECTFULLY SHOWETH:`. This is a lawyer-reviewed draft, not a representation that the document is ready to file.
 ================================================
-{formatting_rules(req.court, tmpl['title'])}
+{formatting_rules(req.court, tmpl['title'], verification_supplied=bool(particulars_block))}
 ================================================
 BEGIN THE DOCUMENT NOW. START DIRECTLY WITH THE COURT HEADER:
 ================================================
