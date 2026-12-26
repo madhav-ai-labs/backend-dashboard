@@ -37,6 +37,34 @@ def _reviewer() -> int | None:
     return p.user_id
 
 
+def _may_read() -> None:
+    """403 for anyone who is not platform staff.
+
+    ⚠️ The six routes that CHANGE a correction were guarded from the start,
+    through `_act` and `_reviewer`. The three that merely READ the queue were
+    not, so any signed-in lawyer could list every pending correction to the
+    shared corpus and open each one -- the queue names judgments, the field in
+    doubt, the current value and what was proposed instead. No tenant can write
+    through it, but a review queue for the whole corpus is still platform work
+    and was never meant to be readable here: this module's own docstring says
+    the capability goes to the platform team "never to an organization's
+    owner".
+
+    ⛔ `GET /healing/cases/{case_uid}` is deliberately NOT guarded by this.
+    It feeds the metadata chip beside a judgment in Research Mode, which every
+    reader sees, and it answers only about the one judgment in front of them.
+    """
+    from Backend.authz.guard import AccessDenied, principal, require_capability
+
+    try:
+        require_capability("platform.corpus.review", who=principal())
+    except AccessDenied:
+        raise HTTPException(
+            status_code=403,
+            detail="Only the Madhav.ai review team can see corpus corrections.",
+        ) from None
+
+
 class ReviewAction(BaseModel):
     note: str | None = Field(default=None, max_length=2000)
 
@@ -60,6 +88,7 @@ def list_corrections(
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
 ):
+    _may_read()
     try:
         return corrections.list_corrections(
             status=status or None, field=field, correction_class=correction_class,
@@ -71,6 +100,7 @@ def list_corrections(
 
 @router.get("/corrections/{correction_uid}")
 def get_correction(correction_uid: str):
+    _may_read()
     found = corrections.get(correction_uid)
     if not found:
         raise HTTPException(status_code=404, detail="Correction not found.")
@@ -141,6 +171,7 @@ def verify_case(case_uid: str):
 
 @router.get("/queue/stats")
 def queue_stats():
+    _may_read()
     from Backend.orchestration.workers import get_supervisor
 
     settings = get_settings()
