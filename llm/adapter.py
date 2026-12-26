@@ -262,13 +262,29 @@ def _ollama_timeout(settings: Any, *, read_override: int | None = None) -> httpx
     return httpx.Timeout(connect=connect, read=read, write=read, pool=connect)
 
 
+def _num_predict(settings: Any, preset: StylePreset, max_tokens: int | None) -> int:
+    if max_tokens is not None:
+        return int(max_tokens)
+    return int(getattr(settings, preset.num_predict_attr, settings.llm_num_predict_default))
+
+
+def _num_ctx(settings: Any) -> int:
+    """The window this request may use. ⚠️ Without it Ollama applies its own
+    default of 4,096 and cuts anything longer without saying so -- which is the
+    whole of report 3's M1. `getattr` because the check suites pass settings
+    doubles that predate the field."""
+    return int(getattr(settings, "llm_num_ctx", 8192) or 8192)
+
+
 def _ollama_options(settings: Any, preset: StylePreset, max_tokens: int | None) -> dict[str, Any]:
-    num_predict = max_tokens if max_tokens is not None else getattr(settings, preset.num_predict_attr, settings.llm_num_predict_default)
     return {
         "temperature": settings.llm_temperature,
         "top_p": settings.llm_top_p,
         "repeat_penalty": settings.llm_repeat_penalty,
-        "num_predict": num_predict,
+        "num_predict": _num_predict(settings, preset, max_tokens),
+        # The window, stated. Everything in `llm/budget.py` is about fitting
+        # inside it rather than letting the runtime decide what to discard.
+        "num_ctx": _num_ctx(settings),
     }
 
 
@@ -292,6 +308,11 @@ def _take_usage() -> tuple[int, int, int] | None:
     last = getattr(_usage, "last", None)
     _usage.last = None
     return last
+
+
+def _peek_usage() -> tuple[int, int, int] | None:
+    """The same reading, left in place for `_record` to bill."""
+    return getattr(_usage, "last", None)
 
 
 @contextmanager
@@ -625,6 +646,69 @@ def _external_prompts(ctx: Any, system_prompt: str, user_prompt: str) -> tuple[s
                                        data_class=governance.data_class_for_job(ctx.payload))
 
 
+def _fit_to_window(settings: Any, preset: StylePreset, system_prompt: str, user_prompt: str,
+                   max_tokens: int | None) -> tuple[str, str]:
+    """Shorten the prompt to what the local model can read, or refuse to send it.
+
+    ⚠️ This runs ONCE, before the ladder, and the trimmed prompt then goes to
+    every route including an external one. That is deliberate on this
+    deployment: the local model is always the first rung, matter content may
+    reach no other, and one prompt per request is one thing to reason about
+    rather than a different prompt per model. A deployment that routinely
+    answers from a large external window would want this per route instead.
+
+    The refusal is `invalid_input` and not `dependency_unavailable`: nothing is
+    wrong with the model, and sending the same request again will not help.
+    """
+    from Backend.llm import budget
+    from Backend.orchestration.contracts import OrchestrationError
+
+    result = budget.shorten(system_prompt, user_prompt,
+                        window=_num_ctx(settings), reserve=_num_predict(settings, preset, max_tokens))
+    if result.trimmed:
+        log.warning("Prompt trimmed to fit %s tokens: %s", result.budget, " ".join(result.dropped))
+    if not result.fits:
+        raise OrchestrationError("invalid_input", result.reason + " Nothing was sent to the model.",
+                                 data={"prompt_tokens_estimated": result.estimated,
+                                       "prompt_tokens_budget": result.budget,
+                                       "dropped": list(result.dropped)})
+    return result.system_prompt, result.user_prompt
+
+
+def _refuse_if_cut(system_prompt: str, user_prompt: str) -> None:
+    """A request the runtime cut is a failure, not an answer (report 3, M1 fix 3).
+
+    The estimate that let this prompt through is an estimate. Ollama reports
+    what it really read, so when that is below what the text could possibly be,
+    material went missing on the way in and the answer rests on a fraction of
+    the papers -- the "PETITIONER: [NAME]" draft was produced exactly this way,
+    and was returned as an ordinary success.
+
+    ⛔ Do not soften this into a warning beside the answer. An answer built on a
+    quarter of a matter's documents, with no way to say which quarter, is not a
+    worse answer; it is one whose relationship to the papers is unknown.
+    """
+    from Backend.llm import budget
+    from Backend.orchestration.contracts import OrchestrationError
+
+    usage = _peek_usage()
+    if usage is None or not budget.was_cut(usage[0], system_prompt, user_prompt):
+        return
+    # Two numbers, named here rather than computed inside the calls below.
+    # `logging_check` scans for a logger handed anything called a prompt and
+    # cannot see that `floor_tokens` returns a count -- and it is right not to
+    # trust the call site, because the next edit to this line might not.
+    read, least = usage[0], budget.floor_tokens(system_prompt + user_prompt)
+    log.error("The model read %s tokens of a request that cannot be fewer than %s: it was cut.",
+              read, least)
+    raise OrchestrationError(
+        "invalid_input",
+        "The model read only part of this request, so the result would not have rested on all of "
+        "the material. It was discarded rather than returned. Narrowing what the request covers "
+        "will let it through.",
+        data={"prompt_tokens_read": read, "prompt_tokens_minimum": least})
+
+
 def _no_model(reasons: list[str]) -> Exception:
     from Backend.orchestration.contracts import OrchestrationError
 
@@ -662,7 +746,9 @@ def _generate_text(system_prompt: str, user_prompt: str, *, style: str, max_toke
     preset = _preset(style)
     ctx = _job()
     routes = _routes(settings, ctx)
+    # The growth breaker reads what the caller built, before any trimming of ours.
     _guard_runaway(ctx, user_prompt)
+    system_prompt, user_prompt = _fit_to_window(settings, preset, system_prompt, user_prompt, max_tokens)
     reasons: list[str] = []
     last_error: Exception | None = None
 
@@ -695,6 +781,10 @@ def _generate_text(system_prompt: str, user_prompt: str, *, style: str, max_toke
                 last_error = exc
                 log.warning("Model %s failed (%s); trying the next configured model if any.", route.model, exc)
                 continue
+            # ⚠️ Outside the try on purpose. A cut prompt is not this model
+            # failing -- the breaker must not record it, and the next model
+            # down the ladder would be given the same prompt and cut it too.
+            _refuse_if_cut(system_prompt, user_prompt)
             if breaker is not None:
                 breaker.record_success()
             _record(ctx, route, started, provider=route.provider)
@@ -714,6 +804,7 @@ def _stream_text(system_prompt: str, user_prompt: str, *, style: str, max_tokens
     ctx = _job()
     routes = _routes(settings, ctx)
     _guard_runaway(ctx, user_prompt)
+    system_prompt, user_prompt = _fit_to_window(settings, preset, system_prompt, user_prompt, max_tokens)
 
     # ⚠️ The slot is held for as long as the stream is open, and released in the
     # context manager's `finally` — which runs when the generator finishes, when
@@ -786,6 +877,12 @@ def _stream_routes(settings: Any, ctx: Any, routes: list[Any], system_prompt: st
             last_error = exc
             log.warning("Model %s failed before its first token (%s); trying the next configured model if any.", route.model, exc)
             continue
+        # ⚠️ The stream is finished and its tokens have already reached the
+        # caller, so this raises after the fact rather than instead. That is
+        # still right: the job fails, and a draft assembled from a cut prompt is
+        # not saved. The alternative -- the inline "[generation interrupted]"
+        # marker above -- would leave it saved with a note beside it.
+        _refuse_if_cut(system_prompt, user_prompt)
         if breaker is not None:
             breaker.record_success()
         _record(ctx, route, started, provider=route.provider)
