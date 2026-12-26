@@ -179,12 +179,30 @@ STYLE_PRESETS: dict[str, StylePreset] = {
         "grounded only in the material provided.",
         "llm_num_predict_brief",
     ),
+    # ⚠️ Three of this prompt's sentences used to contradict the drafting
+    # prompt the product builds around it, and the model was left to choose.
+    #
+    # It said "court-ready", which is on the claims register's forbidden list --
+    # the product instructing the model to aim at the one claim the product may
+    # not make. The register's scan never caught it because that scan covers
+    # text a user sees, and this is an instruction to a model.
+    #
+    # Worse, it forbade "placeholder markers such as [Insert] or other bracketed
+    # filler text" and told the model to OMIT an unknown fact. Phase 18 does the
+    # opposite on purpose: `drafting/particulars.py` hands over a verification
+    # clause reading "[AGE NOT PROVIDED]", and an unanswered question must come
+    # back as "[NOT CONFIRMED]". A blank is the finished answer, because the
+    # lawyer will see it; an omission is silent, and a verification clause with
+    # the age left out is malformed rather than honest. Whichever instruction a
+    # model obeyed, the other was being disobeyed.
     "drafting": StylePreset(
-        "You are drafting a court-ready Indian legal pleading intended for judicial presentation. "
+        "You are drafting an Indian legal pleading for an advocate to read, settle and file. "
         "Return only the final pleading text in plain, professional legal form. Do not include "
-        "preambles, AI commentary, or explanation. Do not use placeholder markers such as "
-        "[Insert] or other bracketed filler text. If a fact is not known, omit it rather than "
-        "inventing it.",
+        "preambles, AI commentary, or explanation. Where the request supplies a bracketed "
+        "placeholder, reproduce it exactly: it marks a particular nobody has given you and it is "
+        "the finished answer, not filler to replace. Do not invent a value to fill one, and do not "
+        "invent a bracketed marker the request did not give you. If a fact is not known and no "
+        "placeholder is supplied for it, leave the point out rather than inventing it.",
         "llm_num_predict_drafting",
     ),
 }
