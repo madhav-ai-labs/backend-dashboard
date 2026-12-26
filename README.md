@@ -189,6 +189,30 @@ Three suites read source and records rather than the database, and run in a seco
 `logging_check.py` (nothing a user typed reaches a log or an error) and `authz_leakage_check.py`
 (which modules may name the tenant tables).
 
+Two suites are about what reaches the model and **need no model at all**, so they assert in the
+battery like any other: `context_budget_check.py` (counting a request, shortening it in the stated
+order, and detecting that the runtime cut one) and `draft_facts_check.py` (that a draft cannot
+invent a particular or settle a question the lawyer left open).
+
+**Four scripts beside them are deliberately NOT suites**, and the battery globs `*_check.py` so
+none of them joins it. Each measures or generates rather than asserting, and each wants a decision
+afterwards:
+
+| Script | What it needs | When to run it |
+|---|---|---|
+| `scratchpad/token_calibration.py` | a running Ollama; loads and unloads the model | when a characters-a-token constant in `llm/budget.py` is questioned |
+| `scratchpad/num_ctx_headroom.py` | the same, plus several minutes | when `LLM_NUM_CTX`'s default is questioned, or on different hardware |
+| `scratchpad/draft_window_accept.py` | `--write`, because a matter's content reaches a prompt only inside a job | when the drafting prompt or the window changes |
+| `scratchpad/draft_facts_accept.py` | a running Ollama; writes nothing | when the drafting prompt changes |
+
+⚠️ **`draft_window_accept.py --write` saves a real draft and removes it, with its session, only at
+the end.** Interrupting it leaves both behind. Read-only without the flag.
+
+⚠️ **Read an acceptance figure as a reading taken on a date, and quote the denominator.** These
+run a local model, so the same tree scores differently run to run: `draft_facts_accept.py` was read
+as 5 of 5 over five runs and the sixth failed. Ten runs put it at particulars 10 of 10 and the
+unanswered question 8 of 10.
+
 `authz_fixture.py remove-matter <uid>` is for suites that make a matter to test with. Deleting a
 matter only schedules it, so the fixture runs the purge today and drops the rows a purge keeps. It
 refuses a matter that is more than two hours old or has not been deleted.
@@ -231,6 +255,26 @@ default. The ones that change behaviour most:
 | `RAZORPAY_MODE` | `test` | Part of every provider key in the database, so test and live records cannot be confused. |
 | `BILLING_GRACE_DAYS` | `7` | How long a past-due subscription keeps working before the workspace becomes read-only. |
 | `HEALING_AUTO_APPLY` | `false` | Metadata corrections are review-only unless this is on. |
+
+⚠️ **Who may read the correction queue, and the hole that was there until 26 December 2026.**
+A correction approved here is written to `metadata_corrections`, which `v_resolved_cases` overlays
+for **every tenant on the deployment** — so a decision is not one firm's to take. This module's own
+header has always said `platform.corpus.review` goes to the Madhav.ai review team "never to an
+organization's owner", and the six **write** routes enforced it from the start through
+`_act` → `_reviewer`. The three **read** routes did not: `GET /corrections`,
+`GET /corrections/{uid}` and `GET /queue/stats` answered any signed-in lawyer, listing every pending
+correction to the shared corpus and opening each one. `_may_read` now guards all three, so every one
+of the nine refuses a non-platform caller with **403**.
+
+⛔ **`GET /healing/cases/{case_uid}` is deliberately left open**, and should stay open: it feeds
+the metadata chip beside a judgment that every reader sees, and answers only about the judgment in
+front of them. Guarding it blanks the chip for every lawyer.
+
+⚠️ **`AccessDenied` takes a `Decision`, not a string.** It does
+`super().__init__(decision.reason)`, so handing it a bare message raises inside the exception handler
+and the route answers **500** — which reads exactly like having no guard at all. `status_code` is 404
+when `not_found` (the default) and 403 otherwise; a refusal that should say "you may not" rather than
+"there is nothing here" must pass `not_found=False`.
 | `SMTP_HOST` | unset | Unset leaves outbound email queued in `outbound_messages`. |
 | `ENABLE_EMBEDDINGS`, `ENABLE_OCR` | `false` | Optional embedding generation and OCR. |
 | `MAX_UPLOAD_PAGES`, `MAX_EXTRACT_CHARS`, `EXTRACT_TIMEOUT_SECONDS`, `MAX_ARCHIVE_UNCOMPRESSED_MB` | `3000`, `5000000`, `120`, `200` | Limits on parsing an upload. Parsing runs in a child process that is killed at the timeout. |
@@ -568,7 +612,8 @@ frame and no results**: when the stream closes, read the result from `GET /jobs/
 | `POST /rag/answer`, `POST /rag/answer/stream` | An evidence-grounded answer. The stream is the nine research sections for the research styles and one section, `Answer`, for any other `style` |
 | `POST /study/answer/stream`, `GET /study/...` | Study Mode. Its own section below; listed here only because it reads the same corpus |
 | `GET /rag/citation` | Resolve one citation |
-| `GET /healing/...`, `POST /healing/...` | Metadata health for a case, the correction review queue |
+| `GET /healing/cases/{uid}` | Metadata health for one judgment. **Open to any signed-in reader**, deliberately — it feeds the chip beside that judgment and answers only about it |
+| `GET /healing/corrections...`, `GET /healing/queue/stats`, `POST /healing/...` | The correction review queue. **All nine need `platform.corpus.review`** |
 
 Every answer carries `evidence[]`, `citations[]`, `unsupported_claims[]` and a
 `verification_status`. No retrieved evidence means no answer.
