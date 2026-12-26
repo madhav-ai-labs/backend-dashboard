@@ -34,7 +34,9 @@ Backend/
   sharing/        external sharing of a single resource, and the external viewer's API
   notifications/  the in-app feed and security notices
   orchestration/  the request manager, job queue, worker pools, quotas, SSE events, housekeeping
-  llm/            the model adapter, priority scheduler, external-model governance, prompt fencing
+  llm/            the model adapter, priority scheduler, external-model governance, prompt fencing,
+                  and the context budget (`budget.py`: counting a request, shortening it in a
+                  stated order, and telling when the runtime cut one anyway)
   search/         the multi-strategy corpus search
   boolean/        boolean search (see boolean/BOOLEAN_SEARCH.md)
   cases/          case viewer, paragraphs, citations, PDF, annotations
@@ -218,6 +220,7 @@ default. The ones that change behaviour most:
 | `CORS_ORIGINS` | localhost `:3000` and `:5173` | Comma-separated, not JSON. `*` turns credentials off. |
 | `ENABLE_LLM` | `true` | Gates every model call. |
 | `OLLAMA_URL`, `OLLAMA_MODEL` | `http://localhost:11434`, `llama3.1:8b` | The local model. |
+| `LLM_NUM_CTX` | `8192` | How much the local model may read and write in one request. ⚠️ Unset until 24 Dec 2026, so Ollama applied its own 4,096 and **cut longer requests silently** — its effective prompt limit was 2,050, half the window. 8,192 is the largest window measured to keep `qwen3:8b` wholly in VRAM on an 8 GB card; above it the model spills to system memory and generation slows by a fifth and then more. It covers the prompt **and** the generation. |
 | `EXTERNAL_LLM_ENABLED` | `false` | Platform switch for external models. Even when on, nothing is sent without the organization's own authorization (`llm/governance.py`). |
 | `MODEL_CONCURRENCY` | `1` | Generations that may run at once. |
 | `ORCHESTRATION_ENFORCED` | `true` | `false` is the rollback path: routes run their work directly, with no job. |
@@ -1763,6 +1766,117 @@ secret.
 `PERSONAL_CONTEXT`. So a solo advocate on a Personal workspace cannot register a webhook, for the
 same reason they cannot change their own policy. This module deliberately does **not** call
 `authz/admin.py::_firm`, so if that set ever grows the route will already work.
+
+## The model's context window
+
+`llm/budget.py`. Every request to the local model is counted before it is sent, shortened if it does
+not fit, and refused if it cannot be shortened. Added 24 December 2026, because none of that existed.
+
+**What it is built against.** `_ollama_options` set no `num_ctx`, so Ollama applied its own default
+of 4,096 and, when a request did not fit, **cut it and answered anyway**. Nothing raised, nothing
+logged on our side, and the response looked ordinary. Ollama's own log is the evidence: seven
+`truncating input prompt` lines on 23 December, the worst reading `prompt=8815 ... new=2050`. Every
+one of those lines says `limit=2050`, so the effective prompt limit was **half** the window. The
+worst case was a bail application inside a matter holding 45 recorded facts; it came back addressed
+to "PETITIONER: [NAME]".
+
+**Three parts, because any one alone leaves the others.**
+
+1. `LLM_NUM_CTX` states the window (default 8,192 -- see Configuration for why that number).
+2. `estimate_tokens` counts the request and `shorten` trims it to `prompt_budget(window, reserve)`.
+3. `was_cut` reads Ollama's own `prompt_eval_count` afterwards and the adapter raises
+   `invalid_input` rather than returning an answer built on part of the papers.
+
+**Counting, with no tokenizer available.** Ollama 0.40.25 serves no tokenize endpoint, and the only
+tokenizer in the tree belongs to the embedder -- a different vocabulary with a 256-token window. So
+the constants were measured, by `scratchpad/token_calibration.py`, which sends known text with
+`num_predict: 1` and reads the count the model reports. **Four characters to a token is an English-prose
+figure and is wrong for what this product sends**: measured on `qwen3:8b`, plain English is 5.08
+characters a token, Indian legal prose with citations 3.31, an all-capitals cause title 2.30,
+recorded facts 2.35, reporter citations alone 1.35, dates and amounts 1.24, Devanagari 1.05 and
+Tamil 0.94. A petition is made of the lower rows, so one divisor under-counts it by two to three
+times -- in the direction that sends a request which does not fit. Hence four character classes.
+
+**Two estimators, deliberately different.** `estimate_tokens` aims at the truth (0.78 to 1.42 of the
+real count over eleven samples, mean 1.02), because a cautious count throws away passages that would
+have fitted; the caution lives in one constant, `PROMPT_SHARE` (0.75). `floor_tokens` is the fewest
+tokens a text could possibly be, and is used in one direction only -- concluding that a prompt **was**
+cut. It must never exceed a real count, or a request that went through whole is reported as truncated.
+
+**What is given up, and in what order.** `TRIM_ORDER` is `evidence`, `conversation`, `supplied`,
+`matter`: retrieved judgments first (ordered by relevance, so the tail is the least relevant thing in
+the prompt), the matter's own record last, because the party names are in it. Instructions are never
+touched -- everything outside a fenced block is ours. Items are dropped **whole**, at the `[label]`
+line every block builder already writes (`research/context.py`, `study/service.py`,
+`casespace/context.py`, `llm/adapter.py::_format_evidence_block`), so a passage is never cut in half
+nor separated from the citation saying where it came from, and a note inside the fence tells the
+model what is missing.
+
+### Known characteristics
+
+- **`draft` is not in `TRIM_ORDER` and must not be added.** A refine or review without the document
+  it is about is a different task, not a smaller one. A draft that does not fit is a refusal.
+- **The prompt is shortened once, before the model ladder**, so every route including an external one
+  gets the same trimmed prompt. Deliberate here: the local model is always the first rung and matter
+  content may reach no other. A deployment answering routinely from a large external window would
+  want this decided per route.
+- **`num_ctx` covers the prompt and the generation together**, so a window of 8,192 with
+  `LLM_NUM_PREDICT_DRAFTING` at 1,600 leaves 4,920 estimated tokens for a drafting prompt. Raising
+  the window alone does not settle this.
+- **A cut detected after a stream has finished raises after the fact**, not instead: the tokens have
+  already reached the caller, but the job fails and a draft assembled from a cut prompt is not saved.
+- **`scratchpad/context_budget_check.py` needs no model** and is part of the battery.
+  `token_calibration.py` and `num_ctx_headroom.py` need a running Ollama, load and unload the model,
+  and report rather than assert -- re-run them when a constant here is questioned.
+  `draft_window_accept.py` is report 3's own acceptance test and needs `--write`, because a matter's
+  content reaches a prompt only inside a job and the faithful test therefore saves a draft.
+
+## What a draft may and may not assert
+
+A draft is written for an advocate to read, settle and file. Two different things get called
+"complete" and only one of them is the model's: **every section written out in full is its job;
+every particular supplied is not.** Where the form is silent the placeholder *is* the finished
+answer, because a visible blank gets noticed and a plausible invention does not.
+
+- **`drafting/particulars.py` builds the verification clause from the form**, not from the model.
+  It reads `inputs.client` -- the client's own particulars, which the frontend lifts out of
+  whichever person section the form identified -- and writes `[AGE NOT PROVIDED]` for each one
+  nobody gave. `analyzer.py`'s blanks check already surfaces those to the lawyer.
+- **An unanswered question stays unanswered.** `DraftInputField.answered` is false only for a Yes/No
+  the lawyer never pressed. Such a field reaches the prompt as `NOT ANSWERED`, is excluded from
+  `_flatten_inputs` so it cannot fill a request slot, and `_open_questions_block` supplies the
+  sentence the draft must carry instead: the question named, ending in `[NOT CONFIRMED]`.
+- **Prayers come from a closed list per template** (`templates_registry._PRAYERS`, all 31), with a
+  `never` list naming what must not be asked for. Five document types are declared to have no
+  prayer clause at all -- a legal notice addresses the other side, not a court.
+
+### Known characteristics
+
+- **A prohibition loses to a mandatory section, every time.** The old prompt forbade invention twice
+  and the model invented anyway, because it was simultaneously told to finish every required section
+  and given no fact to finish it with. Each fix here replaces a prohibition with a supplied form of
+  words. Measured: naming the rule left a draft reading "no charge-sheet has been filed" against an
+  unanswered question; supplying the sentence fixed it.
+- **A system prompt can quietly contradict the prompt built around it.** The drafting `StylePreset`
+  forbade "placeholder markers such as [Insert] or other bracketed filler text" and told the model to
+  omit an unknown fact -- against a request that supplies `[AGE NOT PROVIDED]` and requires
+  `[NOT CONFIRMED]`. Removing that contradiction is what the measurement below rests on. The claims
+  register's scan covers text a user sees and does not reach a `StylePreset`.
+- **The two halves do not score the same**, measured over ten runs on `qwen3:8b`: particulars
+  **10 of 10**, the unanswered question **8 of 10**. `[NOT CONFIRMED]` is written every run; twice
+  the draft then asserted the position anyway. A draft that writes the required sentence and
+  contradicts it needs a rule that reads the finished draft, which is report 5's D7 and not this
+  work. Read these as a reading taken on a date and quote the denominator -- a first reading of five
+  runs said 5 of 5 and the sixth failed.
+- **A placeholder must be capital letters and spaces.** `analyzer.py` matches
+  `[<[]{1,2}\s*[A-Za-z ._-]{3,40}\s*[>\]]{1,2}` -- no digits, no colon, no question mark -- so a
+  marker carrying the question inside the bracket would silently stop being flagged.
+- **One prompt carries one verification clause.** `formatting_rules(..., verification_supplied=True)`
+  withholds its own `[NAME] / [FATHER'S NAME] / [AGE]` specimen when the real clause is supplied;
+  two clauses in one prompt is an invitation to fill the blanks in the second.
+- **`scratchpad/draft_facts_check.py` needs no model** and is part of the battery.
+  `draft_facts_accept.py` is report 5's own acceptance test -- a real model, two documents, writes
+  nothing -- and is deliberately not a suite.
 
 ## Search pipeline
 
