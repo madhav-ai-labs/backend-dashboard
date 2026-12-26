@@ -110,6 +110,12 @@ def _t(
         "conditional_sections": list(conditional),
         "optional_sections": list(optional),
         "prohibited": [*COMMON_PROHIBITED, *prohibited],
+        # Stamped from `_PRAYERS` below, which is where the content lives so a
+        # reviewing advocate can read all 31 prayer lists in one place. Present
+        # and empty here so no reader can hit a missing key, and
+        # `registry_check` fails a template that never gets a real list.
+        "prayers": (),
+        "never_pray": (),
         "annexures": list(annexures),
         "family": family,
         "document_class": document_class,
@@ -724,6 +730,394 @@ TEMPLATES: dict[str, dict[str, Any]] = {
 # `divorce_petition` maps to the CONTESTED petition deliberately: a bare
 # "divorce petition" with no consent recorded is the contested form, and mapping
 # it to mutual consent would fabricate an agreement between the parties.
+# ---------------------------------------------------------------------------
+# What each document may ask for
+# ---------------------------------------------------------------------------
+#
+# ⛔ READ THIS BEFORE EDITING A PRAYER. An advocate read one draft of all 28
+# document types on 23 December 2026 and found prayers that *harm the client*:
+#
+#   default bail        asked the court to direct the police to complete the
+#                       investigation and file the charge-sheet -- the very
+#                       omission the application exists to rely on
+#   criminal appeal     for an accused appellant, asked for further
+#                       investigation, forensic testing of the weapon and a
+#                       fresh FIR, all of which strengthen the case against him
+#   anticipatory bail   asked that the police "shall not proceed with any
+#                       further investigation", which courts very rarely order
+#                       and which weakens the application for being asked
+#   temporary bail      undertook not to leave the court's jurisdiction, where
+#                       the bail was sought to attend a wedding in Nashik
+#   eviction            pleaded that the lease "has not been terminated" and
+#                       that the tenant had not breached it -- the tenant's case
+#
+# The model did not misunderstand the law. It was asked for a prayer clause and
+# nothing told it which prayers belong to this document, so it wrote the ones
+# that read like a prayer clause. `may` is therefore a CLOSED list, and `never`
+# names the specific wrong turns above so they cannot come back.
+#
+# ⚠️ These lists are legal content and are the advocate's to confirm. Each is
+# ordinary Indian practice for the document, but "ordinary" is not "settled for
+# your forum" -- a prayer that a particular court expects differently belongs
+# here, not in a prompt.
+#
+# ⛔ FOUR DOCUMENTS HAVE NO PRAYER AT ALL. A legal notice, a reply to one, an
+# affidavit and a research memo are not addressed to a court, and all four used
+# to end by praying to "this Hon'ble Court" -- the reply asking a court to make
+# the other side withdraw its letter. An empty `may` with a stated reason is how
+# that is said, and `_section_plan` renders it as a prohibition.
+_PRAYERS: dict[str, dict[str, tuple[str, ...]]] = {
+    "bail_regular": {
+        "may": (
+            "release the applicant on bail during the investigation or trial, on such terms and conditions as this Hon'ble Court deems fit",
+            "release the applicant on furnishing a personal bond of Rs [AMOUNT] with [NUMBER] surety or sureties of the like amount",
+            "grant interim bail pending the disposal of this application",
+        ),
+        "never": (
+            "any direction to the investigating agency about how or when to conduct, complete or close the investigation",
+            "any relief touching guilt or innocence, which is for the trial and not for a bail application",
+        ),
+    },
+    "bail_anticipatory": {
+        "may": (
+            "direct that in the event of arrest in connection with FIR No. [FIR NUMBER], the applicant be released on bail on such terms as this Hon'ble Court deems fit",
+            "grant interim protection from arrest pending the disposal of this application",
+            "direct the applicant to join and co-operate with the investigation as and when required",
+        ),
+        "never": (
+            "any prayer restraining the police from investigating or from proceeding with the investigation -- it is very rarely granted and asking for it weakens the application",
+            "quashing of the FIR or the proceedings, which is a separate petition on separate grounds",
+        ),
+    },
+    "bail_interim": {
+        "may": (
+            "release the applicant on interim bail pending the disposal of the substantive bail application",
+            "release the applicant on interim bail for [NUMBER] days on the ground of [GROUND]",
+            "direct the applicant to surrender on the expiry of the interim period",
+        ),
+        "never": (
+            "final or regular bail, which is the relief claimed in the substantive application and not here",
+            "any direction to the investigating agency about the conduct of the investigation",
+        ),
+    },
+    "bail_default": {
+        "may": (
+            "release the applicant on statutory bail, the indefeasible right having accrued on the failure to complete the investigation within the period prescribed",
+            "release the applicant on furnishing a personal bond of Rs [AMOUNT] with [NUMBER] surety or sureties, the applicant being prepared to furnish the same",
+            "direct the release of the applicant forthwith",
+        ),
+        # The one that matters most in this file.
+        "never": (
+            "NEVER: any direction to the investigating agency to complete the investigation, to file the charge-sheet or final report, or to produce a pending report of any kind -- the incomplete investigation IS the ground of this application, and asking the court to cure it asks the court to destroy the right being claimed",
+            "any prayer for an extension of time to the prosecution for any purpose",
+        ),
+    },
+    "bail_transit": {
+        "may": (
+            "grant transit anticipatory bail for [NUMBER] days to enable the applicant to approach the competent court at [PLACE]",
+            "direct that in the event of arrest within that period the applicant be released on bail",
+        ),
+        "never": (
+            "substantive anticipatory bail beyond the transit period, which is for the competent court to consider",
+            "any relief on the merits of the FIR or the allegations",
+        ),
+    },
+    "bail_medical": {
+        "may": (
+            "release the applicant on bail on medical grounds for the treatment of [CONDITION]",
+            "direct the jail authorities to shift the applicant to [HOSPITAL] for treatment, and to produce a report of the applicant's condition",
+            "release the applicant on bail for [NUMBER] days to undergo [PROCEDURE], with a direction to surrender thereafter",
+        ),
+        "never": (
+            "any direction to the investigating agency about the conduct of the investigation",
+        ),
+    },
+    "bail_temporary": {
+        "may": (
+            "release the applicant on temporary bail from [START DATE] to [END DATE] for the purpose of [PURPOSE]",
+            "permit the applicant to travel to [PLACE] for that purpose and to report to [POLICE STATION] on arrival and departure",
+            "direct the applicant to surrender before this Hon'ble Court on [SURRENDER DATE]",
+        ),
+        "never": (
+            "NEVER: any undertaking or condition inconsistent with the purpose for which the bail is sought -- an undertaking not to leave the jurisdiction contradicts a prayer to travel outside it, and a draft that says both says nothing",
+            "any relief extending beyond the dates applied for",
+        ),
+    },
+    "bail_pending_appeal": {
+        "may": (
+            "suspend the execution of the sentence dated [DATE] pending the disposal of the appeal",
+            "release the appellant on bail pending the disposal of the appeal, on such terms as this Hon'ble Court deems fit",
+            "stay the recovery of the fine imposed pending the disposal of the appeal",
+        ),
+        "never": (
+            "setting aside the conviction or the sentence, which is the relief in the appeal itself and not in this application",
+        ),
+    },
+    "quashing_petition": {
+        "may": (
+            "quash FIR No. [FIR NUMBER] registered at [POLICE STATION] and all proceedings arising therefrom",
+            "stay further proceedings in [CASE NUMBER] pending the disposal of this petition",
+            "direct that no coercive steps be taken against the petitioner pending the disposal of this petition",
+        ),
+        "never": (
+            "further investigation, re-investigation or any direction to investigate -- the petition asks for the proceedings to end, not to continue",
+            "any finding of guilt or innocence on the merits",
+        ),
+    },
+    "discharge_application": {
+        "may": (
+            "discharge the accused in [CASE NUMBER] for want of sufficient ground to proceed",
+            "drop the charge under [SECTION] as disclosed by the material on record",
+        ),
+        "never": (
+            "acquittal, which is a verdict after trial and not available at the stage of charge",
+            "further investigation or the summoning of additional material for the prosecution",
+        ),
+    },
+    "criminal_complaint": {
+        "may": (
+            "take cognizance of the offences under [SECTIONS] disclosed by this complaint",
+            "examine the complainant and the witnesses on oath",
+            "issue process or summons to the accused",
+            "direct an investigation into the allegations by [POLICE STATION] and call for a report",
+        ),
+        "never": (
+            "conviction or sentence, which can follow only a trial",
+        ),
+    },
+    "criminal_appeal": {
+        "may": (
+            "set aside the conviction and sentence dated [DATE] and acquit the appellant of the charges",
+            "in the alternative, reduce the sentence to the period already undergone",
+            "suspend the sentence and release the appellant on bail pending the disposal of this appeal",
+            "set aside the conviction and remand the matter for retrial in accordance with law",
+        ),
+        "never": (
+            "NEVER: further investigation, a fresh FIR, or the forensic testing or re-testing of any article -- each of these is a prosecution relief, and an accused appellant who asks for them asks for the case against him to be strengthened",
+            "any direction that would reopen or supplement the prosecution evidence",
+        ),
+    },
+    "revision_petition_criminal": {
+        "may": (
+            "set aside the impugned order dated [DATE] passed by [COURT] in [CASE NUMBER]",
+            "modify the impugned order to the extent of [EXTENT]",
+            "stay the operation of the impugned order pending the disposal of this petition",
+        ),
+        "never": (
+            "relief available only in appeal, such as a re-appreciation of the evidence as a matter of right",
+            "further investigation or any direction strengthening the prosecution",
+        ),
+    },
+    "plaint": {
+        "may": (
+            "pass a decree for [RELIEF] in favour of the plaintiff and against the defendant",
+            "pass a decree for a sum of Rs [AMOUNT] together with interest at [RATE] per cent per annum from [DATE] till realisation",
+            "pass a decree of permanent injunction restraining the defendant from [ACT]",
+            "pass a decree for possession of the suit property described in the schedule",
+            "award the costs of the suit to the plaintiff",
+        ),
+        "never": (),
+    },
+    "written_statement": {
+        "may": (
+            "dismiss the suit with costs",
+            "dismiss the suit as barred by [BAR] and award costs to the defendant",
+        ),
+        "never": (
+            "NEVER: any affirmative relief for the defendant -- a written statement defends; relief for the defendant requires a counter-claim or a set-off, which is a separate pleading",
+            "NEVER: any statement conceding the plaintiff's case or attributing the defendant's own acts to the plaintiff",
+        ),
+    },
+    "injunction_application": {
+        "may": (
+            "restrain the defendant, their agents and servants from [ACT] till the disposal of the suit",
+            "grant an ad-interim ex parte injunction in the above terms pending notice to the defendant",
+            "appoint a Court Commissioner to visit and report on [SUBJECT]",
+            "direct the defendant to maintain status quo in respect of the suit property till the disposal of the suit",
+        ),
+        "never": (
+            "final relief claimed in the suit itself, which an interim application cannot grant",
+        ),
+    },
+    "appeal_civil": {
+        "may": (
+            "set aside the judgment and decree dated [DATE] passed by [COURT] in [CASE NUMBER]",
+            "decree the suit of the appellant as prayed for",
+            "in the alternative, remand the matter to the trial court for fresh consideration in accordance with law",
+            "stay the execution of the impugned decree pending the disposal of this appeal",
+        ),
+        "never": (),
+    },
+    "execution_application": {
+        "may": (
+            "execute the decree dated [DATE] passed in [CASE NUMBER] by [MODE OF EXECUTION]",
+            "attach and sell the property of the judgment-debtor described in the schedule, and pay the proceeds to the decree-holder",
+            "issue a warrant of possession in respect of the decree-holder's property",
+            "direct the judgment-debtor to deposit the decretal amount of Rs [AMOUNT] together with interest and costs",
+            "order the arrest and detention of the judgment-debtor in civil prison",
+        ),
+        "never": (
+            "any relief altering, reopening or going behind the decree under execution",
+        ),
+    },
+    "counter_claim": {
+        "may": (
+            "pass a decree on the counter-claim for [RELIEF] in favour of the defendant and against the plaintiff",
+            "pass a decree for a sum of Rs [AMOUNT] by way of set-off against the plaintiff's claim",
+            "dismiss the plaintiff's suit with costs",
+        ),
+        "never": (),
+    },
+    "writ_petition_hc": {
+        "may": (
+            "issue a writ of [WRIT], order or direction quashing the impugned [ORDER OR NOTIFICATION] dated [DATE]",
+            "issue a writ of mandamus directing the respondents to [ACT] within such time as this Hon'ble Court may fix",
+            "declare [PROVISION OR ACTION] to be ultra vires and void",
+            "stay the operation of the impugned order pending the disposal of this petition",
+        ),
+        "never": (
+            "any relief requiring the trial of a disputed question of fact, which the writ jurisdiction does not undertake",
+        ),
+    },
+    "writ_petition_sc": {
+        "may": (
+            "issue a writ of [WRIT], order or direction for the enforcement of the petitioner's fundamental rights under Article [ARTICLE]",
+            "quash the impugned [ORDER OR NOTIFICATION] dated [DATE]",
+            "issue a writ of mandamus directing the respondents to [ACT]",
+            "stay the operation of the impugned order pending the disposal of this petition",
+        ),
+        "never": (
+            "NEVER: any averment that every alternative remedy has been exhausted where the petition does not also state what was done in the High Court -- a petition that claims exhaustion and in the same breath says the High Court was not approached contradicts itself on the one point that decides maintainability",
+        ),
+    },
+    # ── The four that address nobody but the other side ──────────────────
+    "legal_notice": {
+        "may": (),
+        "never": (
+            "NEVER: EVERY prayer. A legal notice is addressed to the recipient, not to a court, and has no prayer clause. It CALLS UPON the recipient to [ACT] within [NUMBER] days, and states that on their failure to do so the client will be constrained to initiate appropriate proceedings at the recipient's risk as to cost and consequence. Never write \"this Hon'ble Court may be pleased to\" or any relief a court grants.",
+        ),
+    },
+    "reply_to_legal_notice": {
+        "may": (),
+        "never": (
+            "NEVER: EVERY prayer. A reply is addressed to the sender's advocate, not to a court. It denies the allegations, states why the claim is not maintainable, and may call upon the sender to withdraw the notice. Never ask a court to make the other side withdraw its letter, and never write \"this Hon'ble Court may be pleased to\".",
+        ),
+    },
+    "affidavit": {
+        "may": (),
+        "never": (
+            "NEVER: EVERY prayer. An affidavit deposes; it does not pray. It ends with the verification and the deponent's signature, and nothing else. Never write \"this Hon'ble Court may be pleased to\".",
+        ),
+    },
+    "research_memo": {
+        "may": (),
+        "never": (
+            "NEVER: EVERY prayer. A research memo advises the instructing advocate. It is not addressed to a court, it asks for nothing, and it ends with its conclusion. Never write a prayer clause or \"this Hon'ble Court may be pleased to\".",
+        ),
+    },
+    "contract_agreement": {
+        "may": (),
+        "never": (
+            "NEVER: EVERY prayer. An agreement records what the parties undertake to each other. It has no prayer clause, no court and no relief -- it ends with the execution and attestation clauses. Never write \"this Hon'ble Court may be pleased to\".",
+        ),
+    },
+    # ── Family, tenancy, consumer ────────────────────────────────────────
+    "divorce_mutual": {
+        "may": (
+            "dissolve the marriage between the parties solemnised on [DATE] by a decree of divorce by mutual consent",
+            "record the terms of settlement set out above as binding between the parties",
+            "waive or reduce the statutory waiting period, the parties having already lived separately since [DATE] and all disputes having been settled",
+        ),
+        "never": (
+            "any contested relief, such as a finding of cruelty or desertion against either party -- a mutual consent petition alleges no fault",
+            "maintenance as a contested claim, the settlement being recorded by consent",
+        ),
+    },
+    "divorce_contested": {
+        "may": (
+            "dissolve the marriage between the parties solemnised on [DATE] by a decree of divorce on the ground of [GROUND]",
+            "grant permanent alimony and maintenance of Rs [AMOUNT] to the petitioner",
+            "grant the custody of the minor child or children to the petitioner, with such visitation to the respondent as this Hon'ble Court deems fit",
+            "award the costs of the petition to the petitioner",
+        ),
+        "never": (
+            "NEVER: any relief in favour of the respondent -- custody to the respondent, or maintenance payable BY the petitioner TO the respondent. The petition is pleaded for the client, and a prayer that reverses the sides reverses the case",
+        ),
+    },
+    "maintenance_application": {
+        "may": (
+            "direct the respondent to pay maintenance of Rs [AMOUNT] per month to the applicant from [DATE]",
+            "direct the respondent to pay interim maintenance pending the disposal of this application",
+            "direct the respondent to pay the litigation expenses of Rs [AMOUNT]",
+            "direct that the maintenance be paid by [MODE] by the [DAY] day of each month",
+        ),
+        "never": (
+            "NEVER: any direction that the APPLICANT pay anything to the respondent -- the applicant is the one claiming maintenance",
+        ),
+    },
+    "eviction_petition": {
+        "may": (
+            "pass a decree or order of eviction against the respondent in respect of the tenanted premises on the ground of [GROUND]",
+            "direct the respondent to pay arrears of rent of Rs [AMOUNT] for the period [PERIOD]",
+            "direct the respondent to pay mesne profits or damages for use and occupation at Rs [AMOUNT] per month from [DATE] till possession is handed over",
+            "award the costs of the petition to the petitioner",
+        ),
+        "never": (
+            "NEVER: any averment or prayer proceeding on the footing that the tenancy subsists, that it has not been terminated, or that the respondent has committed no breach -- that is the tenant's case, and pleading it concedes the petition",
+        ),
+    },
+    "consumer_complaint": {
+        "may": (
+            "direct the opposite party to refund Rs [AMOUNT] together with interest at [RATE] per cent per annum from [DATE]",
+            "direct the opposite party to replace the goods, or to repair the defect, free of cost",
+            "award compensation of Rs [AMOUNT] for the deficiency in service and the consequent mental agony and harassment",
+            "award the costs of this complaint to the complainant",
+        ),
+        "never": (
+            "any criminal relief, such as prosecution, arrest or a direction to register an FIR -- a consumer forum grants none of these",
+        ),
+    },
+}
+
+
+def prayer_plan(template_key: str) -> str:
+    """The prayer block for the prompt: what may be asked, and what may not.
+
+    Both halves are needed. The closed list alone leaves a model free to add one
+    more that "sounds like a prayer", which is how a default bail application
+    came to ask for the charge-sheet it exists to say is missing.
+    """
+    spec = _PRAYERS.get(template_key)
+    if not spec:
+        return ""
+    blocks: list[str] = []
+    may = spec.get("may", ())
+    if may:
+        blocks.append(
+            "PERMITTED PRAYERS -- the prayer clause may ask for these and NOTHING else.\n"
+            "Choose the ones the supplied facts support, fill in the square brackets from\n"
+            "those facts, and drop the rest. Do not add a prayer of your own invention:\n"
+            + "\n".join(f"  - {p}" for p in may)
+        )
+    else:
+        blocks.append("THIS DOCUMENT HAS NO PRAYER CLAUSE.")
+    never = spec.get("never", ())
+    if never:
+        blocks.append(
+            "MUST NOT BE ASKED FOR IN THIS DOCUMENT -- each of these damages the client's\n"
+            "own case, and each has actually appeared in a draft of this type:\n"
+            + "\n".join(f"  - {p}" for p in never)
+        )
+    return "\n\n".join(blocks)
+
+
+# Stamped onto the templates so every entry carries the keys and nothing can
+# read a template that has no prayer rules. `registry_check` asserts coverage.
+for _key, _spec in _PRAYERS.items():
+    TEMPLATES[_key]["prayers"] = _spec.get("may", ())
+    TEMPLATES[_key]["never_pray"] = _spec.get("never", ())
+
+
 LEGACY_KEYS: dict[str, str] = {
     "bail_application": "bail_regular",
     "anticipatory_bail": "bail_anticipatory",
@@ -880,7 +1274,9 @@ FORMATTING RULES FOR INDIAN COURTS (NON-NEGOTIABLE):
      "Section [N] of the [Full Name of the Act], [Year] (hereinafter '[ABBREVIATION]')".
      This is a formatting pattern only. Do NOT reproduce any section number from it --
      cite the provision that actually governs the document you are drafting.
-   - Case citations: "[Case Name] [(Year)] [Volume] [Reporter] [Page]" e.g., "Arnesh Kumar v. State of Bihar (2014) 8 SCC 273"
+   - Case citations follow the shape "[Case Name] ([Year]) [Volume] [Reporter] [Page]".
+     This is a shape only, and it is deliberately given with no real case in it.
+     Do NOT cite any judgment that is not supplied to you above.
    - For every case cited: state the HOLDING or PRINCIPLE in 1-2 sentences, not just the name
 
 5. FORMAL LANGUAGE
@@ -888,6 +1284,9 @@ FORMATTING RULES FOR INDIAN COURTS (NON-NEGOTIABLE):
    - "This Hon'ble Court may be pleased to..."
    - "It is humbly prayed that..."
    - Never "please", never "kindly"
+   - The second and third of these address a COURT. A document addressed to the
+     other side or to the instructing advocate -- a legal notice, a reply to one,
+     an agreement, a research memo -- must use neither. See the prayer rules.
 
 6. PRAYER CLAUSE
    - Start: "WHEREFORE, IT IS MOST RESPECTFULLY PRAYED THAT THIS HON'BLE COURT MAY BE PLEASED TO:"
@@ -896,7 +1295,7 @@ FORMATTING RULES FOR INDIAN COURTS (NON-NEGOTIABLE):
    - Final line: "AND AS IN DUTY BOUND, THE PETITIONER SHALL EVER PRAY."
 
 7. VERIFICATION CLAUSE
-   - "VERIFICATION: I, [NAME], [son/daughter] of [FATHER'S NAME], aged [AGE] years, resident of [ADDRESS], do hereby solemnly verify that the contents of paragraphs [X] to [Y] above are true and correct to my personal knowledge, and that nothing material has been concealed therefrom."
+{verification_rule}
    - Signed at [PLACE] on [DATE]
 
 8. SIGNATURE BLOCK -- right-aligned, place/date, advocate name, "Advocate for the Petitioner", enrolment number.
@@ -907,7 +1306,8 @@ FORMATTING RULES FOR INDIAN COURTS (NON-NEGOTIABLE):
 """
 
 
-def formatting_rules(court: str | None = None, document_title: str | None = None) -> str:
+def formatting_rules(court: str | None = None, document_title: str | None = None,
+                     *, verification_supplied: bool = False) -> str:
     """The formatting rules, with the header example drawn from this matter.
 
     ⚠️ The header example used to be hardcoded as a **High Court bail
@@ -924,6 +1324,13 @@ def formatting_rules(court: str | None = None, document_title: str | None = None
     So the example is now built from the court and document actually asked for,
     and falls back to neutral placeholders when neither is known — never to a
     worked example of some other document.
+
+    ⚠️ `verification_supplied` is the same lesson a second time. When the form
+    carries the client's particulars, `drafting/particulars.py` builds the real
+    verification and the prompt hands it over finished — and this rule's own
+    `[NAME] / [FATHER'S NAME] / [AGE]` specimen then arrived directly beneath it,
+    so the model was given two clauses and an invitation to fill the blanks in
+    the second. A worked example being copied is exactly the bug above.
     """
     if court:
         court_rule = (
@@ -949,7 +1356,25 @@ def formatting_rules(court: str | None = None, document_title: str | None = None
             "using the title of the document you are drafting."
         )
 
-    return _FORMATTING_RULES_BODY.format(header_rules=f"{court_rule}\n{number_rule}")
+    if verification_supplied:
+        verification_rule = (
+            "   - The verification clause has already been drawn up for you from the form,\n"
+            "     above, with a placeholder for every particular nobody supplied. Reproduce\n"
+            "     it exactly. No specimen is given here, because a specimen is a thing to\n"
+            "     fill in and these blanks are the answer."
+        )
+    else:
+        verification_rule = (
+            '   - "VERIFICATION: I, [NAME], [son/daughter] of [FATHER\'S NAME], aged [AGE] '
+            "years, resident of [ADDRESS], do hereby solemnly verify that the contents of "
+            "paragraphs [X] to [Y] above are true and correct to my personal knowledge, and "
+            'that nothing material has been concealed therefrom."\n'
+            "   - Every square bracket in it is a blank to be LEFT as a blank unless the "
+            "facts above supply the value. Do not complete one with a likely value."
+        )
+
+    return _FORMATTING_RULES_BODY.format(
+        header_rules=f"{court_rule}\n{number_rule}", verification_rule=verification_rule)
 
 
 # Kept as the neutral form, for any caller that has neither a court nor a
