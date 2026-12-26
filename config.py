@@ -150,6 +150,18 @@ class Settings(BaseSettings):
     llm_temperature: float = Field(default=0.2, alias="LLM_TEMPERATURE")
     llm_top_p: float = Field(default=0.9, alias="LLM_TOP_P")
     llm_repeat_penalty: float = Field(default=1.1, alias="LLM_REPEAT_PENALTY")
+    #: How much the local model may read and write in one request, in tokens.
+    #: ⚠️ Until 24 Dec 2026 this did not exist, so Ollama used its own default of
+    #: 4,096 and silently CUT every longer request -- a bail application went in
+    #: at 8,815 tokens, was read as 2,050, and came back addressed to
+    #: "PETITIONER: [NAME]". Measured on the test machine (RTX 4060, 8 GB),
+    #: 8,192 is the largest window that keeps `qwen3:8b` entirely in VRAM
+    #: (6.19 GB, 38.2 tok/s); 12,288 spills to system memory and costs a fifth
+    #: of the speed, 32,768 costs three fifths. The model itself accepts 40,960,
+    #: so raise this on a larger card. ⚠️ It covers the prompt AND the
+    #: generation: with `llm_num_predict_drafting` at 2,200 a prompt may use
+    #: under 6,000 of it. `llm/budget.py` does that arithmetic.
+    llm_num_ctx: int = Field(default=8192, alias="LLM_NUM_CTX")
     llm_num_predict_default: int = Field(default=900, alias="LLM_NUM_PREDICT_DEFAULT")
     llm_num_predict_case_analysis: int = Field(default=320, alias="LLM_NUM_PREDICT_CASE_ANALYSIS")
     llm_num_predict_drafting: int = Field(default=2200, alias="LLM_NUM_PREDICT_DRAFTING")
