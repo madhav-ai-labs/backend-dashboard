@@ -123,6 +123,14 @@ def register_resolver(name: str, fn: Callable[[dict[str, Any], TenantContext], d
 _RULE_FILES = {
     "templates": "drafting/templates_registry.py",
     "statutory": "drafting/statutory.py",
+    # The statutory knowledge itself, moved out of `statutory.py` on 27 Dec 2026.
+    # ⚠️ Without these three a draft would record which VALIDATOR checked it and
+    # not which TABLES it was checked against -- and the tables are where a
+    # section number, a forum mapping and a State's rent-control Act now live, so
+    # they are the half that changes when the law is corrected.
+    "provisions": "drafting/provisions.py",
+    "notices": "drafting/notices.py",
+    "tenancy": "drafting/tenancy.py",
     "analyzer": "drafting/analyzer.py",
     "citation_verifier": "rag/citation_verifier.py",
     "prompt_safety": "llm/prompt_safety.py",
