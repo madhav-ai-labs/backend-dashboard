@@ -118,7 +118,7 @@ FIRST LINE -- a brief of THIS document, from what it actually says:
 {{"kind": "brief", "text": "<2-4 sentences: what relief is sought, on what facts, on what grounds. Name the parties and the provision if the draft states them. Do NOT describe the template or the document type in the abstract.>"}}
 
 THEN up to {MAX_FINDINGS} lines, each a concrete drafting improvement:
-{{"kind": "suggestion", "title": "<6 words>", "body": "<why this weakens the draft>", "section": "<the heading it sits under>", "original": "<the EXACT sentence from the draft you would replace, copied verbatim>", "replacement": "<the full replacement sentence, court-ready>", "confidence": "high|medium|low"}}
+{{"kind": "suggestion", "title": "<6 words>", "body": "<why this weakens the draft>", "section": "<the heading it sits under>", "original": "<the EXACT sentence from the draft you would replace, copied verbatim>", "replacement": "<the full replacement sentence, in finished pleading form>", "confidence": "high|medium|low"}}
 
 NON-NEGOTIABLE RULES:
 1. `original` must be copied EXACTLY from the draft, word for word, or the
