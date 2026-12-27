@@ -116,6 +116,21 @@ _REPO_ASSERTION = Provenance(
     verified=False,
 )
 
+#: Stated by the advocate who tested the product against a real paper book on
+#: 23 Dec 2026 (`LAWYER_TEST_5_DRAFTING.md`, finding D1), which names both the
+#: wrong provision each template cited and the right one. A practitioner's
+#: written statement is a better source than this codebase had for any of it --
+#: but it is still not the bare Act, so `verified` stays False and every
+#: finding built on it says "confirm before filing".
+_LAWYER_REPORT = Provenance(
+    source_type="codebase_assertion",
+    detail=(
+        "Stated in LAWYER_TEST_5_DRAFTING.md finding D1 (23 Dec 2026) by the advocate "
+        "who tested the product. Not yet checked against the bare Act."
+    ),
+    reference_url=None,
+)
+
 _TRANSITION_NOTE = Provenance(
     source_type="codebase_assertion",
     detail=(
@@ -140,6 +155,12 @@ SECTION_MAP: dict[tuple[str, str], tuple[str, str, Provenance]] = {
     ("CrPC", "438"): ("BNSS", "482", _REPO_ASSERTION),  # anticipatory bail
     ("CrPC", "439"): ("BNSS", "483", _REPO_ASSERTION),  # High Court / Court of Session
     ("CrPC", "437"): ("BNSS", "480", _REPO_ASSERTION),  # non-bailable offence, Magistrate
+    # Added 26 Dec 2026 from the lawyer test's own statement of the right
+    # provision. Both carry the weight of a default bail application and a
+    # statutory (undertrial) bail application respectively, which is why the
+    # two templates below can declare a founding provision at all.
+    ("CrPC", "167(2)"): ("BNSS", "187(3)", _LAWYER_REPORT),  # default bail
+    ("CrPC", "436A"): ("BNSS", "479", _LAWYER_REPORT),       # statutory/undertrial bail
 }
 REVERSE_SECTION_MAP: dict[tuple[str, str], tuple[str, str, Provenance]] = {
     (new_statute, new_section): (old_statute, old_section, prov)
@@ -164,7 +185,40 @@ EXPECTED_PROVISION: dict[str, dict[str, Any]] = {
     # Regular bail is forum-dependent: the Court of Session and the High Court
     # exercise a different power from a Magistrate. Resolved in `expected_for()`.
     "bail_regular": {"forum_dependent": True, "provenance": _REPO_ASSERTION},
+    # Declared 26 Dec 2026. Each is a provision the lawyer test named outright,
+    # and each is a template whose draft cited a section that does not exist or
+    # does something else entirely. ⚠️ A template is listed here ONLY where
+    # one provision founds every document of the type -- see the four left out
+    # below, which is the more important half of this table.
+    "bail_default": {"statute": "BNSS", "section": "187(3)", "provenance": _LAWYER_REPORT},
+    "bail_temporary": {"statute": "BNSS", "section": "479", "provenance": _LAWYER_REPORT},
+    "consumer_complaint": {"statute": "CPA", "section": "35", "provenance": _LAWYER_REPORT},
+    # Divorce is founded on section 13 whatever the ground, and the ground
+    # decides the sub-clause -- so the section is asserted and the sub-clause is
+    # not. `_expectation_finding` matches a sub-clause of the expected section
+    # as within it and says the sub-clause was not checked, which catches
+    # "section 30 of the Hindu Marriage Act" (not section 13 at all) without
+    # pretending to know whether the ground pleaded is cruelty or desertion.
+    "divorce_contested": {"statute": "HMA", "section": "13", "sub_clause_open": True,
+                          "provenance": _LAWYER_REPORT},
 }
+
+#: Templates deliberately left out of EXPECTED_PROVISION, with the reason. A
+#: missing entry means validation stays silent, which is the safe direction --
+#: but silence for an unexamined reason is how 28 of 31 templates came to assert
+#: nothing at all, so the reason is written down.
+#:
+#: ⛔ `eviction_petition` -- rent control is STATE legislation. The test's
+#:    draft should have pleaded section 14(1)(e) of the Delhi Rent Control Act,
+#:    but a Mumbai eviction is under the Maharashtra Rent Control Act and a
+#:    Bangalore one under the Karnataka Rent Act. Declaring Delhi's Act for
+#:    every eviction in India would replace a wrong citation with a confidently
+#:    wrong one. Needs the jurisdiction, which the form does not collect.
+#: ⏭ `discharge_application`, `criminal_appeal`, `revision_petition_criminal`,
+#:    `legal_notice`, `reply_to_legal_notice` -- the test states what each got
+#:    WRONG without stating what is right, and these are not provisions to
+#:    settle from this codebase's own reading. They want a practitioner's answer.
+TEMPLATES_WITHOUT_PROVISION_REASON = "see the note above EXPECTED_PROVISION"
 
 
 def expected_for(template_key: str, forum: str | None) -> Optional[dict[str, Any]]:
@@ -180,6 +234,7 @@ def expected_for(template_key: str, forum: str | None) -> Optional[dict[str, Any
         return None
     if not rule.get("forum_dependent"):
         return {"statute": rule["statute"], "section": rule["section"],
+                "sub_clause_open": bool(rule.get("sub_clause_open")),
                 "provenance": rule["provenance"]}
 
     forum_text = (forum or "").lower()
@@ -243,13 +298,27 @@ _STATUTE_PATTERNS: list[tuple[str, str]] = [
     ("CrPC", r"Cr\.?\s?P\.?\s?C\.?|Code\s+of\s+Criminal\s+Procedure"),
     ("IPC", r"IPC|Indian\s+Penal\s+Code"),
     ("IEA", r"Indian\s+Evidence\s+Act|Evidence\s+Act"),
+    # The civil Acts the drafting catalogue actually builds documents on. Until
+    # 26 Dec 2026 this list was the six criminal codes alone, so **six of the
+    # ten wrong citations the lawyer test found were invisible to the checker**:
+    # a Hindu Marriage Act or Consumer Protection Act reference extracted to
+    # nothing at all, and a reference nobody extracts is a reference nobody can
+    # flag. Declaring a governing provision for those templates would have done
+    # nothing on its own -- this list is what has to come first.
+    ("HMA", r"Hindu\s+Marriage\s+Act"),
+    ("CPA", r"Consumer\s+Protection\s+Act"),
+    ("TPA", r"Transfer\s+of\s+Property\s+Act"),
+    ("ICA", r"Indian\s+Contract\s+Act|Contract\s+Act"),
+    ("CPC", r"C\.?\s?P\.?\s?C\.?|Code\s+of\s+Civil\s+Procedure"),
+    ("DVA", r"Protection\s+of\s+Women\s+from\s+Domestic\s+Violence\s+Act"),
+    ("NIA", r"Negotiable\s+Instruments\s+Act"),
 ]
 _STATUTE_ALTERNATION = "|".join(f"(?P<s_{name}>{pattern})" for name, pattern in _STATUTE_PATTERNS)
 
 # "Section 482 BNSS 2023", "u/s 439 of the CrPC", "Section 318(4) BNS"
 _SECTION_RE = re.compile(
     r"(?P<lead>[Ss]ections?|u/s|U/S)\s*"
-    r"(?P<section>\d{1,3}[A-Z]?(?:\(\d+\))?)"
+    r"(?P<section>\d{1,3}[A-Z]?(?:\((?:\d+|[ivxlc]{1,4}|[a-z]{1,3})\))*)"
     r"(?P<middle>(?:\s+of)?(?:\s+the)?\s+)"
     rf"(?:{_STATUTE_ALTERNATION})"
     r"(?P<year>,?\s*(?:19|20)\d{2})?",
@@ -519,6 +588,111 @@ def validate(
     return result
 
 
+def _same_code_family(a: str, b: str) -> bool:
+    """Whether two statute labels name the same code across the 2024 transition.
+
+    CrPC and BNSS are one family, IPC and BNS another, IEA and BSA a third. The
+    distinction carries the whole weight of the expectation check below: a bail
+    application is founded on a PROCEDURAL provision, while the offences in its
+    title are PENAL ones. Comparing the draft's citation against the expected
+    provision only within a family is what lets "Section 43A CrPC" be flagged in
+    a document expecting BNSS 187(3) while "Section 302 IPC" in the same title
+    is left alone -- it is the offence charged, not the power invoked.
+    """
+    if a == b:
+        return True
+    return STATUTE_MAP.get(a) == b or STATUTE_MAP.get(b) == a
+
+
+def _expectation_finding(
+    ref: StatutoryReference,
+    expected: dict[str, Any],
+    regime: str,
+) -> Optional[StatutoryFinding]:
+    """Compare one reference against the provision this document is founded on.
+
+    Returns None when the reference is not in the expected provision's code
+    family, which means this check has nothing to say about it.
+    """
+    if not _same_code_family(ref.statute, expected["statute"]):
+        return None
+
+    want_statute, want_section = expected["statute"], expected["section"]
+
+    # Defer to the two branches below that diagnose their cases more precisely
+    # than "founded on a different provision" ever could. Running ahead of them
+    # was a real regression, caught by `statutory_check` rather than reasoned
+    # about: a CrPC bail number wearing a BNSS label became a generic MISMATCH
+    # and lost the sentence that actually helps -- "the statute label may have
+    # been changed without the section number" -- and a legitimate legacy
+    # citation lost its transitional explanation. This check exists for the
+    # citation nothing else can speak about, not to pre-empt the ones that can.
+    if ref.statute in CURRENT_STATUTES and ref.section in CRPC_BAIL_NUMBERS:
+        return None
+    if ref.statute != want_statute and SECTION_MAP.get((ref.statute, ref.section)):
+        return None
+
+    if ref.statute == want_statute:
+        if ref.section == want_section:
+            return StatutoryFinding(
+                original=ref.raw, status=VERIFIED_MATCH, confidence=MEDIUM,
+                reason="Matches the provision expected for this document type.",
+                regime=regime, provenance=expected["provenance"].as_dict(),
+            )
+        # A sub-clause of the expected section, where the sub-clause depends on
+        # what is pleaded rather than on the document type. Section right,
+        # sub-clause unchecked -- and said in those words, because reporting it
+        # as a match would be the same unchecked claim this phase removed from
+        # the legacy branch.
+        if expected.get("sub_clause_open") and ref.section.startswith(f"{want_section}("):
+            return StatutoryFinding(
+                original=ref.raw, status=UNKNOWN, confidence=CONF_UNKNOWN,
+                reason=(
+                    f"Section {want_section} {want_statute} is the provision this document "
+                    "type is founded on, and this is a sub-clause of it. Which sub-clause "
+                    "applies depends on the ground pleaded, and that was not checked. "
+                    "Confirm the sub-clause against the ground before filing."
+                ),
+                regime=regime, provenance=expected["provenance"].as_dict(),
+            )
+        return StatutoryFinding(
+            original=ref.raw, status=MISMATCH, confidence=MEDIUM,
+            reason=(
+                f"This document type is founded on section {want_section} {want_statute}, "
+                f"but section {ref.section} is cited. Confirm which is correct on these "
+                "facts before filing."
+            ),
+            regime=regime,
+            suggested=_rewrite_statute_label(ref.raw, ref.statute, want_statute,
+                                             ref.section, want_section),
+            provenance=expected["provenance"].as_dict(),
+        )
+
+    # Same family, the other code. The draft may be citing the correct legacy
+    # equivalent, which is right rather than wrong -- but only a held
+    # correspondence can establish that, and three are held in total.
+    counterpart = SECTION_MAP.get((ref.statute, ref.section))
+    if counterpart and (counterpart[0], counterpart[1]) == (want_statute, want_section):
+        return StatutoryFinding(
+            original=ref.raw, status=LEGACY_REFERENCE, confidence=MEDIUM,
+            reason=(
+                f"The legacy equivalent of section {want_section} {want_statute}, which is "
+                "the provision this document type is founded on."
+            ),
+            regime=regime, provenance=counterpart[2].as_dict(),
+        )
+    return StatutoryFinding(
+        original=ref.raw, status=POSSIBLE_MISMATCH, confidence=LOW,
+        reason=(
+            f"This document type is founded on section {want_section} {want_statute}. The "
+            f"draft cites section {ref.section} of the {ref.statute}, and no verified "
+            "correspondence between the two is held, so neither can be confirmed as the "
+            "other. Check which provision this application is actually made under."
+        ),
+        regime=regime, provenance=expected["provenance"].as_dict(),
+    )
+
+
 def _validate_one(
     ref: StatutoryReference,
     *,
@@ -538,14 +712,39 @@ def _validate_one(
                 regime=regime, provenance=mapped[2].as_dict(),
             )
 
-    # 2. A legacy reference is not automatically an error (brief, point 5).
+    # 2. What this document type is founded on, checked across the transition.
+    #    ⚠️ This runs BEFORE the legacy branches, and the order IS the fix.
+    #    "Section 43A CrPC" in a default bail application used to meet the
+    #    legacy branch first, which asked only whether the CODE suited the
+    #    proceeding's date -- it did -- and returned "very likely correct".
+    #    The section was never compared against the provision the document is
+    #    actually founded on, because the old comparison required the statute
+    #    labels to be equal and these differ.
+    if expected:
+        found = _expectation_finding(ref, expected, regime)
+        if found is not None:
+            return found
+
+    # 3. A legacy reference is not automatically an error (brief, point 5).
     if ref.statute in LEGACY_STATUTES:
         if regime == LEGACY:
+            # ⛔ This used to end "This is very likely correct and has been left
+            # exactly as drafted." -- a claim about a section nothing had
+            # checked. It is what let "Section 43A CrPC" through six times in
+            # one default bail application: 43A does not exist, but the statute
+            # is a legacy one and the proceeding predated 1 July 2024, so the
+            # draft was told it was very likely right. **What is known here is
+            # the CODE, never the SECTION.** Say exactly that much and no more;
+            # if a section index is ever held for this statute, an existence
+            # check belongs in front of this branch, not inside the sentence.
             return StatutoryFinding(
                 original=ref.raw, status=LEGACY_REFERENCE, confidence=MEDIUM,
                 reason=(
-                    "A legacy provision in a proceeding that predates 1 July 2024. "
-                    "This is very likely correct and has been left exactly as drafted."
+                    "A legacy provision in a proceeding that predates 1 July 2024, so the "
+                    "legacy code is the right one to cite. Whether this section number "
+                    "exists in it, and whether it grants the relief sought, was not "
+                    "checked -- no section index is held for this statute. Verify the "
+                    "number against the bare Act before filing."
                 ),
                 regime=regime, provenance=_TRANSITION_NOTE.as_dict(),
             )
@@ -583,7 +782,7 @@ def _validate_one(
             regime=regime, provenance=_TRANSITION_NOTE.as_dict(),
         )
 
-    # 3. A current-code label carrying a CrPC bail number. The commonest slip:
+    # 4. A current-code label carrying a CrPC bail number. The commonest slip:
     #    the statute was updated and the number was not.
     if ref.statute == "BNSS" and ref.section in CRPC_BAIL_NUMBERS:
         mapped = SECTION_MAP.get(("CrPC", ref.section))
@@ -599,27 +798,6 @@ def _validate_one(
                 if mapped else None
             ),
             provenance=(mapped[2] if mapped else _REPO_ASSERTION).as_dict(),
-        )
-
-    # 4. Against what this document type is expected to cite.
-    if expected and ref.statute == expected["statute"]:
-        if ref.section == expected["section"]:
-            return StatutoryFinding(
-                original=ref.raw, status=VERIFIED_MATCH, confidence=MEDIUM,
-                reason="Matches the provision expected for this document type.",
-                regime=regime, provenance=expected["provenance"].as_dict(),
-            )
-        return StatutoryFinding(
-            original=ref.raw, status=MISMATCH, confidence=MEDIUM,
-            reason=(
-                f"This document type is expected to be founded on section "
-                f"{expected['section']} {expected['statute']}, but section {ref.section} "
-                "is cited. Confirm which is correct on these facts before filing."
-            ),
-            regime=regime,
-            suggested=_rewrite_statute_label(ref.raw, ref.statute, expected["statute"],
-                                             ref.section, expected["section"]),
-            provenance=expected["provenance"].as_dict(),
         )
 
     # 5. Nothing on record. Say so; assert nothing.
