@@ -275,5 +275,96 @@ try:
 except Exception as exc:  # noqa: BLE001
     check("live decision-endpoint checks ran", False, f"{type(exc).__name__}: {exc}")
 
+# ---------------------------------------------------------------------------
+# [10] Phase 19: a section nobody checked is not reported as probably right,
+#      and the civil Acts are visible at all.
+#
+# Appended at the END, as every section here is -- the convention this file
+# follows so an insertion cannot shift what an earlier section reads.
+# ---------------------------------------------------------------------------
+print("\n[10] Sections and authorities (phase 19)")
+
+FLAGGED = {st.MISMATCH, st.POSSIBLE_MISMATCH}
+
+# The six criminal codes were the whole extractor vocabulary, so every civil
+# Act in the lawyer test extracted to nothing and could not be flagged whatever
+# else was fixed.
+for label, text, want in [
+    ("Hindu Marriage Act", "under Section 13(1)(ia) of the Hindu Marriage Act, 1955", ("HMA", "13(1)(ia)")),
+    ("Consumer Protection Act", "under Section 35 of the Consumer Protection Act, 2019", ("CPA", "35")),
+    ("Transfer of Property Act", "under Section 107 of the Transfer of Property Act, 1882", ("TPA", "107")),
+    ("Contract Act", "under Section 72 of the Indian Contract Act, 1872", ("ICA", "72")),
+]:
+    refs = st.extract_references(text)
+    check(f"a {label} reference is extracted at all",
+          bool(refs) and (refs[0].statute, refs[0].section) == want,
+          str([(r.statute, r.section) for r in refs]))
+
+# A sub-clause is the whole difference between the reported error and the
+# correct provision, and the old pattern could not hold a second bracket level.
+wrong = st.extract_references("under Section 13(1)(iia) of the Hindu Marriage Act, 1955")
+right = st.extract_references("under Section 13(1)(ia) of the Hindu Marriage Act, 1955")
+check("13(1)(iia) and 13(1)(ia) are told apart",
+      bool(wrong) and bool(right) and wrong[0].section != right[0].section,
+      f"{wrong[0].section if wrong else None} vs {right[0].section if right else None}")
+
+# The headline: a legacy section in a legacy proceeding no longer claims to be
+# probably right. What is known is the code, never the number.
+legacy = only("Application under Section 43A of the Code of Criminal Procedure, 1973",
+              template_key="affidavit", regime=st.LEGACY)
+check("a legacy reference no longer claims to be very likely correct",
+      "very likely correct" not in legacy.reason.lower(), legacy.reason[:60])
+check("...and says the section itself was not checked",
+      "not checked" in legacy.reason.lower(), legacy.reason[:60])
+
+# The founding provision, across the transition.
+f43a = only("Application under Section 43A of the Code of Criminal Procedure, 1973",
+            template_key="bail_default", regime=st.REGIME_UNKNOWN)
+check("a default bail application citing 43A CrPC is flagged",
+      f43a.status in FLAGGED, f43a.status)
+
+f167 = only("Application under Section 167(2) of the Code of Criminal Procedure, 1973",
+            template_key="bail_default", regime=st.REGIME_UNKNOWN)
+check("...while 167(2) CrPC, the right provision in the old code, is not",
+      f167.status not in FLAGGED, f167.status)
+
+f187 = only("Application under Section 187(3) of the BNSS",
+            template_key="bail_default", regime=st.REGIME_UNKNOWN)
+check("...and 187(3) BNSS verifies against the document type",
+      f187.status == st.VERIFIED_MATCH, f187.status)
+
+# The assertion that keeps the check honest: a penal section in a procedural
+# document is the offence charged, not the power invoked.
+offence = only("the accused is charged under Section 302 IPC",
+               template_key="bail_default", regime=st.REGIME_UNKNOWN)
+check("an offence charged is not flagged against a procedural expectation",
+      offence.status not in FLAGGED, offence.status)
+
+# Divorce: the section is asserted, the sub-clause is not.
+s30 = only("petition under Section 30 of the Hindu Marriage Act, 1955",
+           template_key="divorce_contested", regime=st.REGIME_UNKNOWN)
+check("a divorce petition founded on section 30 HMA is flagged", s30.status in FLAGGED, s30.status)
+sub = only("petition under Section 13(1)(ia) of the Hindu Marriage Act, 1955",
+           template_key="divorce_contested", regime=st.REGIME_UNKNOWN)
+check("...while a sub-clause of section 13 is not flagged", sub.status not in FLAGGED, sub.status)
+check("...and it says the sub-clause itself was not checked",
+      "sub-clause" in sub.reason.lower() and "not checked" in sub.reason.lower(), sub.reason[:70])
+
+# A consumer complaint is founded on section 35, not on the central authority's
+# powers.
+c14 = only("complaint under Section 14 of the Consumer Protection Act, 2019",
+           template_key="consumer_complaint", regime=st.REGIME_UNKNOWN)
+check("a consumer complaint citing section 14 is flagged", c14.status in FLAGGED, c14.status)
+
+# A template with no declared provision must stay silent rather than guess --
+# the safe direction, and the reason five are deliberately undeclared.
+quiet = only("notice under Section 72 of the Indian Contract Act, 1872",
+             template_key="legal_notice", regime=st.REGIME_UNKNOWN)
+check("a template with no declared provision asserts nothing",
+      quiet.status not in {st.MISMATCH, st.VERIFIED_MATCH}, quiet.status)
+
+check("eviction declares no provision, because rent control is state law",
+      st.expected_for("eviction_petition", None) is None)
+
 print("\n" + ("ALL PASS" if FAIL == 0 else f"{FAIL} FAILED") + f" ({PASS} passed)")
 sys.exit(0 if FAIL == 0 else 1)
