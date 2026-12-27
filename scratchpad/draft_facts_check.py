@@ -55,6 +55,7 @@ from Backend.drafting.drafting_router import (
     _inputs_block,
     _party_role,
     build_draft_prompt,
+    build_refine_prompt,
 )
 from Backend.drafting.templates_registry import TEMPLATES, prayer_plan
 
@@ -397,6 +398,93 @@ s.check("and tells the model a supplied placeholder is the finished answer",
         "reproduce it exactly" in drafting_sp)
 s.check("and not to invent a bracketed marker of its own either",
         "did not give you" in drafting_sp)
+
+# ---------------------------------------------------------------------------
+# [9] Phase 19: the register's scan reaches the backend's own text.
+#
+# ⛔ Why this scans RENDERED STRINGS and not files. A file scan over
+# `Backend/` fails eleven modules, and most of them are honest: `treatment.py`
+# is where "derived and never good law" is enforced, and `language.py` exists to
+# mark an overclaim. The register is matched as a substring and cannot tell a
+# prohibition from a claim, so scanning source would mean either eleven
+# exceptions or eleven rewordings of correct code. Scanning what the product
+# actually emits has neither problem -- a comment, a docstring and a variable
+# name are all invisible to it, and every string a user or a model receives is
+# in scope.
+#
+# ⚠️ This gap is why the same bug kept recurring. The register's own scan
+# lives in `Frontend/scratchpad/contract-check.mjs` and reads
+# `Frontend/{app,components,lib}`; it has never read the backend. Phase 18 found
+# "court-ready" in the drafting StylePreset; phase 19 then found it in
+# `review.py`'s prompt and in the refine instruction, and found "good law" in a
+# finding body that a lawyer reads -- while `lib/data.ts` had been changed in
+# phase 16 to stop saying exactly that. Two halves of one product disagreeing
+# about a phrase one of them may not use.
+# ---------------------------------------------------------------------------
+s.section("[9] the backend's own text is scanned against the register too")
+
+from Backend.drafting import review as _review, analyzer as _analyzer  # noqa: E402
+
+_SPECIMEN = (
+    "IN THE COURT OF THE LEARNED SESSIONS JUDGE\n\n"
+    "APPLICATION UNDER SECTION 483 OF THE BNSS, 2023\n\n"
+    "MOST RESPECTFULLY SHOWETH:\n\n"
+    "1. That the applicant is a permanent resident of the address stated above.\n"
+    "2. That reliance is placed on Gurbaksh Singh Sibbia v. State of Punjab, (1980) 2 SCC 565.\n\n"
+    "PRAYER\n\nIt is therefore most respectfully prayed that this Hon'ble Court may be "
+    "pleased to enlarge the applicant on bail.\n"
+)
+
+_rendered: dict[str, str] = {}
+
+# Every prompt the drafting surface builds, as the model receives it.
+try:
+    _rendered["review prompt"] = _review.build_review_prompt(
+        _SPECIMEN, TEMPLATES["bail_regular"], [])
+except Exception as exc:  # noqa: BLE001
+    s.check("the review prompt could be built", False, f"{type(exc).__name__}: {exc}")
+
+try:
+    _rendered["refine prompt"] = build_refine_prompt(
+        _SPECIMEN, "tighten the grounds", "Regular Bail Application")
+except Exception as exc:  # noqa: BLE001
+    s.check("the refine prompt could be built", False, f"{type(exc).__name__}: {exc}")
+
+# And every finding the analyzer puts in front of a lawyer. `verify_authorities`
+# stays off: it would ask the corpus, and this suite holds no database.
+try:
+    _findings = _analyzer.analyze_draft(_SPECIMEN, "bail_regular")
+    for i, f in enumerate(_findings):
+        for field in ("title", "body"):
+            if f.get(field):
+                _rendered[f"finding {f.get('id', i)}.{field}"] = str(f[field])
+    s.check("the analyzer produced findings to scan", bool(_findings), f"{len(_findings)} findings")
+except Exception as exc:  # noqa: BLE001
+    s.check("the analyzer ran", False, f"{type(exc).__name__}: {exc}")
+
+_claims: list[str] = []
+for _where, _text in _rendered.items():
+    low = _text.lower()
+    for _phrase in FORBIDDEN:
+        if _phrase in low:
+            _claims.append(f'{_where}: "{_phrase}"')
+
+s.check("there is text to scan at all", len(_rendered) >= 3, f"{len(_rendered)} strings")
+s.check("no prompt or finding makes a claim on the register",
+        not _claims, "; ".join(_claims[:4]))
+
+# The two the lawyer test and this phase each found, pinned by name so a
+# reworded sentence cannot quietly bring either back.
+_refine = _rendered.get("refine prompt", "")
+_review_prompt = _rendered.get("review prompt", "")
+s.check("the refine instruction no longer demands a court-ready document",
+        bool(_refine) and "court-ready" not in _refine.lower(),
+        "prompt not built" if not _refine else "")
+s.check("the review prompt no longer asks for a court-ready replacement",
+        bool(_review_prompt) and "court-ready" not in _review_prompt.lower(),
+        "prompt not built" if not _review_prompt else "")
+s.check("no finding tells a lawyer to check an authority is still good law",
+        not any("good law" in v.lower() for k, v in _rendered.items() if k.startswith("finding")))
 
 sys.stdout.flush()
 s.finish()
