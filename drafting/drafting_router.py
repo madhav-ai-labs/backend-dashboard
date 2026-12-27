@@ -665,7 +665,7 @@ NON-NEGOTIABLE COMPLETION AND AUTHORITY RULES:
 4. Do not invent statutes, section numbers, procedural facts, FIR details, dates, or evidentiary claims.
 5. Do not invent any personal particular. Specifically, never supply {_never_invent()}. Every one of these is sworn to in the verification, so a plausible guess is a false statement on oath. Where the form is silent, write the placeholder.
 6. "{NOT_ANSWERED}" beside a question means the lawyer has not answered it. It is NOT a "no" and NOT a "yes". Do not resolve it, do not argue from it in either direction, and do not leave the point out: say in the relevant section that the position is to be confirmed, and write it so a reader cannot mistake it for a fact either way.
-7. Start the pleading with the cause title, then `MOST RESPECTFULLY SHOWETH:`. This is a lawyer-reviewed draft, not a representation that the document is ready to file.
+7. Start the pleading with the cause title, then `MOST RESPECTFULLY SHOWETH:`. This is a draft for an advocate to settle, and it is not a representation about its fitness for filing.
 ================================================
 {formatting_rules(req.court, tmpl['title'], verification_supplied=bool(particulars_block))}
 ================================================
@@ -735,7 +735,7 @@ RULES DURING REFINEMENT:
 ORIGINAL DRAFT:
 {prompt_safety.fence(previous_content, 'draft')}
 
-OUTPUT THE FULLY REFINED DOCUMENT (COMPLETE AND COURT-READY -- NO PREAMBLE):"""
+OUTPUT THE FULLY REFINED DOCUMENT (COMPLETE, IN FINISHED PLEADING FORM -- NO PREAMBLE):"""
 
 
 # ---------------------------------------------------------------------------
