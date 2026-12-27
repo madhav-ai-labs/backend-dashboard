@@ -263,6 +263,94 @@ def _flatten_inputs(inputs: DraftInputs) -> dict[str, Union[str, list[str], bool
     return flat
 
 
+
+def _statutory_facts(payload: DraftRequest) -> dict[str, Any]:
+    """What the form collected that decides WHICH LAW governs the document.
+
+    ⚠️ `jurisdiction` has been on this request since long before any of this and
+    was never passed to a statutory check. An eviction petition therefore knew
+    which State it was in the whole time, while the checker, which cannot say
+    anything about rent control without it, was never told. It defaults to
+    `pan_india` in the studio, which `tenancy.py` reports as what it is: not an
+    answer rent control can have, because no central Act governs the eviction of
+    a tenant.
+    """
+    flat = _flatten_inputs(payload.inputs) if payload.inputs else {}
+    # ⚠️ `court_state` comes FIRST, and it is the better answer: the court
+    # section asks for the State as a REQUIRED field, while `jurisdiction`
+    # defaults to `pan_india` and offers five options. A Rent Controller sits
+    # where the property is, so for an eviction the two agree; where only one is
+    # recorded, this takes whichever can be placed.
+    from Backend.drafting import tenancy as _tenancy
+
+    typed_state = _value_text(flat.get("court_state")).strip()
+    # Fall back where what was typed cannot be placed -- a court's name in the
+    # State box, or a misspelling. `normalise_state` answers None rather than
+    # guessing, so this asks it instead of testing the string here.
+    state = typed_state if _tenancy.normalise_state(typed_state) else (payload.jurisdiction or "")
+    facts: dict[str, Any] = {
+        "property_state": state,
+        "property_class": _value_text(flat.get("premises_type")) or None,
+        "eviction_ground": _value_text(flat.get("eviction_ground")) or None,
+        "eviction_regime": _value_text(flat.get("eviction_regime")) or None,
+        "exemption_facts": _value_text(flat.get("exemption_facts")),
+        "notice_category": _value_text(flat.get("notice_kind")) or None,
+    }
+    basis = _notice_basis(flat)
+    if basis:
+        facts["notice_bases"] = basis
+    return facts
+
+
+def _notice_basis(flat: dict[str, Any]) -> list[dict[str, Any]]:
+    """The grounds the lawyer stated a notice rests on.
+
+    A notice may rest on several at once, and on no statutory provision at all;
+    both are complete answers. Returned as plain dicts so the audit record is
+    JSON from end to end -- `notices.assess` accepts either.
+    """
+    statute = _value_text(flat.get("notice_statute")).strip()
+    section = _value_text(flat.get("notice_section")).strip()
+    contract = _value_text(flat.get("notice_contract")).strip()
+    clause = _value_text(flat.get("notice_clause")).strip()
+    obligation = _value_text(flat.get("notice_obligation")).strip()
+    from Backend.drafting import notices
+
+    # ⚠️ "None -- this notice rests on no statute" is a stated ANSWER and
+    # arrives as a real value, so it must not be read as the name of an Act.
+    declared_none = statute == notices.NO_STATUTE
+    if declared_none:
+        statute = ""
+    if not any((statute, section, contract, clause, obligation)) and not declared_none:
+        return []
+    mandatory = flat.get("notice_mandatory")
+    if statute and section:
+        kind = "statute"
+    elif contract or clause:
+        kind = "contract"
+    elif declared_none:
+        kind = notices.NO_STATUTE
+    else:
+        kind = "common_law"
+    return [{
+        "kind": kind,
+        "statute": statute, "section": section,
+        "contract": contract, "clause": clause,
+        "obligation": obligation, "cause_of_action": "", "facts": "",
+        "mandatory_claimed": bool(mandatory is True),
+        "verification": "UNVERIFIED",
+    }]
+
+
+def _stored_facts(artifact: dict[str, Any] | None) -> Optional[dict[str, Any]]:
+    """The facts a draft was generated under, for a re-check after an edit.
+
+    Stored for the same reason `court` already is: without them a statutory
+    check after a refine would fall back to "jurisdiction unknown" and stop
+    saying anything about an eviction petition it had already assessed.
+    """
+    return ((artifact or {}).get("content_json") or {}).get("statutory_facts") or None
+
 def _absorb_inputs(payload: DraftRequest) -> DraftRequest:
     """Fill empty request slots from the structured form.
 
@@ -995,8 +1083,10 @@ def _finalise_generate(prep: _GeneratePrep, content: str) -> dict[str, Any]:
     # real markup, converted nowhere they arrive in the editor as punctuation.
     content = content_layer.ensure_html(prompt_safety.strip_markers(content))
 
+    facts = _statutory_facts(payload)
     statutory_validation = statutory.validate(
-        content, template_key=template_key, regime=prep.regime, forum=payload.court
+        content, template_key=template_key, regime=prep.regime, forum=payload.court,
+        facts=facts,
     )
     findings = [
         *_completeness_findings(content, template_key),
@@ -1040,6 +1130,9 @@ def _finalise_generate(prep: _GeneratePrep, content: str) -> dict[str, Any]:
             # "forum unknown" and assert nothing.
             "court": payload.court,
             "statutory_validation": statutory_validation.as_dict(),
+            # The answers the check was run against, so a re-check after an edit
+            # asks the same questions of the same facts.
+            "statutory_facts": facts,
             "format_spec_id": format_resolution.spec.format_spec_id,
             "taxonomy": taxonomy(template_key),
             # Which version of the template, the statutory tables and the
@@ -1322,6 +1415,7 @@ def _commit_refine(prep: _RefinePrep, instruction: str, new_content: str,
         template_key=prep.template_key or "",
         regime=prep.regime,
         forum=prep.court,
+        facts=_stored_facts(prep.artifact),
     )
 
     version_id = new_version_id()
@@ -1632,7 +1726,8 @@ def analyze(payload: AnalyzeRequest):
         match = resolve_template(draft_type)
         if is_acceptable(match):
             validation = statutory.validate(
-                draft, template_key=match.template_key, regime=regime, forum=court
+                draft, template_key=match.template_key, regime=regime, forum=court,
+                facts=_stored_facts(artifact if payload.artifact_uid else None),
             )
             insights = [*validation.as_insights(), *insights]
 
@@ -1818,6 +1913,52 @@ def list_templates():
             "variant": tmpl["variant"],
         }
         for key, tmpl in TEMPLATES.items()
+    }
+
+
+@router.get("/vocabulary")
+def drafting_vocabulary():
+    """The closed value sets the form collects for the two resolvers.
+
+    ⚠️ These are **values**, not labels. The frontend writes the wording and the
+    backend owns the keys, which is this product's existing rule for languages,
+    tones and jurisdictions -- and the reason it exists is that an unknown value
+    is silently dropped from `facts`, so a drifted key does not 422, it just
+    stops the statutory check having an answer. Served so
+    `contract-check.mjs` can fail on drift instead of a lawyer finding it.
+
+    ⛔ Not the statutory tables. A section number, a forum mapping and a State's
+    rent-control Act stay in `provisions.py`, `notices.py` and `tenancy.py` and
+    are never copied into the frontend.
+    """
+    from Backend.drafting import notices as _notices
+    from Backend.drafting import tenancy as _tenancy
+
+    return {
+        "notice_categories": [
+            _notices.STATUTORY_DEMAND, _notices.STATUTORY_PRE_LITIGATION,
+            _notices.CONTRACTUAL, _notices.TERMINATION, _notices.PAYMENT_DEMAND,
+            _notices.CIVIL_RIGHTS_ASSERTION, _notices.REPLY, _notices.OTHER_NOTICE,
+        ],
+        "notice_statutes": sorted({s for s, _ in _notices.NOTICE_PROVISIONS}),
+        "property_classes": [
+            _tenancy.RESIDENTIAL, _tenancy.COMMERCIAL, _tenancy.INDUSTRIAL,
+            _tenancy.OTHER_PREMISES,
+        ],
+        "eviction_grounds": [
+            _tenancy.BONA_FIDE_REQUIREMENT, _tenancy.NON_PAYMENT, _tenancy.SUBLETTING,
+            _tenancy.CHANGE_OF_USE, _tenancy.STRUCTURAL_ALTERATION,
+            _tenancy.TENANCY_DETERMINED, _tenancy.DEMOLITION, _tenancy.OTHER_GROUND,
+        ],
+        # The States a rent-control Act is held for. ⛔ A State absent from this
+        # list has one; this product does not hold it. The form must not present
+        # the list as the States where an eviction petition can be drafted.
+        "rent_control_states": sorted(_tenancy.RENT_REGIMES),
+        # How a jurisdiction key becomes a State, and the two keys that are not a
+        # State at all. Served so the two halves can be checked for agreeing
+        # about what `jurisdiction` MEANS, not merely about its spelling.
+        "jurisdiction_states": dict(_tenancy.JURISDICTION_TO_STATE),
+        "jurisdictions_without_a_state": sorted(_tenancy.NOT_A_STATE),
     }
 
 
