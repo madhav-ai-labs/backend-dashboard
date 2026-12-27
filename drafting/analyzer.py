@@ -367,7 +367,14 @@ def analyze_draft(draft: str, draft_type: str | None = None, *,
             id="precedent-check",
             kind="precedent",
             title=f"{len(citations)} authorit{'y' if len(citations) == 1 else 'ies'} cited",
-            body=("Verify each is still good law before filing: "
+            # ⛔ This read "Verify each is still good law before filing".
+            # "good law" is on the claims register, and `lib/data.ts` was
+            # changed in phase 16 to say "No adverse treatment found" instead --
+            # so the frontend had stopped using the phrase while the backend
+            # went on putting it in front of the same lawyer. The register's
+            # scan never caught it because that scan reads
+            # `Frontend/{app,components,lib}` and has never read the backend.
+            body=("Check how each has been treated since, before filing: "
                   + ", ".join(citations[:6]) + ("…" if len(citations) > 6 else "")),
             items=citations[:6],
         ))
