@@ -1883,6 +1883,64 @@ A draft is written for an advocate to read, settle and file. Two different thing
 every particular supplied is not.** Where the form is silent the placeholder *is* the finished
 answer, because a visible blank gets noticed and a plausible invention does not.
 
+### What the statutory checker knows, and what it only appears to know
+
+⛔ **It holds no section index for any statute, and the one claim that pretended otherwise is
+gone.** `statutory.py`'s legacy branch used to answer *"This is very likely correct and has been
+left exactly as drafted."* for any legacy provision in a proceeding predating 1 July 2024 -- having
+established only that the **code** suited the date. The **section** was never checked. A default
+bail application cited "Section 43A CrPC" six times, which does not exist, and carried that
+reassurance each time. The branch now states what is actually known, says the number was not
+checked, and sends the reader to the bare Act.
+
+⚠️ **Extraction is the first gate, and it was the narrow one.** Until 26 Dec 2026
+`_STATUTE_PATTERNS` held the six criminal codes alone, so a Hindu Marriage Act, Consumer Protection
+Act, Transfer of Property Act or Contract Act reference extracted to **nothing** -- six of the ten
+wrong citations the lawyer test found could not be flagged whatever else was fixed. Seven civil Acts
+are recognised now. **Add the statute to the extractor before declaring anything about a template**,
+or the declaration does nothing. The section pattern also holds sub-clauses of all three shapes --
+`(2)`, `(ia)`, `(e)` -- because `13(1)(ia)` previously parsed as `13(1)`, dropping exactly what
+distinguishes the correct provision from the reported error.
+
+**A template may declare the provision it is founded on** (`EXPECTED_PROVISION`). Four do, against
+three before: `bail_default`, `bail_temporary`, `consumer_complaint` and `divorce_contested`.
+
+| Rule | Why |
+|---|---|
+| The comparison runs **before** the legacy branches | Ordering was the bug: a CrPC citation in a BNSS-founded document met the legacy branch first and was compared against nothing |
+| It spans a code's **transitional counterpart** | A correct s.167(2) CrPC is the legacy equivalent of s.187(3) BNSS, not a mismatch |
+| ...but only **within a code family** | A bail application is founded on a **procedural** provision; the offences in its title are **penal**. Comparing across families flags "Section 302 IPC" in a bail title as a wrong founding citation, which is a false flag on correct drafting |
+| It **defers** to the bail-number and legacy branches | Those diagnose their own cases better. Running ahead of them turned "a CrPC bail number wearing a BNSS label" into a generic mismatch and lost the sentence that helps |
+| A declared section with `sub_clause_open` matches its sub-clauses | Divorce is founded on s.13 whatever the ground; the ground picks the sub-clause. So s.30 HMA is flagged and 13(1)(ia) reports "sub-clause not checked" |
+
+⛔ **A template with no declared provision stays silent, and five are silent on purpose.**
+`eviction_petition` is the one to remember: rent control is **state** legislation, so the Delhi Rent
+Control Act is right for Delhi and wrong for Mumbai or Bangalore. Declaring it nationally would
+replace a wrong citation with a confidently wrong one, and the form does not collect the
+jurisdiction. `discharge_application`, `criminal_appeal`, `revision_petition_criminal`,
+`legal_notice` and `reply_to_legal_notice` are silent because the test states what each got **wrong**
+without stating what is right, and those are not provisions to settle from this codebase's reading.
+
+⚠️ **Read the coverage as a figure, not a verdict**: measured against the lawyer test's own
+table by `scratchpad/d1_rows.py` (not a battery suite, no model, no server), **4 of 10 flagged with
+0 false flags of 6**. The unflagged six are the undeclared templates above.
+
+### The claims register has never been scanned against the backend
+
+⚠️ The scan lives in `Frontend/scratchpad/contract-check.mjs` and reads
+`Frontend/{app,components,lib}` only. That gap is why one phrase keeps returning: phase 18 found
+**"court-ready"** in the drafting `StylePreset`, and phase 19 found it again in `review.py`'s prompt
+and in the refine instruction -- plus **"good law" in a finding body a lawyer reads**, while
+`lib/data.ts` had been changed in phase 16 to stop saying precisely that.
+
+`scratchpad/draft_facts_check.py` **[9]** now scans the backend's own **rendered strings**: each
+drafting prompt as the model receives it, and each analyzer finding as a lawyer reads it.
+⛔ **Rendered strings, never files.** A file scan over `Backend/` fails **eleven** modules and
+most are honest -- `treatment.py` is where "derived and never good law" is *enforced*. The register
+matches substrings and cannot tell a prohibition from a claim, so scanning source means eleven
+exceptions or eleven rewordings of correct code. **Reword, never add an exception** -- which is why
+even the honest negative ("not a representation that the document is ready to file") was reworded.
+
 - **`drafting/particulars.py` builds the verification clause from the form**, not from the model.
   It reads `inputs.client` -- the client's own particulars, which the frontend lifts out of
   whichever person section the form identified -- and writes `[AGE NOT PROVIDED]` for each one
