@@ -50,6 +50,8 @@ from dataclasses import dataclass, field
 from datetime import date
 from typing import Any, Iterable, Optional
 
+from Backend.drafting import provisions as prov
+
 # ---------------------------------------------------------------------------
 # Vocabulary
 # ---------------------------------------------------------------------------
@@ -61,6 +63,15 @@ POSSIBLE_MISMATCH = "POSSIBLE_MISMATCH"
 LEGACY_REFERENCE = "LEGACY_REFERENCE"
 UNKNOWN = "UNKNOWN"
 REQUIRES_LAWYER_REVIEW = "REQUIRES_LAWYER_REVIEW"
+# Added 27 Dec 2026. The brief asks that a genuine legal error, a permissible
+# mixed-code combination and an unresolved question be three different answers,
+# so each gets its own state rather than being collapsed into MISMATCH.
+# ⚠️ None of these crosses the seam to the frontend: `as_insights` renders a
+# finding into a card and `_STATUS_LABEL` turns the state into prose, so adding
+# a state needs no frontend change. Verified by grep before adding them.
+ROLE_ERROR = "ROLE_ERROR"
+ROLE_UNRESOLVED = "ROLE_UNRESOLVED"
+TRANSITION_UNRESOLVED = "TRANSITION_UNRESOLVED"
 
 # Confidence (brief, point 4). Never present an uncertain mapping as fact.
 HIGH, MEDIUM, LOW, CONF_UNKNOWN = "HIGH", "MEDIUM", "LOW", "UNKNOWN"
@@ -86,60 +97,24 @@ STATUTE_YEAR = {"BNS": "2023", "BNSS": "2023", "BSA": "2023",
 _BNSS_URL = "https://www.indiacode.nic.in/bitstream/123456789/20340/1/bnss%2C_2023.pdf"
 
 
-@dataclass(frozen=True)
-class Provenance:
-    """Where a mapping came from, so a suggestion can be audited (brief, point 7)."""
+# Provenance and every table of statutory knowledge now live in `provisions.py`,
+# so there is one copy of a section number in this product rather than one per
+# module that needs it. Re-exported here because callers and suites refer to
+# `statutory.Provenance` and `statutory.SECTION_MAP`, and renaming a public
+# surface is not what this change is for.
+Provenance = prov.Provenance
 
-    source_type: str  # "official_legislation" | "official_court" | "codebase_assertion"
-    detail: str
-    reference_url: Optional[str] = None
-    verified: bool = False
-    last_verified: Optional[str] = None
-
-    def as_dict(self) -> dict[str, Any]:
-        return {
-            "source_type": self.source_type,
-            "detail": self.detail,
-            "reference_url": self.reference_url,
-            "verified": self.verified,
-            "last_verified": self.last_verified,
-        }
-
-
-_REPO_ASSERTION = Provenance(
-    source_type="codebase_assertion",
-    detail=(
-        "Correspondence already asserted in Backend/drafting before this validation "
-        "layer existed. Not yet checked against an official source."
-    ),
-    reference_url=_BNSS_URL,
-    verified=False,
-)
-
+_REPO_ASSERTION = prov.REPO_ASSERTION
 #: Stated by the advocate who tested the product against a real paper book on
 #: 23 Dec 2026 (`LAWYER_TEST_5_DRAFTING.md`, finding D1), which names both the
 #: wrong provision each template cited and the right one. A practitioner's
 #: written statement is a better source than this codebase had for any of it --
 #: but it is still not the bare Act, so `verified` stays False and every
 #: finding built on it says "confirm before filing".
-_LAWYER_REPORT = Provenance(
-    source_type="codebase_assertion",
-    detail=(
-        "Stated in LAWYER_TEST_5_DRAFTING.md finding D1 (23 Dec 2026) by the advocate "
-        "who tested the product. Not yet checked against the bare Act."
-    ),
-    reference_url=None,
-)
-
-_TRANSITION_NOTE = Provenance(
-    source_type="codebase_assertion",
-    detail=(
-        "Framework transition stated in templates_registry.BNS_NOTE: BNS/BNSS/BSA "
-        "replaced IPC/CrPC/Indian Evidence Act with effect from 1 July 2024."
-    ),
-    reference_url=_BNSS_URL,
-    verified=False,
-)
+#: ⚠️ And one of its statements is wrong -- see `_ROLE_CORRECTION` below.
+_LAWYER_REPORT = prov.LAWYER_REPORT
+_TRANSITION_NOTE = prov.TRANSITION_NOTE
+_CORROBORATED = prov.CORROBORATED
 
 
 # ---------------------------------------------------------------------------
@@ -151,16 +126,14 @@ _TRANSITION_NOTE = Provenance(
 # Deliberately tiny. Only correspondences this repository already relied on are
 # present; the rest of the code is expected to return UNKNOWN rather than grow
 # this table by inference.
+#: Projected from `provisions.CORRESPONDENCES`, which is the real table and
+#: carries the eight fields the brief requires per mapping -- the proceeding, the
+#: forum, the conditions of applicability, the source, the verification status
+#: and whether a person has to confirm it. This projection keeps the shape every
+#: existing caller reads. ⛔ Do not add a row here; add a `Correspondence`.
 SECTION_MAP: dict[tuple[str, str], tuple[str, str, Provenance]] = {
-    ("CrPC", "438"): ("BNSS", "482", _REPO_ASSERTION),  # anticipatory bail
-    ("CrPC", "439"): ("BNSS", "483", _REPO_ASSERTION),  # High Court / Court of Session
-    ("CrPC", "437"): ("BNSS", "480", _REPO_ASSERTION),  # non-bailable offence, Magistrate
-    # Added 26 Dec 2026 from the lawyer test's own statement of the right
-    # provision. Both carry the weight of a default bail application and a
-    # statutory (undertrial) bail application respectively, which is why the
-    # two templates below can declare a founding provision at all.
-    ("CrPC", "167(2)"): ("BNSS", "187(3)", _LAWYER_REPORT),  # default bail
-    ("CrPC", "436A"): ("BNSS", "479", _LAWYER_REPORT),       # statutory/undertrial bail
+    (c.old_statute, c.old_section): (c.new_statute, c.new_section, c.provenance)
+    for c in prov.CORRESPONDENCES
 }
 REVERSE_SECTION_MAP: dict[tuple[str, str], tuple[str, str, Provenance]] = {
     (new_statute, new_section): (old_statute, old_section, prov)
@@ -176,49 +149,24 @@ REVERSE_STATUTE_MAP: dict[str, str] = {v: k for k, v in STATUTE_MAP.items()}
 # and swapped only the statute label. Flagged, never corrected in place.
 CRPC_BAIL_NUMBERS = {"436", "437", "438", "439"}
 
-# What each bail document should cite, where this codebase already took a view.
-# `None` means no expectation is asserted, so validation stays silent rather
-# than inventing one.
-EXPECTED_PROVISION: dict[str, dict[str, Any]] = {
-    "bail_anticipatory": {"statute": "BNSS", "section": "482", "provenance": _REPO_ASSERTION},
-    "bail_transit": {"statute": "BNSS", "section": "482", "provenance": _REPO_ASSERTION},
-    # Regular bail is forum-dependent: the Court of Session and the High Court
-    # exercise a different power from a Magistrate. Resolved in `expected_for()`.
-    "bail_regular": {"forum_dependent": True, "provenance": _REPO_ASSERTION},
-    # Declared 26 Dec 2026. Each is a provision the lawyer test named outright,
-    # and each is a template whose draft cited a section that does not exist or
-    # does something else entirely. ⚠️ A template is listed here ONLY where
-    # one provision founds every document of the type -- see the four left out
-    # below, which is the more important half of this table.
-    "bail_default": {"statute": "BNSS", "section": "187(3)", "provenance": _LAWYER_REPORT},
-    "bail_temporary": {"statute": "BNSS", "section": "479", "provenance": _LAWYER_REPORT},
-    "consumer_complaint": {"statute": "CPA", "section": "35", "provenance": _LAWYER_REPORT},
-    # Divorce is founded on section 13 whatever the ground, and the ground
-    # decides the sub-clause -- so the section is asserted and the sub-clause is
-    # not. `_expectation_finding` matches a sub-clause of the expected section
-    # as within it and says the sub-clause was not checked, which catches
-    # "section 30 of the Hindu Marriage Act" (not section 13 at all) without
-    # pretending to know whether the ground pleaded is cruelty or desertion.
-    "divorce_contested": {"statute": "HMA", "section": "13", "sub_clause_open": True,
-                          "provenance": _LAWYER_REPORT},
-}
+# What a document of a given type, before a given forum, is founded on. The
+# table itself is `provisions.FOUNDING`; this module asks it and never holds a
+# second copy. `None` means nothing is asserted, so validation stays silent
+# rather than inventing an expectation.
+#
+# ⚠️ Four templates declared a provision before 27 Dec 2026 and seven do now,
+# because three of them (discharge, criminal appeal, criminal revision) were
+# never missing the knowledge -- the registry's own prose already named their
+# CrPC provisions and each already carried a forum list. What was missing was
+# the forum-to-provision table, which is why they are in `provisions.FOUNDING`
+# keyed by forum rather than declared flat.
+EXPECTED_PROVISION = prov.FOUNDING
 
-#: Templates deliberately left out of EXPECTED_PROVISION, with the reason. A
-#: missing entry means validation stays silent, which is the safe direction --
+#: Templates deliberately left out, with the reason: `provisions.FOUNDING_OMITTED`.
+#: A missing entry means validation stays silent, which is the safe direction --
 #: but silence for an unexamined reason is how 28 of 31 templates came to assert
-#: nothing at all, so the reason is written down.
-#:
-#: ⛔ `eviction_petition` -- rent control is STATE legislation. The test's
-#:    draft should have pleaded section 14(1)(e) of the Delhi Rent Control Act,
-#:    but a Mumbai eviction is under the Maharashtra Rent Control Act and a
-#:    Bangalore one under the Karnataka Rent Act. Declaring Delhi's Act for
-#:    every eviction in India would replace a wrong citation with a confidently
-#:    wrong one. Needs the jurisdiction, which the form does not collect.
-#: ⏭ `discharge_application`, `criminal_appeal`, `revision_petition_criminal`,
-#:    `legal_notice`, `reply_to_legal_notice` -- the test states what each got
-#:    WRONG without stating what is right, and these are not provisions to
-#:    settle from this codebase's own reading. They want a practitioner's answer.
-TEMPLATES_WITHOUT_PROVISION_REASON = "see the note above EXPECTED_PROVISION"
+#: nothing at all, so the reason is written down beside the table.
+TEMPLATES_WITHOUT_PROVISION_REASON = "see provisions.FOUNDING_OMITTED"
 
 
 def expected_for(template_key: str, forum: str | None) -> Optional[dict[str, Any]]:
@@ -226,24 +174,24 @@ def expected_for(template_key: str, forum: str | None) -> Optional[dict[str, Any
 
     Returning None is a real answer: it means no expectation is asserted for
     this document, so a reference in it can only be VERIFIED_MATCH-by-absence
-    or UNKNOWN, never MISMATCH. Format spec §35 wants the system to know the
-    provision from the document type -- but only where it actually does.
-    """
-    rule = EXPECTED_PROVISION.get(template_key)
-    if not rule:
-        return None
-    if not rule.get("forum_dependent"):
-        return {"statute": rule["statute"], "section": rule["section"],
-                "sub_clause_open": bool(rule.get("sub_clause_open")),
-                "provenance": rule["provenance"]}
+    or UNKNOWN, never MISMATCH. Format spec section 35 wants the system to know
+    the provision from the document type -- but only where it actually does.
 
-    forum_text = (forum or "").lower()
-    if "high court" in forum_text or "session" in forum_text:
-        return {"statute": "BNSS", "section": "483", "provenance": rule["provenance"]}
-    if "magistrate" in forum_text:
-        return {"statute": "BNSS", "section": "480", "provenance": rule["provenance"]}
-    # Forum unknown -- both are defensible, so assert neither.
-    return None
+    The dict shape is kept because `drafting_router._provision_instruction()`
+    and `statutory_check` both read it.
+    """
+    found = prov.founding_for(template_key, forum)
+    if found is None:
+        return None
+    return {
+        "statute": found.statute,
+        "section": found.section,
+        "role": found.role,
+        "sub_clause_open": found.sub_clause_open,
+        "read_with": found.read_with,
+        "note": found.note,
+        "provenance": found.provenance,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -445,7 +393,8 @@ class StatutoryFinding:
 
     @property
     def needs_review(self) -> bool:
-        return self.status in {MISMATCH, POSSIBLE_MISMATCH, UNKNOWN, REQUIRES_LAWYER_REVIEW}
+        return self.status in {MISMATCH, POSSIBLE_MISMATCH, UNKNOWN, REQUIRES_LAWYER_REVIEW,
+                               ROLE_ERROR, ROLE_UNRESOLVED, TRANSITION_UNRESOLVED}
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -464,12 +413,20 @@ class StatutoryFinding:
 class StatutoryValidation:
     regime: str
     findings: list[StatutoryFinding] = field(default_factory=list)
+    #: A notice's legal basis, where the document is a notice. `None` for every
+    #: other document type, which is not the same as an empty assessment.
+    notice: Optional[dict[str, Any]] = None
+    #: Which rent-control law governs, where the document is an eviction
+    #: petition. `None` elsewhere.
+    tenancy: Optional[dict[str, Any]] = None
 
     @property
     def status(self) -> str:
-        if any(f.status == MISMATCH for f in self.findings):
+        if any(f.status in (MISMATCH, ROLE_ERROR) for f in self.findings):
             return REQUIRES_LAWYER_REVIEW
         if any(f.needs_review for f in self.findings):
+            return REQUIRES_LAWYER_REVIEW
+        if (self.notice or {}).get("needs_review") or (self.tenancy or {}).get("needs_review"):
             return REQUIRES_LAWYER_REVIEW
         if self.findings:
             return VERIFIED_MATCH
@@ -481,6 +438,8 @@ class StatutoryValidation:
             "regime": self.regime,
             "status": self.status,
             "findings": [f.as_dict() for f in self.findings],
+            "notice": self.notice,
+            "tenancy": self.tenancy,
         }
 
     def as_insights(self) -> list[dict[str, Any]]:
@@ -511,7 +470,11 @@ class StatutoryValidation:
                 # Statutory validation is deterministic: it outranks the model,
                 # and the panel groups it with the other rule findings.
                 "source": "rule",
-                "severity": "warning" if finding.status in (MISMATCH, POSSIBLE_MISMATCH) else "info",
+                "severity": (
+                    "warning"
+                    if finding.status in (MISMATCH, POSSIBLE_MISMATCH, ROLE_ERROR)
+                    else "info"
+                ),
                 "confidence": finding.confidence,
                 "title": f"Statutory reference: {_STATUS_LABEL.get(finding.status, finding.status)}",
                 "body": (
@@ -532,6 +495,40 @@ class StatutoryValidation:
                 card["original"] = finding.original
                 card["replacement"] = finding.suggested
             cards.append(card)
+        cards.extend(self._basis_cards())
+        return cards
+
+    def _basis_cards(self) -> list[dict[str, Any]]:
+        """The notice and tenancy findings, as cards in the same panel.
+
+        ⚠️ Never with a `replacement`. Both resolvers answer questions about
+        which law governs, and the answer to "this petition should plead under
+        another Act" is not a string substitution a lawyer can press Apply on --
+        offering one would be the silent rewrite this whole module exists to
+        refuse. `SuggestionCard` renders a card with no `replacement` as a note,
+        which is the right shape for it.
+        """
+        cards: list[dict[str, Any]] = []
+        for label, block in (("notice", self.notice), ("tenancy", self.tenancy)):
+            for index, finding in enumerate((block or {}).get("findings", [])):
+                status = str(finding.get("status", ""))
+                reason = str(finding.get("reason", ""))
+                if not reason:
+                    continue
+                flagged = status.startswith(("WRONG", "NO_", "REQUIREMENT", "PROVISION",
+                                             "INSUFFICIENT", "NEEDS", "JURISDICTION",
+                                             "REGIME_NOT", "FORUM"))
+                cards.append({
+                    "id": f"statutory-{label}-{index}-{status.lower()}",
+                    "kind": "clause",
+                    "source": "rule",
+                    "severity": "warning" if flagged else "info",
+                    "confidence": MEDIUM if not flagged else LOW,
+                    "title": ("The legal basis of this notice"
+                              if label == "notice" else "Which law governs this eviction"),
+                    "body": reason,
+                    "anchor": str(finding.get("original") or ""),
+                })
         return cards
 
 
@@ -541,6 +538,9 @@ _STATUS_LABEL = {
     LEGACY_REFERENCE: "legacy provision, preserved",
     UNKNOWN: "could not be verified",
     REQUIRES_LAWYER_REVIEW: "requires review",
+    ROLE_ERROR: "is the wrong kind of provision for this",
+    ROLE_UNRESOLVED: "could not be placed in the document",
+    TRANSITION_UNRESOLVED: "which code applies was not resolved",
 }
 
 
@@ -568,53 +568,288 @@ def _rewrite_statute_label(raw: str, old_statute: str, new_statute: str,
     return suggestion
 
 
+#: Documents that rest on no founding provision at all, and whose legal basis
+#: is therefore a different question. `notices.assess` answers it.
+NOTICE_TEMPLATES = frozenset({"legal_notice", "reply_to_legal_notice"})
+
+#: Documents governed by State legislation, where the governing Act follows from
+#: where the property is. `tenancy.assess` answers it.
+TENANCY_TEMPLATES = frozenset({"eviction_petition"})
+
+
 def validate(
     text: str,
     *,
     template_key: str,
     regime: str = REGIME_UNKNOWN,
     forum: str | None = None,
+    facts: Optional[dict[str, Any]] = None,
 ) -> StatutoryValidation:
     """Validate every statutory reference in a draft. Returns findings only.
 
     The draft text is not touched, returned, or modified. Callers that want the
     draft get it from the model output they already hold.
+
+    ⚠️ `facts` carries what the form collected -- the State for an eviction, the
+    kind of notice and its stated grounds for a notice. There is deliberately
+    ONE entry point: a second validator called from its own place in the router
+    is how a check quietly stops running on one of two paths, which this file's
+    own `_finalise_generate` comment records happening before.
     """
     result = StatutoryValidation(regime=regime)
+    given = facts or {}
+
+    if template_key in NOTICE_TEMPLATES:
+        from Backend.drafting import notices
+
+        result.notice = notices.assess(
+            text,
+            category=given.get("notice_category") or notices.OTHER_NOTICE,
+            bases=given.get("notice_bases"),
+            is_reply=(template_key == "reply_to_legal_notice"),
+            original_notice_bases=given.get("original_notice_bases"),
+        ).as_dict()
+
+    if template_key in TENANCY_TEMPLATES:
+        from Backend.drafting import tenancy
+
+        result.tenancy = tenancy.assess(
+            text,
+            state=given.get("property_state"),
+            property_class=given.get("property_class"),
+            ground=given.get("eviction_ground"),
+            regime=given.get("eviction_regime"),
+            forum=forum,
+            exemption_facts=given.get("exemption_facts", ""),
+        ).as_dict()
     expected = expected_for(template_key, forum)
+    rests_on = prov.founding_role(template_key)
 
     for ref in extract_references(text):
-        result.findings.append(_validate_one(ref, regime=regime, expected=expected))
+        result.findings.append(_validate_one(
+            ref, regime=regime, expected=expected,
+            cited=cited_role(text, ref),
+            rests_on=rests_on,
+        ))
     return result
 
 
-def _same_code_family(a: str, b: str) -> bool:
-    """Whether two statute labels name the same code across the 2024 transition.
+# ---------------------------------------------------------------------------
+# What a reference is doing in its own sentence
+# ---------------------------------------------------------------------------
 
-    CrPC and BNSS are one family, IPC and BNS another, IEA and BSA a third. The
-    distinction carries the whole weight of the expectation check below: a bail
-    application is founded on a PROCEDURAL provision, while the offences in its
-    title are PENAL ones. Comparing the draft's citation against the expected
-    provision only within a family is what lets "Section 43A CrPC" be flagged in
-    a document expecting BNSS 187(3) while "Section 302 IPC" in the same title
-    is left alone -- it is the offence charged, not the power invoked.
+#: A document refers to a provision in one of two ways that matter: as the power
+#: it is itself made under, or as the offence alleged. Everything else is
+#: unresolved, and unresolved is reported rather than guessed.
+FRAME_FOUNDING = "founding"
+FRAME_OFFENCE = "offence"
+FRAME_UNRESOLVED = "unresolved"
+
+#: ⛔ `_same_code_family` USED TO BE HERE and is deliberately gone. It asked
+#: whether two statute labels named the same code across the 2024 transition,
+#: and it was the universal gate on the expectation check. It got the common
+#: case right for the wrong reason: it let "Section 302 IPC" stand in a bail
+#: application because IPC and BNSS are different families -- not because the
+#: offence charged is a legitimate thing for a bail application to name. Being
+#: right for the wrong reason, it could not tell "Section 318(4) BNS" cited as
+#: THE OFFENCE (correct) from the same provision cited as THE POWER TO GRANT
+#: BAIL (the foundational error finding D1 describes), and it would refuse a
+#: legitimately mixed-code document had the families lined up differently. The
+#: replacement asks what the reference is DOING, which is the question.
+_FOUNDING_CUES: tuple[str, ...] = (
+    "application under", "applications under", "application u/s",
+    "petition under", "petitions under", "petition u/s",
+    "appeal under", "appeals under", "appeal u/s",
+    "revision under", "revision petition under",
+    "complaint under", "complaints under",
+    "notice under", "notices under",
+    "discharge under", "discharged under",
+    "bail under", "released under", "release under",
+    "filed under", "preferred under", "made under", "moved under",
+    "brought under", "instituted under", "invoking section", "invoking the provisions",
+    "read with section",
+)
+_OFFENCE_CUES: tuple[str, ...] = (
+    "charged under", "charge under", "charges under",
+    "charge-sheeted under", "chargesheeted under", "charge sheeted under",
+    "accused under", "offence under", "offences under", "punishable under",
+    "convicted under", "conviction under", "registered under", "booked under",
+    "fir under", "f.i.r. under", "case under", "crime under",
+    "alleged under", "indicted under", "framed under", "committed under",
+    "offence of", "offences of",
+)
+
+#: How far back to look for a cue. Long enough for "an application under
+#: section ...", short enough that the cue belongs to THIS reference and not to
+#: the sentence before it.
+_FRAME_WINDOW = 90
+
+
+def cited_role(text: str, ref: StatutoryReference) -> str:
+    """Whether this reference is the power invoked or the offence alleged.
+
+    Reads the words immediately before the reference and takes the NEAREST cue,
+    so "Application under Section 483 BNSS in FIR No. 12 registered under
+    Section 302 IPC" resolves each of its two references differently -- which is
+    the whole point, and is why a mixed-code document is accepted.
     """
-    if a == b:
+    if ref.start <= 0:
+        return FRAME_UNRESOLVED
+    window = text[max(0, ref.start - _FRAME_WINDOW): ref.start].lower()
+    founding_at = _last_cue(window, _FOUNDING_CUES)
+    offence_at = _last_cue(window, _OFFENCE_CUES)
+    if founding_at < 0 and offence_at < 0:
+        return FRAME_UNRESOLVED
+    return FRAME_FOUNDING if founding_at >= offence_at else FRAME_OFFENCE
+
+
+def _last_cue(window: str, cues: tuple[str, ...]) -> int:
+    """Where the nearest cue ENDS, or -1. Word-boundaried at the front.
+
+    ⛔ The boundary is not decoration and this cost a false flag. "discharge
+    under" CONTAINS "charge under", which is an offence cue, and the inner match
+    starts later -- so a correct "discharge under Section 250 of the BNSS" was
+    read as naming the offence charged and reported as the wrong kind of
+    provision. Rejecting a match whose preceding character is a letter is what
+    separates the two. "discharged under" over "charged under" is the same
+    collision, and "released under" over "lease" would be another.
+    """
+    best = -1
+    for cue in cues:
+        start = 0
+        while True:
+            at = window.find(cue, start)
+            if at < 0:
+                break
+            previous = window[at - 1] if at > 0 else " "
+            if not (previous.isalpha() or previous == "-"):
+                best = max(best, at + len(cue))
+            start = at + 1
+    return best
+
+
+
+def _looks_like_a_stale_bail_number(ref: StatutoryReference,
+                                   rests_on: str | None) -> bool:
+    """A current-code label carrying what is probably an old bail number.
+
+    ⛔ The bare number test was wrong and produced a false flag on correct
+    drafting. 436 to 439 are the CrPC's bail provisions, so "Section 438 BNSS"
+    in a bail application is very likely a statute label updated without the
+    number -- but **438 and 439 are also real BNSS provisions**, the
+    calling-for-records and order-of-inquiry provisions of its revision
+    chapter. So "revision under Section 438 of the BNSS" is correct drafting,
+    and the heuristic reported it as a stale bail number.
+
+    ⚠️ The first repair was to defer wherever a provision record is held, and
+    `statutory_check` rejected it: that silenced the heuristic for "Section 439
+    BNSS" in a BAIL application too, where "the label was changed without the
+    number" is exactly the right thing to say and better than a bare section
+    mismatch. The same number is a stale bail number in one document and a
+    correct revision provision in another, so the question is not what the
+    number is -- it is what the DOCUMENT rests on.
+    """
+    if ref.statute not in CURRENT_STATUTES or ref.section not in CRPC_BAIL_NUMBERS:
+        return False
+    if rests_on == prov.ROLE_BAIL:
         return True
-    return STATUTE_MAP.get(a) == b or STATUTE_MAP.get(b) == a
+    return prov.provision(ref.statute, ref.section) is None
+
+def _role_finding(
+    ref: StatutoryReference,
+    *,
+    cited: str,
+    regime: str,
+    expected: Optional[dict[str, Any]],
+    rests_on_procedure: bool,
+) -> Optional[StatutoryFinding]:
+    """A provision used as the wrong kind of provision.
+
+    Both directions, as the brief requires: a penal provision standing where the
+    power invoked belongs, and a procedural provision standing where the offence
+    belongs. Returns None when nothing is known about the provision's kind, or
+    when the frame could not be resolved -- an unresolved frame is not an error.
+    """
+    kind = prov.kind_of(ref.statute, ref.section)
+    if kind is None:
+        return None
+
+    if cited == FRAME_FOUNDING and kind == prov.PENAL and rests_on_procedure:
+        tail = ""
+        if expected:
+            tail = (
+                f" A document of this type, before this forum, is founded on section "
+                f"{expected['section']} {prov.named(expected['statute'])}."
+            )
+        return StatutoryFinding(
+            original=ref.raw, status=ROLE_ERROR, confidence=MEDIUM,
+            reason=(
+                f"The {prov.named(ref.statute)} is a penal code, so section {ref.section} of it "
+                "states an offence. This document cites it as the provision the "
+                "document is itself made under, and an offence is not a power a court "
+                f"exercises.{tail} The offence may still be correct where the document "
+                "names the charge; check which was meant before filing."
+            ),
+            regime=regime, provenance=prov.STATUTE_NATURE.as_dict(),
+        )
+
+    if cited == FRAME_OFFENCE and kind == prov.PROCEDURAL:
+        return StatutoryFinding(
+            original=ref.raw, status=ROLE_ERROR, confidence=MEDIUM,
+            reason=(
+                f"The {prov.named(ref.statute)} is a procedural code, so section {ref.section} of it "
+                "confers a power or prescribes a procedure. This document cites it as "
+                "the offence alleged, and no offence is created by it. Check which "
+                "provision states the offence before filing."
+            ),
+            regime=regime, provenance=prov.STATUTE_NATURE.as_dict(),
+        )
+    return None
+
+
+def _comparable(ref: StatutoryReference, expected: dict[str, Any], cited: str) -> bool:
+    """Whether the expectation check has anything to say about this reference.
+
+    ⚠️ This is what replaced the code-family gate, and the three branches are
+    each load-bearing:
+
+    * An OFFENCE frame is never compared against the founding provision. The
+      offence charged is not the power invoked, whatever code either sits in.
+    * A FOUNDING frame always is. That is the citation the expectation is about.
+    * With no frame cue at all, compare only where the reference is the same
+      KIND of law as the provision the document is founded on -- so a bare
+      "Section 302 IPC" in a bail application is left alone (penal against
+      procedural) while a bare "Section 43A CrPC" is examined (procedural
+      against procedural), which is the case phase 19 existed to fix. Where
+      neither kind is known, as for most civil Acts, fall back to the statute
+      label matching, which is what keeps "section 30 of the Hindu Marriage
+      Act" comparable against section 13 of the same Act.
+    """
+    if cited == FRAME_OFFENCE:
+        return False
+    if cited == FRAME_FOUNDING:
+        return True
+    ref_kind = prov.kind_of(ref.statute, ref.section)
+    want_kind = prov.kind_of(expected["statute"], expected["section"])
+    if ref_kind and want_kind:
+        return ref_kind == want_kind
+    return ref.statute == expected["statute"]
 
 
 def _expectation_finding(
     ref: StatutoryReference,
     expected: dict[str, Any],
     regime: str,
+    cited: str = FRAME_UNRESOLVED,
+    rests_on: str | None = None,
 ) -> Optional[StatutoryFinding]:
     """Compare one reference against the provision this document is founded on.
 
-    Returns None when the reference is not in the expected provision's code
-    family, which means this check has nothing to say about it.
+    Returns None when this check has nothing to say about the reference -- see
+    `_comparable`, which decides that by the role the reference plays rather
+    than by the names of the two enactments.
     """
-    if not _same_code_family(ref.statute, expected["statute"]):
+    if not _comparable(ref, expected, cited):
         return None
 
     want_statute, want_section = expected["statute"], expected["section"]
@@ -627,7 +862,7 @@ def _expectation_finding(
     # been changed without the section number" -- and a legitimate legacy
     # citation lost its transitional explanation. This check exists for the
     # citation nothing else can speak about, not to pre-empt the ones that can.
-    if ref.statute in CURRENT_STATUTES and ref.section in CRPC_BAIL_NUMBERS:
+    if _looks_like_a_stale_bail_number(ref, rests_on):
         return None
     if ref.statute != want_statute and SECTION_MAP.get((ref.statute, ref.section)):
         return None
@@ -648,7 +883,7 @@ def _expectation_finding(
             return StatutoryFinding(
                 original=ref.raw, status=UNKNOWN, confidence=CONF_UNKNOWN,
                 reason=(
-                    f"Section {want_section} {want_statute} is the provision this document "
+                    f"Section {want_section} {prov.named(want_statute)} is the provision this document "
                     "type is founded on, and this is a sub-clause of it. Which sub-clause "
                     "applies depends on the ground pleaded, and that was not checked. "
                     "Confirm the sub-clause against the ground before filing."
@@ -658,7 +893,7 @@ def _expectation_finding(
         return StatutoryFinding(
             original=ref.raw, status=MISMATCH, confidence=MEDIUM,
             reason=(
-                f"This document type is founded on section {want_section} {want_statute}, "
+                f"This document type is founded on section {want_section} {prov.named(want_statute)}, "
                 f"but section {ref.section} is cited. Confirm which is correct on these "
                 "facts before filing."
             ),
@@ -676,7 +911,7 @@ def _expectation_finding(
         return StatutoryFinding(
             original=ref.raw, status=LEGACY_REFERENCE, confidence=MEDIUM,
             reason=(
-                f"The legacy equivalent of section {want_section} {want_statute}, which is "
+                f"The legacy equivalent of section {want_section} {prov.named(want_statute)}, which is "
                 "the provision this document type is founded on."
             ),
             regime=regime, provenance=counterpart[2].as_dict(),
@@ -684,8 +919,8 @@ def _expectation_finding(
     return StatutoryFinding(
         original=ref.raw, status=POSSIBLE_MISMATCH, confidence=LOW,
         reason=(
-            f"This document type is founded on section {want_section} {want_statute}. The "
-            f"draft cites section {ref.section} of the {ref.statute}, and no verified "
+            f"This document type is founded on section {want_section} {prov.named(want_statute)}. The "
+            f"draft cites section {ref.section} of the {prov.named(ref.statute)}, and no verified "
             "correspondence between the two is held, so neither can be confirmed as the "
             "other. Check which provision this application is actually made under."
         ),
@@ -698,6 +933,8 @@ def _validate_one(
     *,
     regime: str,
     expected: Optional[dict[str, Any]],
+    cited: str = FRAME_UNRESOLVED,
+    rests_on: str | None = None,
 ) -> StatutoryFinding:
     # 1. The correct transitional form: both codes cross-referenced, and the
     #    pair agrees with the table. Nothing to flag.
@@ -720,8 +957,18 @@ def _validate_one(
     #    The section was never compared against the provision the document is
     #    actually founded on, because the old comparison required the statute
     #    labels to be equal and these differ.
+    #    ⚠️ The ROLE check runs first, because a provision of the wrong KIND is
+    #    a worse error than a provision of the wrong number and diagnosing it as
+    #    the latter sends the lawyer looking in the wrong place. "Discharge
+    #    under Section 303(2) of the BNS" is not a discharge provision with the
+    #    wrong number -- it is an offence, cited as the power to discharge.
+    role_found = _role_finding(ref, cited=cited, regime=regime, expected=expected,
+                               rests_on_procedure=rests_on in prov.REMEDY_ROLES)
+    if role_found is not None:
+        return role_found
+
     if expected:
-        found = _expectation_finding(ref, expected, regime)
+        found = _expectation_finding(ref, expected, regime, cited, rests_on)
         if found is not None:
             return found
 
@@ -775,8 +1022,8 @@ def _validate_one(
         return StatutoryFinding(
             original=ref.raw, status=UNKNOWN, confidence=CONF_UNKNOWN,
             reason=(
-                f"A {ref.statute} provision cited in a proceeding that appears to be "
-                f"governed by {STATUTE_MAP.get(ref.statute, 'the current code')}. No verified "
+                f"A {prov.named(ref.statute)} provision cited in a proceeding that appears to be "
+                f"governed by the {prov.named(STATUTE_MAP.get(ref.statute, 'current code'))}. No verified "
                 "correspondence for this section is on record, so none is proposed."
             ),
             regime=regime, provenance=_TRANSITION_NOTE.as_dict(),
@@ -784,7 +1031,7 @@ def _validate_one(
 
     # 4. A current-code label carrying a CrPC bail number. The commonest slip:
     #    the statute was updated and the number was not.
-    if ref.statute == "BNSS" and ref.section in CRPC_BAIL_NUMBERS:
+    if _looks_like_a_stale_bail_number(ref, rests_on):
         mapped = SECTION_MAP.get(("CrPC", ref.section))
         return StatutoryFinding(
             original=ref.raw, status=POSSIBLE_MISMATCH, confidence=MEDIUM,
