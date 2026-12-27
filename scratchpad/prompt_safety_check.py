@@ -171,8 +171,15 @@ try:
 
     s.section("every job records its rules and its data policy")
     rules = versions.rule_versions()
-    s.check("each rules file has a version", set(rules) == {"templates", "statutory", "analyzer", "citation_verifier",
-                                                           "prompt_safety"} and all(len(v) == 12 for v in rules.values()), rules)
+    # Every rules file resolves to a real hash, and none of the ones that decide
+    # a draft has been dropped. ⚠️ This used to pin the set EXACTLY, which made
+    # adding a rules module a failure rather than a decision -- and the failure
+    # reads as "a job stopped recording its rules" when the opposite happened.
+    # A missing or renamed file comes back as "unknown" (7 characters), so the
+    # length test is what actually catches one going away.
+    s.check("each rules file has a version", {"templates", "statutory", "analyzer", "citation_verifier",
+                                              "prompt_safety"} <= set(rules)
+            and all(len(v) == 12 for v in rules.values()), rules)
     private = versions.policy_for(SimpleNamespace(name="drafting.refine", version_inputs=("artifact", "authz")))
     public = versions.policy_for(SimpleNamespace(name="search.research", version_inputs=()))
     s.check("work on a draft is classed as workspace-private", private["data_class"] == "workspace_private"
